@@ -5,6 +5,7 @@
  */
 import { ResponseCache } from "./cache.js";
 import type { BlockList } from "./blocklist.js";
+import { systemClock, type Clock } from "./clock.js";
 import { forwardQuery, type Endpoint } from "./transport.js";
 import {
   CLASS_IN,
@@ -41,9 +42,35 @@ export interface SinkholeProxyOptions {
   /** TTL (seconds) put on a block answer we hand out. Default 60. Never read back by our own cache -- see handle(). */
   sinkholeTtl?: number;
   upstream: Endpoint;
+  /**
+   * Stage 3: further upstreams tried IN ORDER, only when every earlier one failed for this query (timeout,
+   * transport error, or a reply that does not match the query). Omitted = Stage 1/2 behaviour exactly: one
+   * upstream, any failure is SERVFAIL. See PLAN.md "Stage 3 decisions".
+   */
+  fallbackUpstreams?: Endpoint[];
   udpTimeoutMs?: number;
   tcpTimeoutMs?: number;
   cache?: ResponseCache;
+  /** Stage 3: read only to decide whether a "pause blocking" window is still open. Default systemClock. */
+  clock?: Clock;
+  /**
+   * Stage 3: called synchronously once per ANSWERABLE query (one well-formed IN-class question) with what was
+   * decided for it -- this is how the app keeps persistent stats and the recent-query log without the proxy
+   * knowing anything about files. A throwing observer is swallowed: it can never change or delay an answer.
+   */
+  onQuery?: (event: QueryEvent) => void;
+}
+
+export type QueryOutcome = "blocked" | "cached" | "forwarded" | "servfail";
+
+export interface QueryEvent {
+  name: string;
+  type: number;
+  outcome: QueryOutcome;
+  /** True when the allowlist matched (same meaning as ProxyStats.allowed). */
+  allowed: boolean;
+  /** True when blocking was paused for this query, so the blocklist was not consulted. */
+  paused: boolean;
 }
 
 export interface ProxyStats {
@@ -70,27 +97,76 @@ function patchId(buf: Buffer, id: number): Buffer {
 }
 
 export class SinkholeProxy {
-  readonly blockList: BlockList;
-  readonly allowList?: BlockList;
+  private lists: { blockList: BlockList; allowList?: BlockList };
   readonly cache: ResponseCache;
   private readonly mode: BlockMode;
   private readonly sinkholeAddress: string;
   private readonly sinkholeTtl: number;
-  private readonly upstream: Endpoint;
+  private readonly upstreams: Endpoint[];
   private readonly udpTimeoutMs: number;
   private readonly tcpTimeoutMs: number;
+  private readonly clock: Clock;
+  private readonly onQuery?: (event: QueryEvent) => void;
+  private pausedUntil: number | undefined;
   readonly stats: ProxyStats = { total: 0, blocked: 0, allowed: 0, cacheHits: 0, forwarded: 0, servfail: 0 };
 
   constructor(opts: SinkholeProxyOptions) {
-    this.blockList = opts.blockList;
-    this.allowList = opts.allowList;
+    this.lists = { blockList: opts.blockList, allowList: opts.allowList };
     this.mode = opts.mode;
     this.sinkholeAddress = opts.sinkholeAddress ?? "0.0.0.0";
     this.sinkholeTtl = opts.sinkholeTtl ?? 60;
-    this.upstream = opts.upstream;
+    this.upstreams = [opts.upstream, ...(opts.fallbackUpstreams ?? [])];
     this.udpTimeoutMs = opts.udpTimeoutMs ?? 2000;
     this.tcpTimeoutMs = opts.tcpTimeoutMs ?? 2000;
     this.cache = opts.cache ?? new ResponseCache();
+    this.clock = opts.clock ?? systemClock;
+    this.onQuery = opts.onQuery;
+  }
+
+  get blockList(): BlockList {
+    return this.lists.blockList;
+  }
+
+  get allowList(): BlockList | undefined {
+    return this.lists.allowList;
+  }
+
+  /**
+   * Stage 3: swaps BOTH lists in one assignment. handle() reads the pair once, synchronously, before its first
+   * await -- so every query is decided entirely against the old pair or entirely against the new one, never a
+   * mix, and never against a list that is still being filled (the caller builds the new BlockLists completely
+   * BEFORE calling this; see src/lists.ts).
+   */
+  replaceLists(blockList: BlockList, allowList?: BlockList): void {
+    this.lists = { blockList, allowList };
+  }
+
+  /** Stage 3: skip the blocklist for every query until `untilMs` (epoch ms, read against `clock`). */
+  pauseBlocking(untilMs: number): void {
+    if (!Number.isFinite(untilMs)) throw new RangeError("pauseBlocking() needs a finite epoch-ms time");
+    this.pausedUntil = untilMs;
+  }
+
+  resumeBlocking(): void {
+    this.pausedUntil = undefined;
+  }
+
+  /** Epoch ms the current pause ends at, or undefined when blocking is active (an expired pause reads as none). */
+  get blockingPausedUntil(): number | undefined {
+    return this.isPaused() ? this.pausedUntil : undefined;
+  }
+
+  private isPaused(): boolean {
+    return this.pausedUntil !== undefined && this.clock.now() < this.pausedUntil;
+  }
+
+  private emit(event: QueryEvent): void {
+    if (!this.onQuery) return;
+    try {
+      this.onQuery(event);
+    } catch {
+      // an observer bug (stats/log bookkeeping) must never change or block the DNS answer
+    }
   }
 
   /** One query in, one reply out (or undefined = send nothing). */
@@ -134,35 +210,47 @@ export class SinkholeProxy {
     // allowed parent beats a narrower blocked subdomain -- same "always wins" rule either way (see PLAN.md
     // "Stage 2 decisions"). This is also why one shared `isBlocked`-style trie lookup is enough: there is no
     // specificity comparison to make, just "does this query match the allowlist at all."
-    const allowed = this.allowList?.isBlocked(name) ?? false;
+    // Stage 3: read the (blockList, allowList) pair ONCE, before any await, so a concurrent replaceLists() can
+    // never make this query see half of one pair and half of another.
+    const { blockList, allowList } = this.lists;
+    const paused = this.isPaused();
+    const allowed = allowList?.isBlocked(name) ?? false;
     if (allowed) this.stats.allowed++;
+    const event = (outcome: QueryOutcome): QueryEvent => ({ name, type: q.type, outcome, allowed, paused });
 
-    if (!allowed && this.blockList.isBlocked(name)) {
+    if (!allowed && !paused && blockList.isBlocked(name)) {
       this.stats.blocked++;
+      this.emit(event("blocked"));
       return this.buildBlockResponse(base, q);
     }
 
     const cached = this.cache.get(name, q.type);
     if (cached) {
       this.stats.cacheHits++;
+      this.emit(event("cached"));
       return patchId(cached, rawHeader.id);
     }
 
-    try {
-      const replyBuf = await forwardQuery(buf, this.upstream, { udpTimeoutMs: this.udpTimeoutMs, tcpTimeoutMs: this.tcpTimeoutMs });
-      const parsed = decodeResponse(replyBuf);
-      if (!parsed.header.qr || parsed.header.id !== rawHeader.id) throw new WireError("upstream reply did not match our query");
-      if (parsed.header.rcode === RCODE.NOERROR && parsed.answers.length > 0) {
-        const ttl = Math.min(...parsed.answers.map((a) => a.ttl));
-        const ttlOffsets = parsed.answers.map((a) => a.ttlOffset);
-        this.cache.put(name, q.type, replyBuf, ttl, ttlOffsets);
+    for (const upstream of this.upstreams) {
+      try {
+        const replyBuf = await forwardQuery(buf, upstream, { udpTimeoutMs: this.udpTimeoutMs, tcpTimeoutMs: this.tcpTimeoutMs });
+        const parsed = decodeResponse(replyBuf);
+        if (!parsed.header.qr || parsed.header.id !== rawHeader.id) throw new WireError("upstream reply did not match our query");
+        if (parsed.header.rcode === RCODE.NOERROR && parsed.answers.length > 0) {
+          const ttl = Math.min(...parsed.answers.map((a) => a.ttl));
+          const ttlOffsets = parsed.answers.map((a) => a.ttlOffset);
+          this.cache.put(name, q.type, replyBuf, ttl, ttlOffsets);
+        }
+        this.stats.forwarded++;
+        this.emit(event("forwarded"));
+        return replyBuf;
+      } catch {
+        // this upstream failed for this query; try the next one (if any)
       }
-      this.stats.forwarded++;
-      return replyBuf;
-    } catch {
-      this.stats.servfail++;
-      return encodeMessage(base(RCODE.SERVFAIL, [q]), [q], []);
     }
+    this.stats.servfail++;
+    this.emit(event("servfail"));
+    return encodeMessage(base(RCODE.SERVFAIL, [q]), [q], []);
   }
 
   private buildBlockResponse(base: (rcode: number, questions?: Question[]) => Header, q: Question): Buffer {

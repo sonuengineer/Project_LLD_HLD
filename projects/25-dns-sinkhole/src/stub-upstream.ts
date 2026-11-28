@@ -42,20 +42,44 @@ export class StubUpstream {
   }
 
   async listen(port = 0, host = "127.0.0.1"): Promise<{ host: string; port: number }> {
-    const udp = dgram.createSocket("udp4");
-    await new Promise<void>((resolve, reject) => {
-      udp.once("error", reject);
-      udp.bind(port, host, () => {
-        udp.off("error", reject);
-        resolve();
-      });
-    });
-    const boundPort = udp.address().port;
+    // Port 0 = "any free port", and UDP and TCP must end up on the SAME number. Stage 3 fix for rare suite
+    // flakes: the TCP side picks the number first (the OS never hands out a TCP port inside a Windows
+    // Hyper-V/WSL excluded range -- "netsh int ipv4 show excludedportrange protocol=tcp" -- whereas a free UDP
+    // number could land in one, and then the TCP listen failed with EACCES), then UDP binds that number. If UDP
+    // happens to be taken there (EADDRINUSE), try again with a fresh number. A fixed port is never retried.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.listenOnce(port, host);
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (port !== 0 || attempt >= 20 || (code !== "EADDRINUSE" && code !== "EACCES")) throw e;
+      }
+    }
+  }
+
+  private async listenOnce(port: number, host: string): Promise<{ host: string; port: number }> {
     const tcp = net.createServer((s) => this.onTcp(s));
     await new Promise<void>((resolve, reject) => {
       tcp.once("error", reject);
-      tcp.listen(boundPort, host, () => resolve());
+      tcp.listen(port, host, () => {
+        tcp.off("error", reject);
+        resolve();
+      });
     });
+    const boundPort = (tcp.address() as net.AddressInfo).port;
+    const udp = dgram.createSocket("udp4");
+    try {
+      await new Promise<void>((resolve, reject) => {
+        udp.once("error", reject);
+        udp.bind(boundPort, host, () => {
+          udp.off("error", reject);
+          resolve();
+        });
+      });
+    } catch (e) {
+      await new Promise<void>((r) => tcp.close(() => r()));
+      throw e;
+    }
     udp.on("message", (buf, rinfo) => {
       const out = this.respond(buf, "udp");
       if (out) udp.send(out, rinfo.port, rinfo.address);

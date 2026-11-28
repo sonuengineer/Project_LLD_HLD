@@ -37,6 +37,9 @@ export class SinkholeServer {
         resolve();
       });
     });
+    // Stage 3 (long-running use): a socket error after bind (e.g. one failed send) must not crash the process --
+    // with no "error" listener Node would throw it as an uncaught exception and the PC would lose DNS.
+    udp.on("error", () => {});
     udp.on("message", (buf, rinfo) => {
       this.opts.proxy.handle(buf).then(
         (out) => {

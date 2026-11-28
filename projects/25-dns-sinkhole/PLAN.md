@@ -2,8 +2,12 @@
 
 Status (2026-11-28): Stage 1 DONE. 89 tests; 23 mutation checks, 20 caught at first, 3 real gaps found and closed
 with new tests (re-run: all 23 caught). Stage 2 (allowlist) DONE same day. 97 tests; 11 allowlist-precedence
-mutation checks, 10 caught, 1 equivalent mutant (not a real gap -- see "Stage 2 decisions"). See README.md for
-the full test and mutation tables.
+mutation checks, 10 caught, 1 equivalent mutant (not a real gap -- see "Stage 2 decisions"). Stage 3 (day-to-day
+use on Windows: config, downloaded/hosts-format lists, saved data, admin page, `npm start`) DONE same day. 165
+tests; 31 mutation checks on the new code, 30 caught at first, 1 real gap closed with a new test (re-run: all 31
+caught). Verified with a real `npm start` on high port 15353 (stub and real 1.1.1.1 upstream), real Ctrl+C,
+restart with saved data; the PC's own DNS settings were NOT changed and port 53 was never bound -- see "Stage 3
+decisions" #13. See README.md for the full test and mutation tables.
 
 ## Why this project
 
@@ -98,7 +102,8 @@ real TTL semantics on top of a proxy that does not fully understand the protocol
 |---|---|---|
 | 1 | Wire format (header + question decode, minimal answer-TTL decode, small answers we build ourselves); trie blocklist with wildcard subdomains; two block-response modes; UDP-with-TCP-fallback upstream forwarding; TTL cache with lazy expiry and TTL countdown; a real UDP stub server; mutation checks | DONE 2026-11-28 |
 | 2 | Allowlist support: a second `BlockList` instance, checked before the blocklist in `SinkholeProxy.handle()`, always wins regardless of specificity; `config/allowlist.txt`; `ProxyStats.allowed`; mutation checks | DONE 2026-11-28 |
-| 2+ (remaining) | Not scoped. Candidates if ever picked up: multiple blocklists WITH PRECEDENCE AMONG THEMSELVES (still separate from the allowlist built above -- see "Stage 2 decisions"), a query-log view, EDNS(0) passthrough, IPv6 (AAAA sinkhole), TCP on the client-facing side, config reload without a restart | not started |
+| 3 | Day-to-day use on a Windows PC: `config/sinkhole.json` with full validation; blocklist sources (local files + URLs, plain + hosts format) with timeout, offline copies, last-good fallback, periodic refresh, atomic reload; saved user allow/block edits, stats, top blocked, bounded query log (atomic writes, corrupt file = clear error); a 127.0.0.1-only admin page + JSON API with pause; fallback upstreams; `npm start` with graceful Ctrl+C; Windows README; mutation checks | DONE 2026-11-28 |
+| 3+ (remaining) | Not scoped. Candidates: auto-start at login (Task Scheduler) and a watchdog, multiple blocklists WITH PRECEDENCE AMONG THEMSELVES, EDNS(0) passthrough, IPv6 (AAAA sinkhole), TCP on the client-facing side, config reload without a restart, LAN mode with an access list, adblock-syntax lists | not started |
 
 ## Stage 2 decisions (one recommendation each, 2026-11-28)
 
@@ -163,8 +168,102 @@ real TTL semantics on top of a proxy that does not fully understand the protocol
   exist, per this project's mutation-testing culture: a survivor gets closed with a new test only when the
   mutation actually changes observable behavior.
 
+## Stage 3 decisions (one recommendation each, 2026-11-28)
+
+1. **Start order: answer DNS from local data first, download URL lists afterwards, in the background.** Once
+   Windows points at this program, downloading the blocklist needs a DNS lookup that goes through this program.
+   Downloading before listening would deadlock (or at best time out) on every start. So `start()` builds the
+   lists from local files plus the copies saved by the previous run, starts answering, and only then refreshes.
+   Rejected: "download, then listen" (the deadlock); "listen with an empty list, then load everything" (an
+   unprotected window on every start for no reason, when the saved copy is right there).
+
+2. **Atomic reload = build a brand-new `BlockList`, then swap one reference (`replaceLists`).** `handle()` reads
+   the (blockList, allowList) pair once, synchronously, before its first `await`, so a query is decided against
+   one complete pair. The build itself inserts in chunks and yields to the event loop (`buildBlockList`), so a
+   100k-domain rebuild does not freeze DNS -- and queries that run during it are answered by the old list.
+   Rejected: clearing and refilling the live trie (queries in between see a half-built list -- this is exactly
+   what the "atomic reload" test and mutation APP1 check); a lock around `handle()` (needless: JS is
+   single-threaded, the only interleaving points are awaits, and the decision has none); building synchronously
+   in one go (correct but blocks every DNS answer for the length of the build).
+
+3. **Pause blocking: in scope, in the proxy, lazy, memory-only, 1-1440 minutes.** It is the most-used Pi-hole
+   button ("is the blocker why this site is broken?"), and it is small: one `pausedUntil` time read against the
+   injected `Clock` on each query (no timer to start or stop -- same lazy-expiry reasoning as the cache). The
+   pause is NOT saved: a restart always means "blocking on", which is the safe direction to fail. Rejected:
+   swapping in an empty list (it would lose the old list, and make "resume" a rebuild); a setTimeout that flips
+   a flag (a timer with its own lifecycle, and untestable without real sleeps).
+
+4. **Two hosts-format rules: only SINK addresses are blocks, and localhost-type names are always skipped.** A
+   hosts line `192.168.1.10 nas.home` is a redirect, not a block; treating it as a block would break the very
+   name someone mapped on purpose. A hosts list's own header maps `localhost`, `broadcasthost`, `ip6-*` -- blocking
+   those would break the PC. Rejected: "any hosts line is a block" (the above); "honour non-sink lines as real
+   answers" (that is a local DNS server feature, not a blocker's).
+
+5. **A bad line is skipped and counted, never fatal; but a download with ZERO domains is a failure.** A 100k-line
+   list with one odd entry must not be thrown away. But a body that parses to nothing (an HTML error page, a
+   captive-portal login page) is almost certainly not the list, and accepting it would silently replace a good
+   list with an empty one. That download is treated as failed: the last good copy stays in use AND on disk.
+
+6. **Saved data: three things, two JSON files plus one cached file per URL, each written temp-file-then-rename.**
+   `user-lists.json` is written BEFORE an edit takes effect (a failed write = the edit did not happen).
+   `stats.json` (counters, top blocked, query log together, so they can never disagree) is flushed every
+   `flushSeconds` and on shutdown -- a crash loses at most that interval of STATS, never an edit. Windows can
+   briefly refuse a rename (antivirus, indexer holding the file): `EPERM`/`EACCES`/`EBUSY` are retried a few
+   times. Rejected: SQLite (a runtime dependency, against the house rule; the data is tiny); writing every query
+   to disk (constant disk writes for a counter); append-only log files (unbounded growth unless rotated, more
+   code than a ring).
+
+7. **Bounded, by count: query log = ring of `queryLogSize` (default 1000, max 100000); top-blocked = pruned to its
+   busiest half when it passes 2000 distinct names.** Both caps are on COUNT, so the file size is bounded no
+   matter how long it runs. Rejected: time-based retention ("last 24 h") -- unbounded in a burst, and needs a
+   sweep; an exact top-N over all time -- needs every distinct blocked name forever.
+
+8. **A corrupt saved file stops start-up with a `DataFileError` naming the file; it is never overwritten.**
+   Silently starting over would wipe someone's allow/block edits without a word, and the next flush would make
+   it permanent. Start-up fails BEFORE anything is bound, so "an error means nothing happened" holds there too.
+
+9. **Admin: 127.0.0.1 only (no option), plus Host-header and JSON-content-type checks.** Loopback alone does not
+   stop a web page in the same browser from posting to `127.0.0.1:8053`. Requiring `Content-Type:
+   application/json` on every POST forces a CORS preflight cross-site (never approved), so a plain HTML form
+   cannot reach it; checking `Host` defeats DNS rebinding; a foreign `Origin` is refused outright. No
+   login/password: rejected because anyone who can already run code as this user on this PC can edit the data
+   files directly, so a password would add friction without adding protection.
+
+10. **Fallback upstreams: tried in order, per query, only after a failure.** With Windows pointed at this
+    program, "1.1.1.1 is having a bad minute" becomes "the PC has no internet", so a second upstream is worth
+    its few lines. Omitting `fallbackUpstreams` reproduces Stage 1 exactly. Rejected: racing all upstreams in
+    parallel (doubles upstream traffic for every query to save time only in the rare failure case); health
+    tracking/rotation (state, timers, and tests, for a two-resolver home setup).
+
+11. **Config: one JSON file, every problem reported at once, unknown keys are errors, paths relative to the
+    config file.** A typo like `"blocklist"` silently ignored would mean "no blocking" with no hint. JSON
+    because `node` parses it with no dependency (a Notepad BOM is tolerated). Rejected: environment variables
+    (awkward for lists of URLs); YAML/TOML (a dependency); CLI flags only (nothing to look at later).
+
+12. **Loopback-only DNS listener, IPv4 AND IPv6 (`127.0.0.1` and `::1`) in the example.** Windows needs an IPv6
+    DNS server set too, or it keeps the router's IPv6 DNS and bypasses the blocker; that IPv6 server must
+    exist, hence `::1`. LAN mode (serving the whole house) is not built: it needs an access list to avoid being
+    an open resolver, and this stage's goal is this one PC.
+
+13. **What was verified, and what deliberately was not.** Verified by running it: `npm start` on high port 15353
+    against the stub upstream and against the real 1.1.1.1, real UDP queries over 127.0.0.1 and ::1, every admin
+    endpoint, a REAL Ctrl+C (sent as a console control event to the npm process's console) -> "stopped cleanly",
+    and a restart that came back with the saved data while the list server was down. Not done, on purpose: this
+    PC's DNS settings were never changed and port 53 was never bound (the build PC has 0.0.0.0:53 held by the
+    Internet Connection Sharing service; see README step 4). The Windows DNS-setting steps in the README are
+    therefore instructions, not a recorded run.
+
+14. **Test-infrastructure fix: `StubUpstream.listen(0)` now lets TCP pick the port.** Found while looping the
+    suite: a free UDP number could already be taken on TCP, or sit inside a Windows-excluded TCP range
+    (`EACCES`). TCP-first plus a retry on collision removed the flake (0 failures in 25 runs, from 4 in 10).
+    It changes only how the test stub chooses a port, not any proxy behaviour.
+
 ## Not in scope
 
+- **Stage 3 cuts** (see README "Known and NOT handled"): config changes need a restart (lists refresh live); no
+  LAN mode; no adblock-syntax (`||x.com^`) or wildcard list entries (skipped and counted); IPv4 upstreams only
+  (the transport is `udp4`); the DNS response cache is memory-only; no auto-start at login or watchdog; no
+  per-client stats (every client is this PC).
 - **AAAA (and every other record type) sinkholing.** Sinkhole mode answers A queries with a configured IPv4
   address; everything else (AAAA, MX, TXT, ...) gets NXDOMAIN in both modes. A real IPv6 sinkhole (`::`) would be
   a small, mechanical addition but was not needed to prove the design.
@@ -188,8 +287,8 @@ real TTL semantics on top of a proxy that does not fully understand the protocol
   skipping that guard would not have crashed -- it would have silently cached a zero-answer response as if it had
   an effectively infinite TTL. The guard is there specifically because "no answers" and "nothing to cache" are the
   same condition, not two things to remember separately.
-- **No config hot-reload, no multiple blocklists with precedence AMONG THEMSELVES, no query logging or stats
-  page beyond the in-memory `proxy.stats` counters.** (Allowlist/exceptions ARE now handled -- see Stage 2
+- **No config hot-reload, no multiple blocklists with precedence AMONG THEMSELVES.** (A query log, saved stats and
+  an admin page ARE handled as of Stage 3. Allowlist/exceptions ARE handled -- see Stage 2
   above. "Multiple blocklists with precedence" is a different feature: several independently loaded blocklists
   that need their own ordering rule when they disagree with EACH OTHER, not the single allowlist-vs-blocklist
   precedence Stage 2 built.)
