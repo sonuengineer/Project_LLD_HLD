@@ -18,7 +18,14 @@ export type BookingErrorCode =
   | "HOLD_RELEASED"
   | "HOLD_ALREADY_CONFIRMED"
   | "UNKNOWN_BOOKING" // no such booking reference, OR it belongs to another user
-  | "REFERENCE_UNAVAILABLE"; // could not generate an unused booking reference (only with a broken random source)
+  | "REFERENCE_UNAVAILABLE" // could not generate an unused booking reference (only with a broken random source)
+  // stage 2: payments
+  | "PAYMENT_REQUIRED" // confirmBooking on a system with a payment provider: use payAndConfirm
+  | "PAYMENT_IN_PROGRESS" // the hold is PAYING: a second payment, a release or a reconcile must wait
+  | "PAYMENT_UNRESOLVED" // the hold is PAYMENT_UNKNOWN: it must be reconciled first; it is never charged blindly again
+  | "IDEMPOTENCY_KEY_REUSED" // this user already used this idempotency key for a different hold
+  | "NOTHING_TO_RECONCILE" // reconcile() on a hold that is not PAYMENT_UNKNOWN
+  | "RECONCILE_IN_PROGRESS"; // another reconcile() of the same hold is still waiting for the provider
 
 export class BookingError extends Error {
   constructor(

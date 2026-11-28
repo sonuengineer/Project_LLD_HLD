@@ -1,6 +1,15 @@
 // npm run demo: two users race for the same seats, a hold expires and frees them, and a booking is confirmed.
+// Stage 2 (parts 4-6): payments -- a decline, a timeout resolved by reconcile, and a double-submit.
 
-import { BookingError, ManualClock, MINUTE_MS, TicketBookingSystem, type Availability } from "./index.js";
+import {
+  BookingError,
+  FakePaymentProvider,
+  ManualClock,
+  MINUTE_MS,
+  TicketBookingSystem,
+  type Availability,
+  type PaymentOutcome,
+} from "./index.js";
 
 const clock = new ManualClock(Date.UTC(2026, 10, 28, 12, 0, 0));
 const system = new TicketBookingSystem({ clock, holdTtlMs: 10 * MINUTE_MS, maxSeatsPerHold: 6 });
@@ -77,3 +86,76 @@ console.log(`  bob booked ${booking.seatIds.join(" ")}, reference ${booking.refe
 attempt("alice tries C3 again", () => system.holdSeats("show-1", "alice", ["C3"]));
 attempt("someone else looks up bob's reference", () => system.getBooking(booking.reference, "mallory"));
 draw(system.availability("show-1"));
+
+// ---- stage 2: payments ---------------------------------------------------------------------------------------
+
+const provider = new FakePaymentProvider({ script: ["decline", "approve", "hang"], fallback: "defer" });
+const paid = new TicketBookingSystem({ clock, holdTtlMs: 10 * MINUTE_MS, payments: provider, paymentTimeoutMs: 50 });
+paid.addVenue({ id: "pvr-city", name: "City Centre Cinema" });
+paid.addScreen({
+  id: "audi-2",
+  venueId: "pvr-city",
+  name: "Audi 2",
+  rows: [
+    { row: "A", category: "RECLINER", seats: "SS..SS" },
+    { row: "B", category: "REGULAR", seats: "SSSS..SSSS" },
+  ],
+});
+paid.addShow({
+  id: "show-2",
+  screenId: "audi-2",
+  title: "Late show",
+  startsAt: clock.now() + 5 * 60 * MINUTE_MS,
+  pricesMinor: { RECLINER: 45000, REGULAR: 18000 },
+});
+
+const describe = (r: PaymentOutcome) =>
+  r.outcome === "BOOKED"
+    ? `BOOKED ${r.booking.reference} (charge ${r.booking.chargeId}, ${rupees(r.booking.totalMinor)})`
+    : `${r.outcome}, hold is ${r.hold.status}`;
+
+async function payments(): Promise<void> {
+  console.log("4. Decline: carol's first card is declined. Nothing is charged and her hold stays active.");
+  const carol = paid.holdSeats("show-2", "carol", ["A1", "A2"]);
+  console.log(`  pay with card 1: ${describe(await paid.payAndConfirm(carol.id, "carol", "carol-card-1"))}`);
+  console.log(`  charged so far: ${rupees(provider.totalChargedMinor())}`);
+  console.log(`  pay with card 2 (new key): ${describe(await paid.payAndConfirm(carol.id, "carol", "carol-card-2"))}
+`);
+
+  console.log("5. Timeout -> reconcile: dave's payment gets no answer within the deadline.");
+  const dave = paid.holdSeats("show-2", "dave", ["B1", "B2"]);
+  console.log(`  pay: ${describe(await paid.payAndConfirm(dave.id, "dave", "dave-1"))}`);
+  clock.advance(15 * MINUTE_MS);
+  console.log(`  15 min later (past the 10 min hold) B1 is still ${paid.availability("show-2").seats.find((s) => s.seatId === "B1")!.status}`);
+  try {
+    await paid.payAndConfirm(dave.id, "dave", "dave-2");
+  } catch (e) {
+    if (!(e instanceof BookingError)) throw e;
+    console.log(`  dave pays again: refused with ${e.code} -- never charged blindly`);
+  }
+  const rec = await paid.reconcile(dave.id);
+  console.log(`  reconcile asks the provider: ${rec.outcome}; the key is now closed, hold is ${rec.outcome === "BOOKED" ? "CONFIRMED" : rec.hold.status}`);
+  console.log(`  B1 is now ${paid.availability("show-2").seats.find((s) => s.seatId === "B1")!.status}
+`);
+
+  console.log("6. Double-submit: erin clicks Pay twice with the same key while the payment is in flight.");
+  const erin = paid.holdSeats("show-2", "erin", ["B7", "B8"]);
+  const callsBefore = provider.calls;
+  const first = paid.payAndConfirm(erin.id, "erin", "erin-click");
+  const second = paid.payAndConfirm(erin.id, "erin", "erin-click");
+  console.log(`  same promise: ${first === second}; provider calls for both clicks: ${provider.calls - callsBefore}`);
+  try {
+    await paid.payAndConfirm(erin.id, "erin");
+  } catch (e) {
+    if (!(e instanceof BookingError)) throw e;
+    console.log(`  a click without the key: refused with ${e.code}`);
+  }
+  provider.pending[0]!.approve();
+  const [a, b] = await Promise.all([first, second]);
+  console.log(`  both clicks: ${describe(a)} / ${describe(b)}`);
+  const charges = provider.charges.filter((c) => c.idempotencyKey.startsWith(`${erin.id}:`));
+  console.log(`  erin was charged ${charges.length} time(s), ${rupees(charges.reduce((t, c) => t + c.amountMinor, 0))}`);
+  console.log(`  total charged by the provider: ${rupees(provider.totalChargedMinor())}`);
+}
+
+await payments();

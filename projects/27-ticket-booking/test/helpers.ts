@@ -2,6 +2,7 @@ import { expect } from "vitest";
 import { ManualClock } from "../src/clock.js";
 import { BookingError, type BookingErrorCode } from "../src/errors.js";
 import { MINUTE_MS, TicketBookingSystem, type BookingSystemOptions } from "../src/booking-system.js";
+import { FakePaymentProvider } from "../src/fake-payments.js";
 
 export const T0 = 1_000_000_000_000;
 export const START = T0 + 6 * 60 * MINUTE_MS; // show-1 starts 6 hours after T0
@@ -44,3 +45,33 @@ export function expectRefused(sys: TicketBookingSystem, code: BookingErrorCode, 
 export function statusOf(sys: TicketBookingSystem, showId: string, seatId: string) {
   return sys.availability(showId).seats.find((s) => s.seatId === seatId)?.status;
 }
+
+/** Same as setup(), with a fake payment provider (stage 2). */
+export function setupPaid(provider: FakePaymentProvider = new FakePaymentProvider(), options: Omit<BookingSystemOptions, "clock" | "payments"> = {}) {
+  return { ...setup({ payments: provider, ...options }), provider };
+}
+
+/**
+ * Async version of expectRefused: the call must reject with `code` and the system must be exactly as before. The
+ * snapshot is also compared right after the call returns (before awaiting), so a refusal cannot "claim and undo".
+ */
+export async function expectRefusedAsync(
+  sys: TicketBookingSystem,
+  code: BookingErrorCode,
+  fn: () => Promise<unknown>,
+): Promise<BookingError> {
+  const before = sys.debugSnapshot();
+  const p = fn();
+  expect(sys.debugSnapshot()).toEqual(before);
+  const caught = await p.then(
+    () => undefined,
+    (e: unknown) => e,
+  );
+  expect(caught, `expected ${code}`).toBeInstanceOf(BookingError);
+  expect((caught as BookingError).code).toBe(code);
+  expect(sys.debugSnapshot()).toEqual(before);
+  return caught as BookingError;
+}
+
+/** Let every already-settled promise chain run (fakes answer through microtasks, never timers). */
+export const flush = () => new Promise<void>((resolve) => setImmediate(resolve));

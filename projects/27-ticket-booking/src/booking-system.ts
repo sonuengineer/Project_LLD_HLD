@@ -6,10 +6,18 @@
 // 2. Expiry is lazy. No timers: a hold is active while status === "ACTIVE" and now < expiresAt, computed from the
 //    injected Clock on every read. An expired hold is never written to; its seats simply stop counting as held,
 //    and the next successful hold on them overwrites the stale index entry.
+//
+// Stage 2 adds one async path, payAndConfirm (and its reconcile step). It keeps rule 1 for its refusals and adds:
+// 3. Claim before the await. Every check, the booking reference and the hold's move to PAYING happen in one
+//    synchronous block BEFORE the first await, so a second payment, a release, an expiry or another user's hold
+//    all see PAYING and are refused. While PAYING or PAYMENT_UNKNOWN the seats stay held whatever the clock says.
+// 4. After the await nothing is re-checked except "is the hold still mine" (it must be: nothing else can write a
+//    PAYING hold), and the outcome is applied in one synchronous block.
 
 import { randomUUID } from "node:crypto";
 import { systemClock, type Clock } from "./clock.js";
 import { BookingError } from "./errors.js";
+import { PaymentDeclinedError, isChargeFor, withTimeout, type Charge, type PaymentProvider } from "./payments.js";
 import { cryptoRandomInt, makeReference, type RandomInt } from "./reference.js";
 import { SeatMap, type SeatInfo } from "./seat-map.js";
 import type {
@@ -17,11 +25,15 @@ import type {
   Booking,
   Hold,
   HoldStatus,
+  PaymentAttempt,
+  PaymentAttemptStatus,
+  PaymentOutcome,
   Quote,
   QuoteLine,
   ScreenInput,
   SeatStatus,
   SeatView,
+  ReconcileOutcome,
   ShowInput,
   VenueInput,
 } from "./types.js";
@@ -40,9 +52,17 @@ export interface BookingSystemOptions {
   random?: RandomInt;
   /** Id source for holds. Default crypto.randomUUID. */
   newId?: () => string;
+  /**
+   * Stage 2: the payment provider. When set, confirmBooking is refused (PAYMENT_REQUIRED) and payAndConfirm is the
+   * only way to book. When absent, payAndConfirm and reconcile are refused (INVALID_REQUEST).
+   */
+  payments?: PaymentProvider;
+  /** Deadline for one charge or one lookup; on timeout the outcome is UNKNOWN. Default 30 seconds. */
+  paymentTimeoutMs?: number;
 }
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
+const CLIENT_KEY = /^[A-Za-z0-9_.:-]{1,128}$/;
 const MAX_REFERENCE_TRIES = 20;
 
 type StoredHoldStatus = Exclude<HoldStatus, "EXPIRED">;
@@ -79,6 +99,26 @@ interface HoldRecord {
   expiresAt: number;
   status: StoredHoldStatus;
   bookingReference?: string;
+  /** Payment attempts started; attempt n is charged under the provider key `${id}:${n}`. */
+  attempts: number;
+  /** The provider key of the latest attempt (the one a PAYING / PAYMENT_UNKNOWN hold is waiting on). */
+  paymentKey?: string;
+  /** True while a reconcile() of this hold is waiting for the provider. */
+  reconciling: boolean;
+}
+
+/** One payment attempt, kept for good: what stage 3 refunds against, and what an idempotency key replays. */
+interface PaymentRecord {
+  key: string;
+  holdId: string;
+  userId: string;
+  amountMinor: number;
+  /** Reserved for this attempt before the charge, so a successful charge can always be booked. */
+  reference: string;
+  status: PaymentAttemptStatus;
+  chargeId?: string;
+  startedAt: number;
+  settledAt?: number;
 }
 
 interface BookingRecord {
@@ -89,6 +129,7 @@ interface BookingRecord {
   lines: QuoteLine[];
   totalMinor: number;
   createdAt: number;
+  chargeId?: string;
 }
 
 function invalid(message: string): never {
@@ -115,12 +156,22 @@ export class TicketBookingSystem {
   private readonly salesCutoffMs: number;
   private readonly random: RandomInt;
   private readonly newId: () => string;
+  private readonly payments: PaymentProvider | undefined;
+  private readonly paymentTimeoutMs: number;
 
   private readonly venues = new Map<string, { id: string; name: string }>();
   private readonly screens = new Map<string, ScreenRecord>();
   private readonly shows = new Map<string, ShowRecord>();
   private readonly holds = new Map<string, HoldRecord>();
   private readonly bookings = new Map<string, BookingRecord>();
+  /** provider idempotency key -> attempt. */
+  private readonly paymentLog = new Map<string, PaymentRecord>();
+  /** `${userId}\n${clientKey}` -> provider key of the attempt that client key started. */
+  private readonly clientKeys = new Map<string, string>();
+  /** References promised to PAYING / PAYMENT_UNKNOWN attempts; never handed to anyone else. */
+  private readonly reservedReferences = new Set<string>();
+  /** provider key -> the outcome promise of a PAYING attempt (a double-submit gets the same promise). */
+  private readonly inFlight = new Map<string, Promise<PaymentOutcome>>();
 
   constructor(options: BookingSystemOptions = {}) {
     this.clock = options.clock ?? systemClock;
@@ -131,6 +182,9 @@ export class TicketBookingSystem {
     this.salesCutoffMs = nonNegativeInt("salesCutoffMs", options.salesCutoffMs ?? 0);
     this.random = options.random ?? cryptoRandomInt;
     this.newId = options.newId ?? (() => randomUUID());
+    this.payments = options.payments;
+    this.paymentTimeoutMs = nonNegativeInt("paymentTimeoutMs", options.paymentTimeoutMs ?? 30_000);
+    if (this.paymentTimeoutMs < 1) invalid("paymentTimeoutMs must be at least 1");
   }
 
   // ---- setup -------------------------------------------------------------------------------------------------
@@ -200,10 +254,15 @@ export class TicketBookingSystem {
     return hold.status === "ACTIVE" && now < hold.expiresAt;
   }
 
+  /** A paying or unresolved hold keeps its seats whatever the clock says (PLAN.md stage 2 decision 3). */
+  private locksSeats(hold: HoldRecord, now: number): boolean {
+    return hold.status === "PAYING" || hold.status === "PAYMENT_UNKNOWN" || this.isActive(hold, now);
+  }
+
   private seatStatus(show: ShowRecord, seatId: string, now: number): SeatStatus {
     if (show.bookedBy.has(seatId)) return "BOOKED";
     const holdId = show.heldBy.get(seatId);
-    if (holdId !== undefined && this.isActive(this.holds.get(holdId)!, now)) return "HELD";
+    if (holdId !== undefined && this.locksSeats(this.holds.get(holdId)!, now)) return "HELD";
     return "AVAILABLE";
   }
 
@@ -246,6 +305,10 @@ export class TicketBookingSystem {
     const hold = this.requireOwnHold(holdId, userId);
     if (hold.status === "CONFIRMED") throw new BookingError("HOLD_ALREADY_CONFIRMED", `hold already confirmed as ${hold.bookingReference}`);
     if (hold.status === "RELEASED") throw new BookingError("HOLD_RELEASED", "hold was released");
+    if (hold.status === "PAYING") throw new BookingError("PAYMENT_IN_PROGRESS", "a payment for this hold is in progress");
+    if (hold.status === "PAYMENT_UNKNOWN") {
+      throw new BookingError("PAYMENT_UNRESOLVED", "the last payment's outcome is unknown; it must be reconciled first");
+    }
     if (now >= hold.expiresAt) throw new BookingError("HOLD_EXPIRED", "hold has expired; its seats may be taken");
     return hold;
   }
@@ -254,13 +317,13 @@ export class TicketBookingSystem {
   private freshReference(): string {
     for (let i = 0; i < MAX_REFERENCE_TRIES; i++) {
       const ref = makeReference(this.random);
-      if (!this.bookings.has(ref)) return ref;
+      if (!this.bookings.has(ref) && !this.reservedReferences.has(ref)) return ref;
     }
     throw new BookingError("REFERENCE_UNAVAILABLE", "could not generate an unused booking reference");
   }
 
   /** The only place a booking is written. Stage 2 calls this after a successful payment. */
-  private commitBooking(hold: HoldRecord, reference: string, now: number): BookingRecord {
+  private commitBooking(hold: HoldRecord, reference: string, now: number, chargeId?: string): BookingRecord {
     const show = this.shows.get(hold.showId)!;
     const booking: BookingRecord = {
       reference,
@@ -270,6 +333,7 @@ export class TicketBookingSystem {
       lines: hold.lines,
       totalMinor: hold.totalMinor,
       createdAt: now,
+      ...(chargeId !== undefined ? { chargeId } : {}),
     };
     for (const l of hold.lines) {
       show.heldBy.delete(l.seatId);
@@ -295,6 +359,7 @@ export class TicketBookingSystem {
       expiresAt: hold.expiresAt,
       status,
       ...(hold.bookingReference !== undefined ? { bookingReference: hold.bookingReference } : {}),
+      paymentAttempts: hold.attempts,
     });
   }
 
@@ -308,6 +373,7 @@ export class TicketBookingSystem {
       lines: Object.freeze(b.lines.map((l) => Object.freeze({ ...l }))),
       totalMinor: b.totalMinor,
       createdAt: b.createdAt,
+      ...(b.chargeId !== undefined ? { chargeId: b.chargeId } : {}),
     });
   }
 
@@ -372,7 +438,7 @@ export class TicketBookingSystem {
     const closeAt = this.salesCloseAt(show);
     if (now >= closeAt) throw new BookingError("SALES_CLOSED", "this show is no longer taking holds");
     const existingId = show.holdByUser.get(userId);
-    if (existingId !== undefined && this.isActive(this.holds.get(existingId)!, now)) {
+    if (existingId !== undefined && this.locksSeats(this.holds.get(existingId)!, now)) {
       throw new BookingError("ACTIVE_HOLD_EXISTS", "you already hold seats for this show; release that hold first");
     }
     const taken = q.lines.filter((l) => this.seatStatus(show, l.seatId, now) !== "AVAILABLE").map((l) => l.seatId);
@@ -390,6 +456,8 @@ export class TicketBookingSystem {
       createdAt: now,
       expiresAt: Math.min(now + this.holdTtlMs, closeAt),
       status: "ACTIVE",
+      attempts: 0,
+      reconciling: false,
     };
     this.holds.set(id, hold);
     for (const l of hold.lines) show.heldBy.set(l.seatId, id);
@@ -414,10 +482,226 @@ export class TicketBookingSystem {
    * an await between them.
    */
   confirmBooking(holdId: string, userId: string): Booking {
+    if (this.payments) throw new BookingError("PAYMENT_REQUIRED", "this system takes payments; use payAndConfirm");
     const now = this.clock.now();
     const hold = this.requireActiveHold(holdId, userId, now);
     const reference = this.freshReference();
     return this.bookingView(this.commitBooking(hold, reference, now));
+  }
+
+  // ---- payments (stage 2) ------------------------------------------------------------------------------------
+
+  /**
+   * Charge the hold's total and book it. All refusals (bad input, someone else's hold, expired / released /
+   * confirmed, PAYMENT_IN_PROGRESS, PAYMENT_UNRESOLVED, IDEMPOTENCY_KEY_REUSED) reject with a BookingError and change
+   * nothing. Otherwise the hold is claimed (PAYING) before this method returns, and the promise resolves with the
+   * outcome; see PaymentOutcome for the state each one leaves.
+   *
+   * `idempotencyKey` (optional, per user) makes a double-submit safe: the same key for the same hold returns the same
+   * outcome -- the same promise while the payment is in flight -- and never charges again. A new attempt (another
+   * card after a decline) needs a new key.
+   */
+  payAndConfirm(holdId: string, userId: string, idempotencyKey?: string): Promise<PaymentOutcome> {
+    try {
+      return this.startPayment(holdId, userId, idempotencyKey);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+
+  /**
+   * Operator / background step for a PAYMENT_UNKNOWN hold: ask the provider what happened to the last attempt's
+   * key. Never charges. Charged -> booked; never charged -> the hold is ACTIVE again (or EXPIRED); lookup failed ->
+   * nothing changes. Not owner-scoped: it is not meant to be exposed to users.
+   */
+  reconcile(holdId: string): Promise<ReconcileOutcome> {
+    try {
+      return this.startReconcile(holdId);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+
+  /** Reconcile every PAYMENT_UNKNOWN hold that is not already being reconciled, all at once. */
+  async reconcileAll(): Promise<Array<{ holdId: string; result: ReconcileOutcome }>> {
+    const ids = [...this.holds.values()].filter((h) => h.status === "PAYMENT_UNKNOWN" && !h.reconciling).map((h) => h.id);
+    return Promise.all(ids.map(async (holdId) => ({ holdId, result: await this.reconcile(holdId) })));
+  }
+
+  /** The owner's view of every payment attempt on a hold, oldest first. */
+  getPayments(holdId: string, userId: string): PaymentAttempt[] {
+    const hold = this.requireOwnHold(holdId, userId);
+    const out: PaymentAttempt[] = [];
+    for (let n = 1; n <= hold.attempts; n++) {
+      const r = this.paymentLog.get(`${hold.id}:${n}`)!;
+      out.push(
+        Object.freeze({
+          key: r.key,
+          amountMinor: r.amountMinor,
+          status: r.status,
+          startedAt: r.startedAt,
+          ...(r.chargeId !== undefined ? { chargeId: r.chargeId } : {}),
+          ...(r.settledAt !== undefined ? { settledAt: r.settledAt } : {}),
+        }),
+      );
+    }
+    return out;
+  }
+
+  private requirePayments(): PaymentProvider {
+    if (!this.payments) invalid("no payment provider is configured");
+    return this.payments;
+  }
+
+  private startPayment(holdId: string, userId: string, clientKey: string | undefined): Promise<PaymentOutcome> {
+    const now = this.clock.now();
+    const provider = this.requirePayments();
+    checkUser(userId);
+    if (clientKey !== undefined && (typeof clientKey !== "string" || !CLIENT_KEY.test(clientKey))) {
+      invalid('idempotencyKey must be 1-128 of letters, digits, "_", ".", ":" or "-"');
+    }
+    const scoped = clientKey === undefined ? undefined : `${userId}\n${clientKey}`;
+    if (scoped !== undefined) {
+      const earlierKey = this.clientKeys.get(scoped);
+      if (earlierKey !== undefined) {
+        // A double-submit: replay, never charge again. Checked before the hold's state, because the first call has
+        // usually changed it (PAYING, CONFIRMED).
+        const earlier = this.paymentLog.get(earlierKey)!;
+        if (earlier.holdId !== holdId) {
+          throw new BookingError("IDEMPOTENCY_KEY_REUSED", "this idempotency key was already used for another hold");
+        }
+        return this.inFlight.get(earlierKey) ?? Promise.resolve(this.outcomeOf(earlier));
+      }
+    }
+    const hold = this.requireActiveHold(holdId, userId, now);
+    const reference = this.freshReference();
+
+    // Every check passed: claim the hold. Synchronous, before the first await -- this is the whole race fix.
+    hold.status = "PAYING";
+    hold.attempts++;
+    const key = `${hold.id}:${hold.attempts}`;
+    hold.paymentKey = key;
+    this.reservedReferences.add(reference);
+    const record: PaymentRecord = {
+      key,
+      holdId: hold.id,
+      userId,
+      amountMinor: hold.totalMinor,
+      reference,
+      status: "PENDING",
+      startedAt: now,
+    };
+    this.paymentLog.set(key, record);
+    if (scoped !== undefined) this.clientKeys.set(scoped, key);
+    const outcome = this.runCharge(provider, hold, record);
+    this.inFlight.set(key, outcome);
+    return outcome;
+  }
+
+  private async runCharge(provider: PaymentProvider, hold: HoldRecord, record: PaymentRecord): Promise<PaymentOutcome> {
+    let answer: unknown;
+    let declined = false;
+    let failed = false;
+    try {
+      answer = await withTimeout(
+        (signal) => provider.charge({ idempotencyKey: record.key, amountMinor: record.amountMinor, holdId: hold.id }, signal),
+        this.paymentTimeoutMs,
+      );
+    } catch (e) {
+      if (e instanceof PaymentDeclinedError) declined = true;
+      else failed = true;
+    }
+    // From here on, synchronous. Nothing else can have written this hold: every other write refuses PAYING.
+    this.inFlight.delete(record.key);
+    this.requireWaitingOn(hold, "PAYING", record);
+    const now = this.clock.now();
+    record.settledAt = now;
+    if (declined) {
+      // A definite no: nothing was charged. The hold goes back to ACTIVE with its ORIGINAL expiry, so if its time
+      // ran out during the payment it is EXPIRED now and its seats are free.
+      hold.status = "ACTIVE";
+      record.status = "DECLINED";
+      this.reservedReferences.delete(record.reference);
+    } else if (!failed && isChargeFor(answer, record.key, record.amountMinor)) {
+      this.settleCharged(hold, record, answer, now);
+    } else {
+      // Timeout, network error, or an answer we cannot trust: the money MAY have been taken. Keep the seats and the
+      // reserved reference; never charge again blindly; reconcile() will ask the provider.
+      hold.status = "PAYMENT_UNKNOWN";
+      record.status = "UNKNOWN";
+    }
+    return this.outcomeOf(record);
+  }
+
+  private startReconcile(holdId: string): Promise<ReconcileOutcome> {
+    const provider = this.requirePayments();
+    const hold = typeof holdId === "string" ? this.holds.get(holdId) : undefined;
+    if (!hold) throw new BookingError("UNKNOWN_HOLD", "no such hold");
+    if (hold.status === "PAYING") throw new BookingError("PAYMENT_IN_PROGRESS", "the payment has not finished yet");
+    if (hold.status !== "PAYMENT_UNKNOWN") throw new BookingError("NOTHING_TO_RECONCILE", "this hold has no unresolved payment");
+    if (hold.reconciling) throw new BookingError("RECONCILE_IN_PROGRESS", "this hold is already being reconciled");
+    hold.reconciling = true; // claim before the await, like payAndConfirm
+    return this.runLookup(provider, hold, this.paymentLog.get(hold.paymentKey!)!);
+  }
+
+  private async runLookup(provider: PaymentProvider, hold: HoldRecord, record: PaymentRecord): Promise<ReconcileOutcome> {
+    let answer: unknown;
+    let failed = false;
+    try {
+      answer = await withTimeout((signal) => provider.lookup(record.key, signal), this.paymentTimeoutMs);
+    } catch {
+      failed = true;
+    }
+    hold.reconciling = false;
+    this.requireWaitingOn(hold, "PAYMENT_UNKNOWN", record);
+    const now = this.clock.now();
+    if (!failed && answer === null) {
+      // Never charged, and the provider has closed the key, so no late charge can land. Back to ACTIVE with the
+      // original expiry (EXPIRED if that has passed: the seats are then free).
+      hold.status = "ACTIVE";
+      record.status = "NOT_CHARGED";
+      record.settledAt = now;
+      this.reservedReferences.delete(record.reference);
+      return Object.freeze({ outcome: "NOT_CHARGED", hold: this.holdView(hold, now) });
+    }
+    if (!failed && isChargeFor(answer, record.key, record.amountMinor)) {
+      record.settledAt = now;
+      this.settleCharged(hold, record, answer, now);
+      return Object.freeze({ outcome: "BOOKED", booking: this.bookingView(this.bookings.get(record.reference)!) });
+    }
+    return Object.freeze({ outcome: "STILL_UNKNOWN", hold: this.holdView(hold, now) });
+  }
+
+  /** Defensive: after an await the hold must still be waiting on exactly this attempt. */
+  private requireWaitingOn(hold: HoldRecord, status: StoredHoldStatus, record: PaymentRecord): void {
+    if (hold.status !== status || hold.paymentKey !== record.key) {
+      throw new Error(`internal: hold ${hold.id} changed while waiting on ${record.key}`);
+    }
+  }
+
+  /** Money was taken: book, whatever the clock says (the seats were never given up while paying). */
+  private settleCharged(hold: HoldRecord, record: PaymentRecord, charge: Charge, now: number): void {
+    record.status = "CHARGED";
+    record.chargeId = charge.chargeId;
+    this.reservedReferences.delete(record.reference);
+    this.commitBooking(hold, record.reference, now, charge.chargeId);
+  }
+
+  private outcomeOf(record: PaymentRecord): PaymentOutcome {
+    const now = this.clock.now();
+    const hold = this.holds.get(record.holdId)!;
+    switch (record.status) {
+      case "CHARGED":
+        return Object.freeze({ outcome: "BOOKED", booking: this.bookingView(this.bookings.get(record.reference)!) });
+      case "DECLINED":
+        return Object.freeze({ outcome: "DECLINED", hold: this.holdView(hold, now) });
+      case "UNKNOWN":
+        return Object.freeze({ outcome: "UNKNOWN", hold: this.holdView(hold, now) });
+      case "NOT_CHARGED":
+        return Object.freeze({ outcome: "NOT_CHARGED", hold: this.holdView(hold, now) });
+      case "PENDING":
+        throw new Error(`internal: ${record.key} is pending but has no promise`);
+    }
   }
 
   // ---- tests only --------------------------------------------------------------------------------------------
@@ -445,6 +729,9 @@ export class TicketBookingSystem {
       ]),
       holds: sortedEntries(this.holds),
       bookings: sortedEntries(this.bookings),
+      payments: sortedEntries(this.paymentLog),
+      clientKeys: sortedEntries(this.clientKeys),
+      reservedReferences: [...this.reservedReferences].sort(),
     });
   }
 }
