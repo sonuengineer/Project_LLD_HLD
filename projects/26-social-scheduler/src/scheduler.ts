@@ -16,7 +16,7 @@ import { randomUUID } from "node:crypto";
 import { systemClock, type Clock } from "./clock.js";
 import { SchedulerError } from "./errors.js";
 import type { FakeChannelProvider } from "./providers.js";
-import type { ChannelDelivery, ProviderResult, ScheduledPost } from "./types.js";
+import type { ChannelDelivery, ProviderResult, ScheduledPost, SchedulerSnapshot } from "./types.js";
 
 export const MAX_CONTENT_LENGTH = 2000;
 export const MAX_CLIENT_REQUEST_ID_LENGTH = 255;
@@ -32,6 +32,25 @@ export interface SchedulerOptions {
   maxAttempts?: number;
   initialBackoffMs?: number;
   maxBackoffMs?: number;
+  // Stage 3: state to start from (a snapshot read back from the data file). Any channel found mid-attempt
+  // (inFlightSince set) is dead-lettered as `interrupted` -- at-most-once, never re-sent automatically. Any
+  // still-pending channel with no provider registered any more is dead-lettered as CHANNEL_NOT_CONFIGURED.
+  restore?: SchedulerSnapshot;
+  // Stage 3: the durability barrier. When set, tick() marks every due channel in flight (attempts + 1,
+  // inFlightSince) and awaits this BEFORE calling any provider; the caller persists exportState() here. If it
+  // rejects, tick() undoes the markers, calls no provider, and rejects with COMMIT_FAILED.
+  commitBeforeSend?: () => Promise<void>;
+  // Stage 3: how far in the past a scheduledAt may be and still be accepted (it is then simply due at once).
+  // Default 0 = the stage 1 rule exactly. The app sets it so "post now" and a minute-granular time picker are
+  // not rejected because the clock moved between the caller reading it and this check reading it.
+  pastToleranceMs?: number;
+}
+
+// Stage 3: one channel that restore() changed instead of resuming, so the caller can log it.
+export interface RecoveredChannel {
+  postId: string;
+  channel: string;
+  reason: "INTERRUPTED" | "CHANNEL_NOT_CONFIGURED";
 }
 
 export interface SchedulePostRequest {
@@ -71,6 +90,9 @@ export class SocialScheduler {
   private readonly posts = new Map<string, PostRecord>();
   private readonly idempotency = new Map<string, string>(); // clientRequestId -> postId
   private readonly dispatching = new Set<string>(); // "postId:channel" currently awaiting provider.send()
+  private readonly commitBeforeSend: (() => Promise<void>) | undefined;
+  private readonly pastToleranceMs: number;
+  readonly recovered: RecoveredChannel[] = []; // stage 3: what restore changed, empty without `restore`
 
   constructor(options: SchedulerOptions) {
     if (!options.providers || Object.keys(options.providers).length === 0) {
@@ -87,6 +109,69 @@ export class SocialScheduler {
     if (!Number.isFinite(this.maxBackoffMs) || this.maxBackoffMs < this.initialBackoffMs) {
       throw new RangeError("maxBackoffMs must be >= initialBackoffMs");
     }
+    this.commitBeforeSend = options.commitBeforeSend;
+    this.pastToleranceMs = options.pastToleranceMs ?? 0;
+    if (!Number.isFinite(this.pastToleranceMs) || this.pastToleranceMs < 0) throw new RangeError("pastToleranceMs must be >= 0");
+    if (options.restore) this.importSnapshot(options.restore);
+  }
+
+  // ---- stage 3: persistence ----
+
+  // A deep copy of the whole state as plain data. Safe to JSON.stringify and to hand to restore later.
+  exportState(): SchedulerSnapshot {
+    return { version: 1, posts: [...this.posts.values()].map((r) => this.toPublicPost(r)) };
+  }
+
+  // Validates the whole snapshot for self-consistency before storing anything ("an error means nothing
+  // happened" -- a bad snapshot leaves the scheduler empty, it does not half-load).
+  private importSnapshot(snapshot: SchedulerSnapshot): void {
+    const ids = new Set<string>();
+    const keys = new Set<string>();
+    for (const post of snapshot.posts) {
+      if (ids.has(post.id)) throw new SchedulerError("INVALID_SNAPSHOT", `snapshot has post id ${post.id} twice`);
+      if (keys.has(post.clientRequestId)) throw new SchedulerError("INVALID_SNAPSHOT", `snapshot has clientRequestId ${post.clientRequestId} twice`);
+      ids.add(post.id);
+      keys.add(post.clientRequestId);
+    }
+    for (const post of snapshot.posts) {
+      const record: PostRecord = { ...structuredClone(post), fingerprint: fingerprintOf(post.content, post.channels, post.scheduledAt) };
+      for (const delivery of Object.values(record.deliveries)) {
+        const inFlightSince = delivery.inFlightSince;
+        delete delivery.inFlightSince;
+        if (delivery.status !== "pending") continue;
+        if (inFlightSince !== undefined) {
+          // At-most-once: the process stopped after the barrier wrote "about to send" and before the result was
+          // recorded. The platform may already show the post; sending again could double-post. A human decides.
+          delivery.status = "dead_letter";
+          delivery.interrupted = true;
+          delivery.lastError = `INTERRUPTED: the process stopped during attempt ${delivery.attempts} (started ${new Date(inFlightSince).toISOString()}); it may or may not have been posted -- check the channel, then retry if it is missing`;
+          this.recovered.push({ postId: record.id, channel: delivery.channel, reason: "INTERRUPTED" });
+        } else if (!this.providers[delivery.channel]) {
+          delivery.status = "dead_letter";
+          delivery.lastError = `CHANNEL_NOT_CONFIGURED: no provider for channel "${delivery.channel}" at restart -- add it back to the config, then retry`;
+          this.recovered.push({ postId: record.id, channel: delivery.channel, reason: "CHANNEL_NOT_CONFIGURED" });
+        }
+      }
+      this.posts.set(record.id, record);
+      this.idempotency.set(record.clientRequestId, record.id);
+    }
+  }
+
+  // Stage 3: puts ONE dead-lettered channel back to pending, due now, with a fresh attempt budget
+  // (maxAttempts = attempts so far + the scheduler's maxAttempts). `attempts` and `lastError` are kept: they are
+  // history, and editPost's "already attempted" rule must keep seeing them.
+  retryChannel(postId: string, channel: string): ScheduledPost {
+    const record = this.requirePostRecord(postId);
+    const delivery = this.requirePostChannel(record, channel);
+    if (delivery.status !== "dead_letter") {
+      throw new SchedulerError("CHANNEL_NOT_DEAD_LETTERED", `channel ${channel} of post ${postId} is ${delivery.status}; only a dead_letter channel can be retried`);
+    }
+    if (!this.providers[channel]) throw new SchedulerError("UNKNOWN_CHANNEL", `no provider registered for channel "${channel}"`);
+    delivery.status = "pending";
+    delivery.maxAttempts = delivery.attempts + this.maxAttempts;
+    delivery.nextAttemptAt = this.clock.now();
+    delete delivery.interrupted;
+    return this.toPublicPost(record);
   }
 
   // Validates everything up front ("an error means nothing happened"): a throw here changes no state and leaves
@@ -219,15 +304,34 @@ export class SocialScheduler {
         }
       }
     }
-    for (const { record, delivery } of due) this.dispatching.add(`${record.id}:${delivery.channel}`);
+    // Claim + count each attempt SYNCHRONOUSLY, before any await (editPost relies on attempts > 0, cancel on
+    // `dispatching`). Stage 3 also stamps inFlightSince here so the barrier below can persist it.
+    for (const { record, delivery } of due) {
+      this.dispatching.add(`${record.id}:${delivery.channel}`);
+      delivery.attempts += 1;
+      delivery.inFlightSince = now;
+    }
+    if (due.length > 0 && this.commitBeforeSend) {
+      try {
+        await this.commitBeforeSend();
+      } catch (err) {
+        // Nothing was sent: undo the claim exactly, so the error means nothing happened.
+        for (const { record, delivery } of due) {
+          delivery.attempts -= 1;
+          delete delivery.inFlightSince;
+          this.dispatching.delete(`${record.id}:${delivery.channel}`);
+        }
+        throw new SchedulerError("COMMIT_FAILED", `could not persist the in-flight marker, no provider was called: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     await Promise.all(due.map(({ record, delivery }) => this.dispatchChannel(record, delivery)));
     return due.length;
   }
 
+  // Called with delivery.attempts already incremented and the channel already in `dispatching` (see tick()).
   private async dispatchChannel(record: PostRecord, delivery: ChannelDelivery): Promise<void> {
     const key = `${record.id}:${delivery.channel}`;
     try {
-      delivery.attempts += 1;
       const provider = this.providers[delivery.channel]!;
       let result: ProviderResult;
       try {
@@ -254,6 +358,7 @@ export class SocialScheduler {
         }
       }
     } finally {
+      delete delivery.inFlightSince;
       this.dispatching.delete(key);
     }
   }
@@ -313,7 +418,7 @@ export class SocialScheduler {
 
   private requireFutureScheduledAt(scheduledAt: unknown): number {
     const shaped = this.requireScheduledAtShape(scheduledAt);
-    if (shaped < this.clock.now()) throw new SchedulerError("SCHEDULED_AT_IN_PAST", "scheduledAt must not be in the past");
+    if (shaped < this.clock.now() - this.pastToleranceMs) throw new SchedulerError("SCHEDULED_AT_IN_PAST", "scheduledAt must not be in the past");
     return shaped;
   }
 

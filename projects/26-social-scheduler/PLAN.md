@@ -1,7 +1,10 @@
 # B22 Social Media Post Scheduler (low-level design): plan
 
 Status (2026-11-28): stage 1 DONE -- 84 tests, 35 mutation checks, all caught. Stage 2 DONE -- 90 tests (+6),
-13 new mutation checks (+13), all caught, no survivors.
+13 new mutation checks (+13), all caught, no survivors. Stage 3 DONE -- usable day to day: JSON data file,
+Mastodon/Bluesky/console providers, `npm start` web page; 222 tests (+132), 30 new mutation checks (see
+README.md "Mutation checks" for the survivors and how each was closed). Mastodon and Bluesky were tested ONLY
+against a local fake HTTP server, never against the real services.
 
 ## Why this project
 
@@ -89,6 +92,7 @@ real network.
 |---|---|---|
 | 1 | Schedule a post against N channels with idempotent scheduling, per-channel fan-out and status, `tick()`-driven due dispatch, retry with exponential backoff and dead-letter, cancel/edit before dispatch; randomized invariant test; mutation checks | DONE 2026-11-28 |
 | 2 | Retryable-vs-permanent distinction on provider failures: `ProviderResult`'s failed variant gains an optional `retryable` field; a permanent failure (`retryable: false`) dead-letters its channel immediately instead of retrying until `maxAttempts` | DONE 2026-11-28 |
+| 3 | Day-to-day app: JSON data file with atomic writes and at-most-once restart semantics, Mastodon + Bluesky + console providers over built-in fetch, validated config, `npm start` runner (timer loop + 127.0.0.1 page + JSON API), graceful shutdown, `retryChannel` for dead letters | DONE 2026-11-28 |
 
 ## Stage 2 decisions (one recommendation each)
 
@@ -134,8 +138,88 @@ real network.
   broke 12 existing stage-1 tests (including the original dead-letter-after-`maxAttempts` test), proving those
   tests really do pin stage 1's "default is retryable" behavior rather than just happening to pass.
 
+## Stage 3 decisions (numbered, one recommendation each, with what was rejected)
+
+1. **Storage is one JSON file holding the whole snapshot, rewritten atomically on every change** (write
+   `<file>.tmp-<pid>-<n>` in the same folder, `fsync` it, `rename` it over the real file; saves are queued so an
+   older snapshot can never land last). Node 20 has no `node:sqlite`. Rejected: `better-sqlite3` (a native
+   module -- on Windows that can mean Visual Studio build tools, for a single-user app with tens of posts);
+   an append-only event log (needs compaction and a replay step, much more code for no benefit at this size);
+   `lowdb` or similar (a dependency for ~100 lines). Rewriting the whole file is O(posts) per save; at one
+   person's posting volume that is microseconds. On Windows a rename over a file another process holds open
+   briefly fails with EPERM/EBUSY, so the rename is retried up to 5 times, 40 ms apart.
+2. **Restart semantics are AT-MOST-ONCE, enforced by a durability barrier before every send.** `tick()` marks each
+   due channel in flight (`attempts + 1`, `inFlightSince`) and awaits `commitBeforeSend` -- the service saves the
+   snapshot there -- BEFORE calling any provider. A channel the data file still shows in flight at startup may or
+   may not have reached the platform, so restore dead-letters it with `interrupted: true` and an
+   `INTERRUPTED: ...` `lastError`; it is never re-sent automatically. The owner checks the platform and presses
+   Retry if the post is missing. Rejected: at-least-once (re-send on restart) -- a double post is public and
+   embarrassing, while a missed post is visible on the page and fixed with one click; and Bluesky has no
+   idempotency key to make a re-send safe. Rejected: no barrier (saving only after the send) -- a crash between
+   the platform accepting the post and the save would silently re-send it, which is at-least-once by accident.
+   If the barrier save fails, `tick()` undoes the markers exactly, calls no provider and rejects with
+   `COMMIT_FAILED` ("an error means nothing happened").
+3. **An interrupted channel is `dead_letter` + `interrupted: true`, not a new status.** Rejected: a fifth
+   `ChannelStatus` such as `unknown` -- every stage 1/2 rule and the randomized invariant test reason about exactly
+   four statuses, and "terminal, needs a human, can be retried" is precisely what `dead_letter` already means.
+4. **`retryChannel(postId, channel)` is added to the library, for `dead_letter` only.** It sets the channel back to
+   `pending`, due now, and raises its budget to `attempts + maxAttempts`. `attempts` and `lastError` are kept.
+   Rejected: resetting `attempts` to 0 -- it would erase history and re-open `editPost` on a post a platform has
+   already seen (editPost's rule is "zero attempts"). That is why `ChannelDelivery.maxAttempts` lost its
+   `readonly`.
+5. **A pending channel whose provider is no longer in the config at restart is dead-lettered as
+   `CHANNEL_NOT_CONFIGURED`.** Rejected: refusing to start (locks the owner out of every other channel until they
+   undo a config edit); leaving it pending (it would fire unexpectedly late, whenever the channel comes back).
+   Retry refuses with `UNKNOWN_CHANNEL` until the channel is configured again.
+6. **Provider error mapping is one rule for every HTTP provider**: network error, per-request timeout
+   (`AbortSignal.timeout`, covering connect, headers and body), 408, 429, 5xx -> retryable; any other 4xx ->
+   `retryable: false`; a 2xx without the id we need -> `retryable: false` with "it may have posted" (the
+   platform most likely posted it, so a blind retry risks a double post). Mastodon sends
+   `Idempotency-Key: <postId>:<channel>`, the same on every attempt of a delivery, so a retry after a timeout
+   whose request did get through returns the original status (Mastodon documents a 1-hour window). Bluesky has
+   no such header: a timeout retry there CAN double-post. Considered and rejected for now: a deterministic
+   record key (`rkey`) per delivery, so a duplicate create fails instead -- it relies on PDS behavior (TID
+   format and timestamp checks) that could not be verified without a real server. Rejected: honoring
+   `Retry-After` on 429 -- the scheduler's backoff is per-scheduler, not per-result; the normal backoff (1 min
+   doubling) is already gentler than any platform's rate window.
+7. **Bluesky session handling: createSession once, keep it in memory, refresh on expiry.** On `401`, or `400`
+   with `ExpiredToken`/`InvalidToken`, call `refreshSession` with the refresh JWT; if the refresh token is
+   rejected too, `createSession` again; then retry `createRecord` exactly once. A refresh that fails retryably
+   (network, 5xx) is reported as retryable without a fresh login. Concurrent sends share one login
+   (single-flight). The session is never written to disk. A post over 300 graphemes is refused permanently
+   without any request (`Intl.Segmenter`, so emoji count as one).
+8. **HTTP server: `node:http`, no framework.** Six routes, one static file; express would add a dependency and a
+   middleware layer for what is a 150-line switch. Rejected: express 4.22.3 (as in project 22) -- nothing here
+   needs routing params beyond `split("/")`, body parsing beyond 15 lines, or middleware.
+9. **Bound to 127.0.0.1, no login, on purpose.** Single user on their own machine; anyone who can reach loopback
+   is already that user. Two cheap guards stop OTHER WEBSITES in the same browser: every POST must be
+   `Content-Type: application/json` (a cross-site page cannot send that without a CORS preflight, which this
+   server never answers), and the `Host` header must be `127.0.0.1:<port>` or `localhost:<port>` (defeats DNS
+   rebinding). Rejected: a bearer token -- it would have to be typed into or embedded in the page, and the two
+   guards above already cover the real threats for a loopback-only service.
+10. **The timer is a `setTimeout` chain, not `setInterval`.** The next round is scheduled only after the previous
+    round's sends and saves finish, so a slow platform can never stack rounds on top of each other.
+11. **Graceful stop waits for the in-flight round, up to a grace period, then abandons it.** Ctrl+C: stop
+    scheduling rounds, close the HTTP server, wait up to `5 x requestTimeoutMs + 5 s` (Bluesky's worst case is 5
+    sequential capped requests), save, exit. Abandoning is safe by decision 2: the file keeps the in-flight
+    marker, so the next start dead-letters it as interrupted. A second Ctrl+C exits at once with the same
+    outcome.
+12. **A small past tolerance for `scheduledAt` (`pastToleranceMs`, library default 0, app default 60 s).** Found
+    during the live run: "post now" failed with `SCHEDULED_AT_IN_PAST` because the server read the clock and the
+    scheduler read it again a millisecond later; the page's minute-granular picker has the same problem. With
+    the library default at 0, every stage 1/2 test and rule is unchanged. Rejected: "now" as a special value in
+    the core API (changes `SchedulePostRequest`'s shape and the fingerprint).
+13. **API mutation then save; if the save fails, answer 500 and keep the change in memory.** The next successful
+    save writes it. Rejected: rolling back the in-memory change -- it needs an undo for every operation, and the
+    change is already valid; only its durability is late. The page shows the 500 message.
+14. **Config: one `ConfigError` listing every problem, placeholders detected, https required (http only for
+    loopback), relative paths resolved against the config file's folder, `"enabled": false` per channel.** The
+    example config ships with only the console channel enabled, so `copy` + `npm start` works with no accounts.
+
 ## Not in scope
 
-Real social platform APIs (and OAuth to them), per-channel content length/format rules (Twitter's 280 characters
-vs LinkedIn's 3000), media attachments, a job queue with leases for multiple concurrent dispatch workers, an HTTP
-API, analytics/engagement tracking, scheduling recurring posts, draft/approval workflows, team permissions.
+OAuth app registration flows (the owner pastes a token / app password), per-channel content length/format rules
+beyond Bluesky's 300-grapheme pre-check, media attachments, a job queue with leases for multiple dispatch
+workers or several app instances on one data file, analytics/engagement tracking, recurring posts,
+draft/approval workflows, team permissions, editing a post from the page (the library supports it, the page
+does not expose it yet).

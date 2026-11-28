@@ -10,12 +10,21 @@ export interface ChannelDelivery {
   readonly channel: string;
   status: ChannelStatus;
   attempts: number; // how many times a provider.send() was actually called for this channel
-  readonly maxAttempts: number;
+  // The attempt budget. Fixed at schedule time; only retryChannel() (stage 3) raises it, to attempts + the
+  // scheduler's maxAttempts, so a manual retry gets a fresh budget without rewriting `attempts` (history).
+  maxAttempts: number;
   nextAttemptAt: number; // not dispatched before this epoch ms; meaningless once status is no longer "pending"
   providerId?: string; // set once status is "sent"
   lastError?: string; // the most recent failure reason (kept even after dead_letter, for diagnostics)
   sentAt?: number;
   canceledAt?: number;
+  // Stage 3: set (epoch ms) from just before a provider.send() starts until its result is recorded. It is what
+  // the durability barrier (SchedulerOptions.commitBeforeSend) writes to disk before the network call, so a
+  // restart can tell "this attempt may have reached the platform" apart from "never tried".
+  inFlightSince?: number;
+  // Stage 3: true when a restart found this channel mid-attempt (inFlightSince set) and dead-lettered it instead
+  // of sending again -- the at-most-once rule. The post may or may not be live on the platform; a human checks.
+  interrupted?: boolean;
 }
 
 export interface ScheduledPost {
@@ -43,4 +52,11 @@ export interface OutboundPost {
 // Mirrors project 21 (notification)'s `SendResult.retryable` in name and meaning; optional here (instead of
 // required there) specifically so stage 1's existing ProviderResult-returning code needs no changes -- see
 // PLAN.md Stage 2 decisions.
-export type ProviderResult = { status: "sent"; providerId: string } | { status: "failed"; reason: string; retryable?: boolean };
+// Stage 3: the plain-data form of the whole scheduler state, as written to the JSON data file. Idempotency keys
+// and fingerprints are NOT stored: both are derived from the posts on restore, so they can never disagree.
+export interface SchedulerSnapshot {
+  version: 1;
+  posts: ScheduledPost[];
+}
+
+export type ProviderResult ={ status: "sent"; providerId: string } | { status: "failed"; reason: string; retryable?: boolean };
