@@ -4,12 +4,12 @@ A simplified, WireGuard-style point-to-point encrypted tunnel: an X25519 handsha
 ChaCha20-Poly1305 transport with a sliding-window anti-replay check, wired to real UDP loopback sockets. There
 is no kernel TUN device -- see "Known and NOT handled" for exactly what that means and why.
 
-Status (2026-11-28): stage 1 DONE, stage 2 (periodic session rekeying) DONE -- 82 tests, 42 mutation checks (1
-survivor from stage 1, closed; 0 survivors from stage 2). Details in [PLAN.md](PLAN.md).
+Status (2026-11-28): stage 1 DONE, stage 2 (periodic session rekeying) DONE -- 86 tests, 49 mutation checks (1
+survivor from stage 1, closed; 2 survivors from the stage 2 key-confirmation fix, closed). Details in [PLAN.md](PLAN.md).
 
 ```
 npm ci
-npm test        # 82 tests
+npm test        # 86 tests
 npm run demo    # two peers handshake and exchange packets over real loopback UDP, with a replay and a
                 # tampered packet both deliberately shown being dropped, then a session rekey happening
                 # transparently with traffic still flowing across the boundary
@@ -142,7 +142,7 @@ See [PLAN.md](PLAN.md) for the full reasoning. In short:
 | test/peer.test.ts | 16 | end-to-end handshake + transport in both directions, `UNKNOWN_PEER`/`NO_SESSION`/`HANDSHAKE_IN_PROGRESS` guards, the initiator's wrong-static-key case (AUTH_FAILED) and the responder's wrong-expected-key case (UNTRUSTED_PEER) as two distinct failure paths, malformed handshake messages rejected not thrown, a response with no matching pending handshake, replay and tamper rejected through the full API, re-trusting a peer under a corrected key, re-handshaking the same peer after a prior handshake already completed |
 | test/transport.test.ts | 8 | the same handshake/transport/replay/tamper scenarios again but over REAL UDP loopback sockets end to end (app write -> encrypt -> UDP send -> UDP receive -> decrypt -> app deliver), both directions, several packets in order, `connect()` timing out when the static key is wrong, `sendRawTo` validation |
 | test/invariants.test.ts | 5 | randomized (5 seeds x 300 packets) over real UDP sockets: a shuffled/duplicated/tampered dispatch schedule, asserting every original payload is delivered to the right `InMemoryTunDevice` exactly once with no corruption regardless of delivery order, and every duplicate/tampered packet is dropped and never delivered |
-| test/rekey.test.ts | 17 | (stage 2) time- and message-count-based triggers fire at the exact configured boundary and not before; a responder-role session never rekeys on its own; no duplicate rekey attempt while one is already pending; a packet encrypted just before a rekey still decrypts after the new session exists; old and new sessions' anti-replay windows are independent (same counter value accepted on each); the old session is retired after its grace period, both via an explicit `pruneRetiredSessions()` call and automatically through `decryptPacket()`; a rapid second rekey immediately retires an already-retiring older session; a lost rekey `HANDSHAKE_INIT` leaves the old session fully usable and a later retry succeeds; `abandonStaleRekeyAttempts` never touches a pending FIRST handshake; role is pinned at first establishment even if the non-initiating side manually re-handshakes; a `startRekeyTimer`/`stopRekeyTimer`/`close()` real-timer lifecycle test; a real-UDP test sending packets across two rekey boundaries with zero packet loss and zero corruption |
+| test/rekey.test.ts | 21 | (stage 2) time- and message-count-based triggers fire at the exact configured boundary and not before; a responder-role session never rekeys on its own; no duplicate rekey attempt while one is already pending; a packet encrypted just before a rekey still decrypts after the new session exists; old and new sessions' anti-replay windows are independent (same counter value accepted on each); the old session is retired after its grace period, both via an explicit `pruneRetiredSessions()` call and automatically through `decryptPacket()`; a rapid second rekey immediately retires an already-retiring older session; a lost rekey `HANDSHAKE_INIT` leaves the old session fully usable and a later retry succeeds; a lost rekey `HANDSHAKE_RESPONSE` leaves BOTH directions working on the old session (the responder does not switch to keys the initiator never got) and a retry succeeds; the responder switches its sending only after a packet authenticates on the new session, and a forged one never triggers the switch; an unconfirmed responder-side session is dropped, not leaked, when superseded; over real UDP, an idle initiator's empty keepalive alone confirms a rekey and is never delivered to the app; `abandonStaleRekeyAttempts` never touches a pending FIRST handshake; role is pinned at first establishment even if the non-initiating side manually re-handshakes; a `startRekeyTimer`/`stopRekeyTimer`/`close()` real-timer lifecycle test; a real-UDP test sending packets across two rekey boundaries with zero packet loss and zero corruption |
 
 ## Mutation checks
 
@@ -184,6 +184,29 @@ survivors, so no test gaps to close this time.
 | `Peer.encryptPacket` | RK15 the `NO_SESSION` guard removed (crashes instead of rejecting) |
 | `VpnNode.checkRekey` | TK1 a due rekey never actually calls `initiateHandshake`/sends anything, TK2 the HANDSHAKE_INIT is built but never put on the wire |
 | `VpnNode` timer lifecycle | TK3 `stopRekeyTimer` no longer calls `clearInterval` (timer keeps firing), TK4 `close()` no longer stops the rekey timer |
+
+### Mutation checks -- stage 2 follow-up (key confirmation)
+
+The first stage 2 version had a real bug no test caught: on a rekey the RESPONDER switched to the new keys the
+moment it sent its `HANDSHAKE_RESPONSE`. If that response was lost, the initiator never got the new keys, so
+every packet the responder sent was dropped until a retry got through. The fix is WireGuard's key
+confirmation rule: the responder holds the new session as `next`, keeps sending on the old one, and switches
+only when a packet actually authenticates on `next` (`VpnNode` sends an empty keepalive right after a rekey
+so an idle initiator still confirms it). 7 breaks, same method as above. 5 caught on the first run; 2
+survived and were real gaps, now closed:
+
+- **RC6 / RC7**: a dead unconfirmed `next` (replaced by a retry, or superseded by a handshake the other way)
+  left in the receive lookup map. Nothing can ever decrypt on it, so no public method could see the
+  difference -- but it is a receiverId leaked forever, once per lost rekey response. Added
+  `Peer.reachableSessionCount()` (observability only, like `sessionGeneration`) and two tests asserting only
+  current + retiring remain.
+
+| Area | Breaks |
+|---|---|
+| `Peer.receiveHandshakeInit` | RC1 the responder switches immediately on a rekey (the original bug), RC6 a retried init leaves the previous unconfirmed `next` reachable (closed, see above) |
+| `Peer.decryptPacket` | RC2 `next` promoted before its packet authenticates (a forged packet would trigger the switch), RC3 `next` never promoted |
+| `Peer.installSession` | RC7 a superseded unconfirmed `next` left reachable (closed, see above) |
+| `VpnNode` | RC4 no keepalive sent after a rekey, RC5 the keepalive delivered to the app's TUN device |
 
 ## Known and NOT handled
 

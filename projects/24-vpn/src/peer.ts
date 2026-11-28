@@ -76,12 +76,20 @@ interface SessionEntry {
 // session ever installed for this peer name (1 = the original handshake, 2+ = each rekey after it) -- it is
 // not used for anything protocol-level, just so a caller can observe "a rekey happened" (see
 // Peer.sessionGeneration, used by the demo and by tests that need to know a rekey has actually completed).
+//
+// `next` exists only on the RESPONDER side of a rekey: the session a fresh HANDSHAKE_INIT just derived, which
+// the responder has NOT switched to yet, because it cannot know the initiator ever received its
+// HANDSHAKE_RESPONSE. Switching immediately would mean a lost response silently breaks the responder's whole
+// send direction (the initiator would have no session for the new receiverId) until a retry succeeds. So the
+// responder keeps sending on `current` and promotes `next` only once a packet actually decrypts on it -- that
+// packet is proof the initiator has the new keys (WireGuard's "key confirmation" rule; see PLAN.md).
 interface PeerSessionState {
   current: Session;
   establishedAt: number;
   role: "initiator" | "responder";
   generation: number;
   retiring?: { receiverId: number; retireAt: number };
+  next?: Session;
 }
 
 export class Peer {
@@ -138,6 +146,14 @@ export class Peer {
     return this.peerSessions.get(peerName)?.generation;
   }
 
+  // Observability only. How many receiverIds incoming packets can currently be routed to (current, retiring
+  // and unconfirmed `next` sessions, across all peers). Lets a test prove a dead unconfirmed session is
+  // actually dropped rather than leaking forever -- nothing could ever decrypt on one, so it is invisible
+  // through every other public method.
+  reachableSessionCount(): number {
+    return this.sessionsByReceiverId.size;
+  }
+
   // Initiator side. Returns the HANDSHAKE_INIT bytes to send to `peerName`; the caller (transport.ts) is
   // responsible for actually putting them on the wire. Works just as well to RE-handshake an already-
   // established peer (that is exactly what a rekey is, from this method's point of view -- see checkRekey()).
@@ -175,8 +191,10 @@ export class Peer {
     return false;
   }
 
-  // Responder side. Installs the responder's half of the session as a side effect of a successful call --
-  // the responder is done the moment it hands back a response, it does not wait for anything further.
+  // Responder side. On a FIRST handshake, installs the responder's half of the session right away. On a
+  // rekey (a session with this peer already exists), the new session is only held as `next` and the
+  // responder keeps sending on its current one until a packet decrypts on `next` (see PeerSessionState) --
+  // so a lost HANDSHAKE_RESPONSE costs nothing: the old session keeps working in both directions.
   receiveHandshakeInit(data: Buffer): HandshakeInitResult {
     const opened = openHandshakeInit(this.staticPrivateKey, data);
     if (!opened.ok) return { ok: false, reason: opened.reason };
@@ -197,7 +215,19 @@ export class Peer {
       opened.dhSE,
     );
 
-    this.installSession(peerName, derived.sendKey, derived.recvKey, derived.responderReceiverId, opened.initiatorReceiverId, "responder");
+    const session = new Session(derived.sendKey, derived.recvKey, derived.responderReceiverId, opened.initiatorReceiverId);
+    const existing = this.peerSessions.get(peerName);
+    if (existing) {
+      // A rekey: hold the new session as `next` until the initiator proves it has it (see PeerSessionState).
+      // A retried HANDSHAKE_INIT (because our earlier response was lost) simply replaces an older unconfirmed
+      // `next` -- the initiator never derived those keys, so nothing can ever arrive on them.
+      if (existing.next) this.sessionsByReceiverId.delete(existing.next.myReceiverId);
+      existing.next = session;
+      this.sessionsByReceiverId.set(session.myReceiverId, { peerName, session });
+    } else {
+      // First-ever handshake: there is no older session to fall back on, so install it as current right away.
+      this.installSession(peerName, session, "responder");
+    }
     return { ok: true, peerName, response: derived.message };
   }
 
@@ -216,12 +246,14 @@ export class Peer {
     if (!opened.ok) return { ok: false, reason: opened.reason };
 
     this.pendingHandshakes.delete(fields.initiatorReceiverId);
-    this.installSession(pending.peerName, opened.keys.sendKey, opened.keys.recvKey, pending.initiatorReceiverId, opened.keys.responderReceiverId, "initiator");
+    const session = new Session(opened.keys.sendKey, opened.keys.recvKey, pending.initiatorReceiverId, opened.keys.responderReceiverId);
+    this.installSession(pending.peerName, session, "initiator");
     return { ok: true, peerName: pending.peerName };
   }
 
-  // Installs a brand new session for `peerName`, as either the ORIGINAL handshake or a rekey -- both go
-  // through this one path. `defaultRole` is only used the very first time a session is installed for this
+  // Installs a brand new session for `peerName` as CURRENT, as either the ORIGINAL handshake or a rekey. Called
+  // by the initiator on a valid response, by the responder for a first-ever handshake, and by decryptPacket()
+  // when the responder promotes a confirmed `next`. `defaultRole` is only used the very first time a session is installed for this
   // peer name (role never changes across a rekey: see PLAN.md's "Stage 2 decisions", point 3).
   //
   // If a session already exists, this IS a rekey: the previous session is not torn down, it is marked
@@ -230,20 +262,16 @@ export class Peer {
   // learning about the new ones still decrypts correctly. Only ONE retiring generation is ever kept -- if a
   // previous retiring session had not yet reached its own grace deadline, it is dropped right now instead
   // (see PLAN.md for why that bound is deliberate).
-  private installSession(
-    peerName: string,
-    sendKey: Buffer,
-    recvKey: Buffer,
-    myReceiverId: number,
-    peerReceiverId: number,
-    defaultRole: "initiator" | "responder",
-  ): void {
-    const session = new Session(sendKey, recvKey, myReceiverId, peerReceiverId);
+  private installSession(peerName: string, session: Session, defaultRole: "initiator" | "responder"): void {
     const now = this.clock.now();
     const previous = this.peerSessions.get(peerName);
 
     if (previous?.retiring) {
       this.sessionsByReceiverId.delete(previous.retiring.receiverId);
+    }
+    // An unconfirmed `next` that is not the session being installed is dead: this install supersedes it.
+    if (previous?.next && previous.next !== session) {
+      this.sessionsByReceiverId.delete(previous.next.myReceiverId);
     }
 
     this.peerSessions.set(peerName, {
@@ -253,7 +281,7 @@ export class Peer {
       generation: (previous?.generation ?? 0) + 1,
       retiring: previous ? { receiverId: previous.current.myReceiverId, retireAt: now + this.rekeyGraceMs } : undefined,
     });
-    this.sessionsByReceiverId.set(myReceiverId, { peerName, session });
+    this.sessionsByReceiverId.set(session.myReceiverId, { peerName, session });
   }
 
   encryptPacket(peerName: string, payload: Buffer): Buffer {
@@ -276,6 +304,11 @@ export class Peer {
     const aad = transportAad(fields.receiverId, fields.counter);
     const result = entry.session.decrypt(fields.counter, fields.ciphertext, fields.tag, aad);
     if (!result.ok) return result;
+    // Key confirmation: the first authenticated packet on an unconfirmed `next` proves the initiator has the
+    // new keys, so only NOW does the responder switch its own sending over (old current becomes retiring).
+    // Promotion happens only after decrypt() succeeded -- a forged or replayed packet can never trigger it.
+    const state = this.peerSessions.get(entry.peerName);
+    if (state?.next === entry.session) this.installSession(entry.peerName, entry.session, state.role);
     return { ok: true, peerName: entry.peerName, payload: result.payload };
   }
 

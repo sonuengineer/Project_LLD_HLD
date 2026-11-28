@@ -14,6 +14,10 @@ import type { Peer } from "./peer.js";
 import { InMemoryTunDevice } from "./tun.js";
 import { MessageType, peekMessageType } from "./wire.js";
 
+// An authenticated, empty transport packet. Never delivered to the TUN device (so an app can't send a
+// zero-length packet through this tunnel -- a real IP packet is never empty, so nothing is lost).
+const KEEPALIVE = Buffer.alloc(0);
+
 interface Address {
   host: string;
   port: number;
@@ -158,6 +162,12 @@ export class VpnNode {
       }
       this.remotes.set(result.peerName, from);
       this.activePeerName ??= result.peerName;
+      // After a REKEY, the responder keeps sending on the old keys until a packet arrives on the new ones
+      // (key confirmation, see peer.ts). If our app happens to be idle, that packet might not come before the
+      // old session's grace period ends -- so send an empty keepalive on the new session right away.
+      if ((this.peer.sessionGeneration(result.peerName) ?? 0) > 1) {
+        this.sendRawTo(result.peerName, this.peer.encryptPacket(result.peerName, KEEPALIVE));
+      }
       const waiter = this.pendingConnects.get(result.peerName);
       if (waiter) {
         this.pendingConnects.delete(result.peerName);
@@ -169,6 +179,7 @@ export class VpnNode {
         this.emitDropped(`transport packet dropped: ${result.reason}`);
         return;
       }
+      if (result.payload.length === 0) return; // keepalive: its job (confirming the session) is already done
       this.tun.deliver(result.payload);
     } else {
       this.emitDropped("unrecognized message type");

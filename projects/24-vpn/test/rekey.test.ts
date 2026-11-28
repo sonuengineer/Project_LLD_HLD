@@ -3,19 +3,26 @@
 // whole thing over real UDP loopback sockets, like test/transport.test.ts and test/invariants.test.ts do.
 import { afterEach, describe, expect, it } from "vitest";
 import { ManualClock } from "../src/clock.js";
-import { VpnError } from "../src/errors.js";
 import { Peer } from "../src/peer.js";
 import { VpnNode } from "../src/transport.js";
 import { trustedPeerPair, waitFor } from "./helpers.js";
 
 // Runs one full handshake (initial, or a rekey -- the wire exchange is identical either way) directly
-// between two Peer instances, with no transport in between. Mirrors test/peer.test.ts's own helper.
+// between two Peer instances, with no transport in between. Mirrors test/peer.test.ts's own helper. After a
+// REKEY it also delivers the empty keepalive VpnNode sends on the new session, because that packet is what
+// lets the responder confirm the new keys and switch its own sending to them (see peer.ts).
 function handshake(initiator: Peer, responder: Peer): void {
   const msg1 = initiator.initiateHandshake(responder.name);
   const resultInit = responder.receiveHandshakeInit(msg1);
   if (!resultInit.ok) throw new Error(`handshake init rejected: ${resultInit.reason}`);
   const resultResp = initiator.receiveHandshakeResponse(resultInit.response);
   if (!resultResp.ok) throw new Error(`handshake response rejected: ${resultResp.reason}`);
+  if ((initiator.sessionGeneration(responder.name) ?? 0) > 1) confirm(initiator, responder);
+}
+
+function confirm(initiator: Peer, responder: Peer): void {
+  const keepalive = responder.decryptPacket(initiator.encryptPacket(responder.name, Buffer.alloc(0)));
+  if (!keepalive.ok) throw new Error(`keepalive rejected: ${keepalive.reason}`);
 }
 
 describe("session rekeying", () => {
@@ -160,9 +167,79 @@ describe("session rekeying", () => {
     if (!resultInit.ok) return;
     const resultResp = alice.receiveHandshakeResponse(resultInit.response);
     expect(resultResp.ok).toBe(true);
+    expect(alice.sessionGeneration("bob")).toBe(2);
+    expect(bob.sessionGeneration("alice")).toBe(1); // bob has not seen proof alice has the new keys yet
 
+    confirm(alice, bob);
+    expect(bob.sessionGeneration("alice")).toBe(2);
+  });
+
+  it("a LOST rekey HANDSHAKE_RESPONSE leaves both directions working on the old session, and a retry then succeeds", () => {
+    const clock = new ManualClock(0);
+    const { a: alice, b: bob } = trustedPeerPair("alice", "bob", { clock, rekeyAfterMs: 1000, rekeyRetryMs: 500 });
+    handshake(alice, bob);
+    clock.advance(1000);
+
+    expect(alice.checkRekey(clock.now())).toHaveLength(1);
+    const lostAttempt = bob.receiveHandshakeInit(alice.initiateHandshake("bob"));
+    expect(lostAttempt.ok).toBe(true); // bob answered -- but the response never reaches alice
+
+    // The bug this test guards: bob must NOT have switched to keys alice never received.
+    const bobToAlice = bob.encryptPacket("alice", Buffer.from("bob, after answering a lost rekey"));
+    expect(alice.decryptPacket(bobToAlice)).toEqual({ ok: true, peerName: "bob", payload: Buffer.from("bob, after answering a lost rekey") });
+    const aliceToBob = alice.encryptPacket("bob", Buffer.from("alice, still on the old session"));
+    expect(bob.decryptPacket(aliceToBob)).toEqual({ ok: true, peerName: "alice", payload: Buffer.from("alice, still on the old session") });
+    expect(bob.sessionGeneration("alice")).toBe(1);
+
+    // alice's retry arrives; bob replaces its unconfirmed attempt and this time the response gets through.
+    clock.advance(500);
+    expect(alice.checkRekey(clock.now())).toEqual([{ peerName: "bob", reason: "TIME" }]);
+    handshake(alice, bob);
     expect(alice.sessionGeneration("bob")).toBe(2);
     expect(bob.sessionGeneration("alice")).toBe(2);
+
+    const afterRekey = bob.encryptPacket("alice", Buffer.from("bob, on the confirmed new session"));
+    expect(alice.decryptPacket(afterRekey)).toEqual({ ok: true, peerName: "bob", payload: Buffer.from("bob, on the confirmed new session") });
+    // The session bob derived for the lost attempt was dropped, not leaked: only current + retiring remain.
+    expect(bob.reachableSessionCount()).toBe(2);
+  });
+
+  it("an unconfirmed responder-side session is dropped when a handshake the other way supersedes it", () => {
+    const { a: alice, b: bob } = trustedPeerPair("alice", "bob");
+    handshake(alice, bob);
+    expect(bob.receiveHandshakeInit(alice.initiateHandshake("bob")).ok).toBe(true); // response lost
+    expect(bob.reachableSessionCount()).toBe(2); // current + unconfirmed next
+
+    // bob now re-handshakes alice himself and it completes: that install supersedes the unconfirmed next.
+    const init = alice.receiveHandshakeInit(bob.initiateHandshake("alice"));
+    if (!init.ok) throw new Error("init rejected");
+    expect(bob.receiveHandshakeResponse(init.response).ok).toBe(true);
+    expect(bob.reachableSessionCount()).toBe(2); // new current + retiring; the dead next is gone
+  });
+
+  it("the responder keeps sending on the old session until a packet arrives on the new one, then switches", () => {
+    const { a: alice, b: bob } = trustedPeerPair("alice", "bob");
+    handshake(alice, bob);
+    const msg1 = alice.initiateHandshake("bob");
+    const resultInit = bob.receiveHandshakeInit(msg1);
+    if (!resultInit.ok) throw new Error("rekey init rejected");
+    expect(alice.receiveHandshakeResponse(resultInit.response).ok).toBe(true);
+
+    // Before confirmation bob still sends on the old session -- which alice keeps as retiring, so it decrypts.
+    const beforeConfirm = bob.encryptPacket("alice", Buffer.from("old keys"));
+    expect(alice.decryptPacket(beforeConfirm).ok).toBe(true);
+
+    // A forged packet aimed at bob's unconfirmed session must NOT trigger the switch.
+    const forged = alice.encryptPacket("bob", Buffer.from("x"));
+    forged[forged.length - 1] = (forged[forged.length - 1]! ^ 0xff) & 0xff;
+    expect(bob.decryptPacket(forged)).toEqual({ ok: false, reason: "AUTH_FAILED" });
+    expect(bob.sessionGeneration("alice")).toBe(1);
+
+    // A real packet on the new session confirms it: bob switches, and its next send uses the new keys.
+    expect(bob.decryptPacket(alice.encryptPacket("bob", Buffer.from("new keys"))).ok).toBe(true);
+    expect(bob.sessionGeneration("alice")).toBe(2);
+    const afterConfirm = bob.encryptPacket("alice", Buffer.from("new keys, bob side"));
+    expect(alice.decryptPacket(afterConfirm)).toEqual({ ok: true, peerName: "bob", payload: Buffer.from("new keys, bob side") });
   });
 
   it("a second rekey landing before the first's grace period elapses immediately retires the earlier retiring session", () => {
@@ -196,7 +273,9 @@ describe("session rekeying", () => {
 
     clock.advance(200); // well past rekeyRetryMs
     alice.checkRekey(clock.now()); // the stale-rekey-attempt sweep must NOT touch this: it is not a rekey
-    expect(() => alice.initiateHandshake("bob")).toThrow(VpnError); // still HANDSHAKE_IN_PROGRESS -- never abandoned
+    // Still pending -- never abandoned. Asserts on `code`, not the class: `toThrow(VpnError)` here flaked about
+    // 1 run in 10 on Windows (the thrown error was a VpnError, but from a second loaded copy of errors.ts).
+    expect(() => alice.initiateHandshake("bob")).toThrow(expect.objectContaining({ code: "HANDSHAKE_IN_PROGRESS" }));
   });
 
   it("the original RESPONDER manually re-handshaking does not make it eligible for automatic rekeying", () => {
@@ -291,6 +370,33 @@ describe("session rekeying over real UDP loopback", () => {
 
     expect(receivedAtB.map((p) => p.toString("utf8")).sort()).toEqual(sentTexts.slice().sort());
     expect(peerB.sessionGeneration("alice")).toBe(3);
+  });
+
+  it("an idle initiator's keepalive alone confirms a rekey, so the responder switches without any app traffic", async () => {
+    const clock = new ManualClock(0);
+    const peerA = new Peer("alice", { clock, rekeyAfterMs: 50 });
+    const peerB = new Peer("bob", { clock });
+    peerA.trustPeer("bob", peerB.staticPublicKey);
+    peerB.trustPeer("alice", peerA.staticPublicKey);
+    const a = new VpnNode(peerA);
+    const b = new VpnNode(peerB);
+    openNodes.push(a, b);
+    const portB = await b.bind(0, "127.0.0.1");
+    await a.bind(0, "127.0.0.1");
+    await a.connect("bob", "127.0.0.1", portB);
+    const deliveredAtB: Buffer[] = [];
+    b.tun.onReceive((p) => deliveredAtB.push(p));
+
+    clock.advance(60);
+    a.checkRekey(); // alice sends NOTHING through her TUN from here on
+    await waitFor(() => peerB.sessionGeneration("alice") === 2);
+    expect(deliveredAtB).toEqual([]); // the keepalive did its job without ever reaching bob's app
+
+    const receivedAtA: Buffer[] = [];
+    a.tun.onReceive((p) => receivedAtA.push(p));
+    b.tun.send(Buffer.from("bob on the new session"));
+    await waitFor(() => receivedAtA.length === 1);
+    expect(receivedAtA[0]!.toString("utf8")).toBe("bob on the new session");
   });
 
   it("stopRekeyTimer actually stops the periodic rekey check from firing again", async () => {

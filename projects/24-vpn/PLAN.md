@@ -2,8 +2,9 @@
 
 Status (2026-11-28): stage 1 DONE (X25519 handshake, ChaCha20-Poly1305 transport, sliding-window anti-replay,
 real UDP loopback transport, pseudo-TUN abstraction; 65 tests, 22 mutation checks, 1 survivor closed). Stage 2
-DONE (periodic session rekeying with a bounded grace period for the old session; 82 tests total, 20 new
-mutation checks, 0 survivors).
+DONE (periodic session rekeying with a bounded grace period for the old session; 20 mutation checks, 0
+survivors), plus a key-confirmation fix for a lost rekey response (86 tests total, 7 more mutation checks, 2
+survivors closed -- see point 6 below).
 
 ## Why this project
 
@@ -122,11 +123,12 @@ TLS, SSH, and every other secure-channel protocol -- a VPN is just the applicati
    mean two churned ephemeral keypairs and two sets of pending/retiring bookkeeping in flight for zero benefit
    over the single-dialer shape `VpnNode` already committed to (one node always being the one that called
    `connect()`).
-4. **A lost rekey handshake never touches the still-valid old session -- it is just retried later.** Nothing
-   in `installSession` runs until `receiveHandshakeInit`/`receiveHandshakeResponse` actually succeeds, so a
-   dropped `HANDSHAKE_INIT` (or its response) leaves the current session completely untouched; traffic keeps
-   flowing on it with zero interruption. The half-started attempt sits in `pendingHandshakes` until
-   `rekeyRetryMs` elapses, at which point `checkRekey`'s own `abandonStaleRekeyAttempts` sweep deletes it --
+4. **A lost rekey handshake never touches the still-valid old session -- it is just retried later.** A
+   dropped `HANDSHAKE_INIT` changes nothing on either side. A dropped `HANDSHAKE_RESPONSE` is the subtler case
+   (the responder HAS derived new keys) and is handled by point 6: the responder does not switch to them
+   until they are confirmed, so traffic keeps flowing on the old session in both directions with zero
+   interruption. (The first version of this stage got that wrong -- see point 6.) The half-started attempt
+   sits in `pendingHandshakes` until `rekeyRetryMs` elapses, at which point `checkRekey`'s own `abandonStaleRekeyAttempts` sweep deletes it --
    scoped to ONLY peers that already have an established session (i.e. a rekey attempt, never a first-ever
    `connect()`, which has its own promise-based timeout in `VpnNode` and must not be raced by this). The very
    next `checkRekey` call then sees the same aged session with no pending attempt and retries with a fresh
@@ -137,6 +139,22 @@ TLS, SSH, and every other secure-channel protocol -- a VPN is just the applicati
    counter space starts at 0, completely independent of whatever the retiring session's window looked like
    (tested directly: the same wire counter value, e.g. 0, is accepted once on the old session and once again,
    independently, on the new one).
+6. **The responder switches to new keys only after the initiator proves it has them (key confirmation).** The
+   first version installed the responder's new session as current the moment it built its
+   `HANDSHAKE_RESPONSE`. If that response was lost, the initiator never derived those keys, so every packet the
+   responder sent was addressed to a receiverId the initiator did not know and was dropped -- until a retry
+   finally got through. Only the initiator-to-responder direction survived, and no test exercised it. The fix
+   is the rule real WireGuard uses: on a rekey, the responder stores the new session as `next` (reachable for
+   decrypting, never used for encrypting), keeps sending on `current`, and promotes `next` the first time a
+   packet AUTHENTICATES on it -- that packet is proof the initiator has the keys. Promotion happens only after
+   `decrypt()` succeeds, so a forged packet cannot force the switch. A retried `HANDSHAKE_INIT` replaces an
+   unconfirmed `next` (its keys were never received, so nothing can arrive on it). A first-ever handshake still
+   installs immediately (there is no old session to fall back on). Because an idle initiator might send nothing
+   before the responder's old session ages out, `VpnNode` sends an empty, authenticated keepalive on the new
+   session right after every rekey response; an empty payload is never delivered to the TUN device (a real IP
+   packet is never empty). Trade-off accepted: a packet the initiator sent on a superseded `next` that arrives
+   after a later retry replaced it is dropped -- same as WireGuard, and it only happens on a link that has
+   already lost a handshake message.
 
 Also decided along the way:
 - **No internal timer anywhere in this stage.** `Peer.checkRekey()` takes `now` as a parameter (defaulting to
