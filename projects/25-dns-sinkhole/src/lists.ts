@@ -6,7 +6,7 @@
  * so queries keep being answered during a rebuild -- and they are answered against the OLD list, because the
  * new one is a brand-new BlockList object nobody can see until it is complete and the caller hands it to
  * SinkholeProxy.replaceLists() in one assignment. Never "clear the live list and refill it": a query landing
- * between chunks would see a half-built list (test/lists.test.ts proves this cannot happen).
+ * between chunks would see a half-built list (test/app.test.ts proves this cannot happen).
  */
 import { BlockList } from "./blocklist.js";
 
