@@ -25,7 +25,13 @@ export type BookingErrorCode =
   | "PAYMENT_UNRESOLVED" // the hold is PAYMENT_UNKNOWN: it must be reconciled first; it is never charged blindly again
   | "IDEMPOTENCY_KEY_REUSED" // this user already used this idempotency key for a different hold
   | "NOTHING_TO_RECONCILE" // reconcile() on a hold that is not PAYMENT_UNKNOWN
-  | "RECONCILE_IN_PROGRESS"; // another reconcile() of the same hold is still waiting for the provider
+  | "RECONCILE_IN_PROGRESS" // another reconcile of the same hold (or refund) is still waiting for the provider
+  // stage 3: cancellation and refunds
+  | "HOLD_ABANDONED" // the hold's payment stayed unknown too long; its seats were given back
+  | "ALREADY_CANCELLED" // the booking is already cancelled (whatever state its refund is in)
+  | "CANCELLATION_CLOSED" // the show has started: a booking can no longer be cancelled
+  | "UNKNOWN_REFUND" // reconcileRefund() of a refund case that does not exist
+  | "REFUND_IN_PROGRESS"; // reconcileRefund() while that refund's provider call is still in flight
 
 export class BookingError extends Error {
   constructor(

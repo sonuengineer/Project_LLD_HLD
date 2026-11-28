@@ -13,16 +13,36 @@
 //    all see PAYING and are refused. While PAYING or PAYMENT_UNKNOWN the seats stay held whatever the clock says.
 // 4. After the await nothing is re-checked except "is the hold still mine" (it must be: nothing else can write a
 //    PAYING hold), and the outcome is applied in one synchronous block.
+//
+// Stage 3 adds cancellation with refunds, under the same rules:
+// 5. Cancelling claims synchronously: the booking is marked cancelled, its refund amount fixed by the policy, and its
+//    seats given back, all before the refund call is sent. So it can't be cancelled twice, and a refund can't start
+//    twice. The booking never goes back to CONFIRMED, so a freed seat can never be sold twice.
+// 6. A refund is owed until it is done: an unknown refund is looked up (never sent again blindly), a definite
+//    failure is retried under a NEW key. One refund per booking, at most the amount fixed at cancel time.
+// 7. A payment unknown for longer than unknownHoldLimitMs (or still unknown at the show's start) is ABANDONED by
+//    sweep(): the seats are freed; if the charge is found later it is refunded in full instead of booked.
 
 import { randomUUID } from "node:crypto";
-import { systemClock, type Clock } from "./clock.js";
+import { systemClock, systemTimers, type Clock, type Timers } from "./clock.js";
 import { BookingError } from "./errors.js";
-import { PaymentDeclinedError, isChargeFor, withTimeout, type Charge, type PaymentProvider } from "./payments.js";
+import {
+  PaymentDeclinedError,
+  isChargeFor,
+  isRefundFor,
+  withTimeout,
+  type Charge,
+  type PaymentProvider,
+  type Refund,
+} from "./payments.js";
 import { cryptoRandomInt, makeReference, type RandomInt } from "./reference.js";
+import { DEFAULT_REFUND_POLICY, checkRefundPolicy, refundForMinor } from "./refund-policy.js";
 import { SeatMap, type SeatInfo } from "./seat-map.js";
 import type {
   Availability,
   Booking,
+  BookingStatus,
+  CancelOutcome,
   Hold,
   HoldStatus,
   PaymentAttempt,
@@ -30,11 +50,15 @@ import type {
   PaymentOutcome,
   Quote,
   QuoteLine,
+  RefundCaseView,
+  RefundPolicy,
   ScreenInput,
   SeatStatus,
   SeatView,
   ReconcileOutcome,
   ShowInput,
+  ShowView,
+  SweepReport,
   VenueInput,
 } from "./types.js";
 
@@ -57,8 +81,16 @@ export interface BookingSystemOptions {
    * only way to book. When absent, payAndConfirm and reconcile are refused (INVALID_REQUEST).
    */
   payments?: PaymentProvider;
-  /** Deadline for one charge or one lookup; on timeout the outcome is UNKNOWN. Default 30 seconds. */
+  /** Deadline for one charge, refund or lookup; on timeout the outcome is UNKNOWN. Default 30 seconds. */
   paymentTimeoutMs?: number;
+  /** Stage 3: schedules that deadline. Default real setTimeout; pass a ManualClock to drive it from a test. */
+  timers?: Timers;
+  /** Stage 3: refund tiers for cancellation. Default DEFAULT_REFUND_POLICY (100% >= 24 h, 50% >= 2 h, else 0). */
+  refundPolicy?: RefundPolicy;
+  /** Stage 3: sweep() abandons a payment still unknown this long after it started. Default 30 minutes. */
+  unknownHoldLimitMs?: number;
+  /** Stage 3: sweep() retries a failed refund until it has made this many attempts. Default 5. */
+  maxRefundAttempts?: number;
 }
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -83,7 +115,7 @@ interface ShowRecord {
   seatMap: SeatMap;
   /** seatId -> holdId. May point at an expired or (never, by construction) finished hold; always check. */
   heldBy: Map<string, string>;
-  /** seatId -> booking reference. Permanent in stage 1. */
+  /** seatId -> booking reference of the live booking. Removed only when that booking is cancelled (stage 3). */
   bookedBy: Map<string, string>;
   /** userId -> holdId of that user's latest hold on this show. Active only if the hold is. */
   holdByUser: Map<string, string>;
@@ -130,6 +162,42 @@ interface BookingRecord {
   totalMinor: number;
   createdAt: number;
   chargeId?: string;
+  /** Stage 3: set once, when cancelled; the booking never goes back. */
+  cancelledAt?: number;
+  refundMinor?: number;
+  /** The refund case, when a refund is due (refundMinor > 0). */
+  refundCaseId?: string;
+}
+
+type RefundCaseStatus = RefundCaseView["status"];
+
+/** A refund the system owes, until it is REFUNDED. At most one attempt is ever in flight or unknown. */
+interface RefundCase {
+  id: string;
+  kind: RefundCaseView["kind"];
+  holdId: string;
+  bookingReference?: string;
+  chargeId: string;
+  amountMinor: number;
+  status: RefundCaseStatus;
+  /** Attempt n is sent under the provider key `${id}:r${n}`. */
+  attempts: number;
+  /** The provider key of the latest attempt. */
+  key?: string;
+  reconciling: boolean;
+  refundId?: string;
+  createdAt: number;
+  settledAt?: number;
+}
+
+interface RefundAttempt {
+  key: string;
+  caseId: string;
+  amountMinor: number;
+  status: "PENDING" | "REFUNDED" | "FAILED" | "UNKNOWN" | "NOT_REFUNDED";
+  refundId?: string;
+  startedAt: number;
+  settledAt?: number;
 }
 
 function invalid(message: string): never {
@@ -158,6 +226,10 @@ export class TicketBookingSystem {
   private readonly newId: () => string;
   private readonly payments: PaymentProvider | undefined;
   private readonly paymentTimeoutMs: number;
+  private readonly timers: Timers;
+  private readonly refundPolicy: RefundPolicy;
+  private readonly unknownHoldLimitMs: number;
+  private readonly maxRefundAttempts: number;
 
   private readonly venues = new Map<string, { id: string; name: string }>();
   private readonly screens = new Map<string, ScreenRecord>();
@@ -172,6 +244,10 @@ export class TicketBookingSystem {
   private readonly reservedReferences = new Set<string>();
   /** provider key -> the outcome promise of a PAYING attempt (a double-submit gets the same promise). */
   private readonly inFlight = new Map<string, Promise<PaymentOutcome>>();
+  /** Stage 3: refund case id (booking reference, or payment key for an orphan) -> case. */
+  private readonly refundCases = new Map<string, RefundCase>();
+  /** Refund provider key -> attempt, kept for good. */
+  private readonly refundLog = new Map<string, RefundAttempt>();
 
   constructor(options: BookingSystemOptions = {}) {
     this.clock = options.clock ?? systemClock;
@@ -185,6 +261,12 @@ export class TicketBookingSystem {
     this.payments = options.payments;
     this.paymentTimeoutMs = nonNegativeInt("paymentTimeoutMs", options.paymentTimeoutMs ?? 30_000);
     if (this.paymentTimeoutMs < 1) invalid("paymentTimeoutMs must be at least 1");
+    this.timers = options.timers ?? systemTimers;
+    this.refundPolicy = checkRefundPolicy(options.refundPolicy ?? DEFAULT_REFUND_POLICY);
+    this.unknownHoldLimitMs = nonNegativeInt("unknownHoldLimitMs", options.unknownHoldLimitMs ?? 30 * MINUTE_MS);
+    if (this.unknownHoldLimitMs < 1) invalid("unknownHoldLimitMs must be at least 1");
+    this.maxRefundAttempts = nonNegativeInt("maxRefundAttempts", options.maxRefundAttempts ?? 5);
+    if (this.maxRefundAttempts < 1) invalid("maxRefundAttempts must be at least 1");
   }
 
   // ---- setup -------------------------------------------------------------------------------------------------
@@ -309,6 +391,9 @@ export class TicketBookingSystem {
     if (hold.status === "PAYMENT_UNKNOWN") {
       throw new BookingError("PAYMENT_UNRESOLVED", "the last payment's outcome is unknown; it must be reconciled first");
     }
+    if (hold.status === "ABANDONED") {
+      throw new BookingError("HOLD_ABANDONED", "the payment stayed unknown too long; the seats were given back");
+    }
     if (now >= hold.expiresAt) throw new BookingError("HOLD_EXPIRED", "hold has expired; its seats may be taken");
     return hold;
   }
@@ -363,7 +448,16 @@ export class TicketBookingSystem {
     });
   }
 
+  /** A booking's status is derived from whether it was cancelled and where its refund case is. */
+  private bookingStatus(b: BookingRecord): BookingStatus {
+    if (b.cancelledAt === undefined) return "CONFIRMED";
+    if (b.refundCaseId === undefined) return "CANCELLED";
+    const status = this.refundCases.get(b.refundCaseId)!.status;
+    return status === "REFUNDED" ? "CANCELLED" : status;
+  }
+
   private bookingView(b: BookingRecord): Booking {
+    const refundId = b.refundCaseId === undefined ? undefined : this.refundCases.get(b.refundCaseId)!.refundId;
     return Object.freeze({
       reference: b.reference,
       holdId: b.holdId,
@@ -374,10 +468,40 @@ export class TicketBookingSystem {
       totalMinor: b.totalMinor,
       createdAt: b.createdAt,
       ...(b.chargeId !== undefined ? { chargeId: b.chargeId } : {}),
+      status: this.bookingStatus(b),
+      ...(b.cancelledAt !== undefined ? { cancelledAt: b.cancelledAt } : {}),
+      ...(b.refundMinor !== undefined ? { refundMinor: b.refundMinor } : {}),
+      ...(refundId !== undefined ? { refundId } : {}),
+    });
+  }
+
+  private refundCaseView(c: RefundCase): RefundCaseView {
+    return Object.freeze({
+      id: c.id,
+      kind: c.kind,
+      holdId: c.holdId,
+      ...(c.bookingReference !== undefined ? { bookingReference: c.bookingReference } : {}),
+      chargeId: c.chargeId,
+      amountMinor: c.amountMinor,
+      status: c.status,
+      attempts: c.attempts,
+      ...(c.refundId !== undefined ? { refundId: c.refundId } : {}),
+      createdAt: c.createdAt,
+      ...(c.settledAt !== undefined ? { settledAt: c.settledAt } : {}),
     });
   }
 
   // ---- reads -------------------------------------------------------------------------------------------------
+
+  /** Every show, in id order, with whether it still takes holds. Says nothing about who holds what. */
+  listShows(): ShowView[] {
+    const now = this.clock.now();
+    return [...this.shows.values()]
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .map((s) =>
+        Object.freeze({ id: s.id, screenId: s.screenId, title: s.title, startsAt: s.startsAt, salesOpen: now < this.salesCloseAt(s) }),
+      );
+  }
 
   /** Price a seat set without holding it. Same validation as holdSeats, but availability is not checked. */
   quote(showId: string, seatIds: readonly string[]): Quote {
@@ -522,10 +646,16 @@ export class TicketBookingSystem {
     }
   }
 
-  /** Reconcile every PAYMENT_UNKNOWN hold that is not already being reconciled, all at once. */
+  /** Reconcile every unresolved payment (see isUnresolved) that is not already being reconciled, all at once. */
   async reconcileAll(): Promise<Array<{ holdId: string; result: ReconcileOutcome }>> {
-    const ids = [...this.holds.values()].filter((h) => h.status === "PAYMENT_UNKNOWN" && !h.reconciling).map((h) => h.id);
+    const ids = [...this.holds.values()].filter((h) => this.isUnresolved(h) && !h.reconciling).map((h) => h.id);
     return Promise.all(ids.map(async (holdId) => ({ holdId, result: await this.reconcile(holdId) })));
+  }
+
+  /** PAYMENT_UNKNOWN, or ABANDONED while its last attempt is still UNKNOWN (the money question is still open). */
+  private isUnresolved(hold: HoldRecord): boolean {
+    if (hold.status === "PAYMENT_UNKNOWN") return true;
+    return hold.status === "ABANDONED" && this.paymentLog.get(hold.paymentKey!)!.status === "UNKNOWN";
   }
 
   /** The owner's view of every payment attempt on a hold, oldest first. */
@@ -606,6 +736,7 @@ export class TicketBookingSystem {
       answer = await withTimeout(
         (signal) => provider.charge({ idempotencyKey: record.key, amountMinor: record.amountMinor, holdId: hold.id }, signal),
         this.paymentTimeoutMs,
+        this.timers,
       );
     } catch (e) {
       if (e instanceof PaymentDeclinedError) declined = true;
@@ -638,7 +769,7 @@ export class TicketBookingSystem {
     const hold = typeof holdId === "string" ? this.holds.get(holdId) : undefined;
     if (!hold) throw new BookingError("UNKNOWN_HOLD", "no such hold");
     if (hold.status === "PAYING") throw new BookingError("PAYMENT_IN_PROGRESS", "the payment has not finished yet");
-    if (hold.status !== "PAYMENT_UNKNOWN") throw new BookingError("NOTHING_TO_RECONCILE", "this hold has no unresolved payment");
+    if (!this.isUnresolved(hold)) throw new BookingError("NOTHING_TO_RECONCILE", "this hold has no unresolved payment");
     if (hold.reconciling) throw new BookingError("RECONCILE_IN_PROGRESS", "this hold is already being reconciled");
     hold.reconciling = true; // claim before the await, like payAndConfirm
     return this.runLookup(provider, hold, this.paymentLog.get(hold.paymentKey!)!);
@@ -648,28 +779,51 @@ export class TicketBookingSystem {
     let answer: unknown;
     let failed = false;
     try {
-      answer = await withTimeout((signal) => provider.lookup(record.key, signal), this.paymentTimeoutMs);
+      answer = await withTimeout((signal) => provider.lookup(record.key, signal), this.paymentTimeoutMs, this.timers);
     } catch {
       failed = true;
     }
     hold.reconciling = false;
-    this.requireWaitingOn(hold, "PAYMENT_UNKNOWN", record);
+    const abandoned = hold.status === "ABANDONED";
+    this.requireWaitingOn(hold, abandoned ? "ABANDONED" : "PAYMENT_UNKNOWN", record);
     const now = this.clock.now();
     if (!failed && answer === null) {
       // Never charged, and the provider has closed the key, so no late charge can land. Back to ACTIVE with the
-      // original expiry (EXPIRED if that has passed: the seats are then free).
-      hold.status = "ACTIVE";
+      // original expiry (EXPIRED if that has passed: the seats are then free). An abandoned hold stays abandoned:
+      // its seats were given back already and may belong to someone else now.
       record.status = "NOT_CHARGED";
       record.settledAt = now;
-      this.reservedReferences.delete(record.reference);
+      if (!abandoned) {
+        hold.status = "ACTIVE";
+        this.reservedReferences.delete(record.reference);
+      }
       return Object.freeze({ outcome: "NOT_CHARGED", hold: this.holdView(hold, now) });
     }
     if (!failed && isChargeFor(answer, record.key, record.amountMinor)) {
       record.settledAt = now;
+      if (abandoned || now >= this.shows.get(hold.showId)!.startsAt) {
+        // Charged, but there is nothing to sell any more: the seats were given back, or the show has started.
+        // No booking; the whole charge is refunded (stage 3 decision 7).
+        if (!abandoned) this.abandonHold(hold, record);
+        record.status = "CHARGED";
+        record.chargeId = answer.chargeId;
+        const refundCase = this.openRefundCase("ORPHAN", record.key, hold.id, answer.chargeId, record.amountMinor, now);
+        const refund = await this.startRefundAttempt(refundCase);
+        return Object.freeze({ outcome: "ORPHAN_REFUND", hold: this.holdView(hold, this.clock.now()), refund });
+      }
       this.settleCharged(hold, record, answer, now);
       return Object.freeze({ outcome: "BOOKED", booking: this.bookingView(this.bookings.get(record.reference)!) });
     }
     return Object.freeze({ outcome: "STILL_UNKNOWN", hold: this.holdView(hold, now) });
+  }
+
+  /** PAYMENT_UNKNOWN -> ABANDONED: the seats and the reserved reference are given back. */
+  private abandonHold(hold: HoldRecord, record: PaymentRecord): void {
+    const show = this.shows.get(hold.showId)!;
+    for (const l of hold.lines) show.heldBy.delete(l.seatId);
+    show.holdByUser.delete(hold.userId);
+    this.reservedReferences.delete(record.reference);
+    hold.status = "ABANDONED";
   }
 
   /** Defensive: after an await the hold must still be waiting on exactly this attempt. */
@@ -692,7 +846,10 @@ export class TicketBookingSystem {
     const hold = this.holds.get(record.holdId)!;
     switch (record.status) {
       case "CHARGED":
-        return Object.freeze({ outcome: "BOOKED", booking: this.bookingView(this.bookings.get(record.reference)!) });
+        // Charged without a booking only when the hold was abandoned. (Its reserved reference was given back then,
+        // so record.reference may belong to someone else's booking now: go through the hold, never the record.)
+        if (hold.status !== "CONFIRMED") return Object.freeze({ outcome: "ABANDONED", hold: this.holdView(hold, now) });
+        return Object.freeze({ outcome: "BOOKED", booking: this.bookingView(this.bookings.get(hold.bookingReference!)!) });
       case "DECLINED":
         return Object.freeze({ outcome: "DECLINED", hold: this.holdView(hold, now) });
       case "UNKNOWN":
@@ -701,6 +858,227 @@ export class TicketBookingSystem {
         return Object.freeze({ outcome: "NOT_CHARGED", hold: this.holdView(hold, now) });
       case "PENDING":
         throw new Error(`internal: ${record.key} is pending but has no promise`);
+    }
+  }
+
+  // ---- cancellation and refunds (stage 3) --------------------------------------------------------------------
+
+  /**
+   * Cancel a booking (owner only, before the show starts). Refusals (UNKNOWN_BOOKING, ALREADY_CANCELLED,
+   * CANCELLATION_CLOSED, bad input) reject at once and change nothing. Otherwise, before this method returns: the
+   * refund is fixed by the policy, the booking is cancelled for good and its seats are AVAILABLE again. The promise
+   * resolves once the refund call settles: CANCELLED (refunded, or nothing due), REFUND_UNKNOWN (reconcileRefund /
+   * sweep will look it up), REFUND_FAILED (definitely not refunded; sweep retries under a new key).
+   */
+  cancelBooking(reference: string, userId: string): Promise<CancelOutcome> {
+    try {
+      return this.startCancel(reference, userId);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+
+  /**
+   * Operator step for a refund case: REFUND_UNKNOWN -> look the attempt's key up (found -> REFUNDED; not found ->
+   * REFUND_FAILED, the key now closed; lookup failed -> unchanged). REFUND_FAILED -> a new attempt under a new key
+   * (safe: the last one definitely refunded nothing). Never sends a second refund while one may have landed.
+   */
+  reconcileRefund(caseId: string): Promise<RefundCaseView> {
+    try {
+      return this.startRefundReconcile(caseId);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+
+  /** Operator view of one refund case. */
+  getRefundCase(caseId: string): RefundCaseView {
+    const c = typeof caseId === "string" ? this.refundCases.get(caseId) : undefined;
+    if (!c) throw new BookingError("UNKNOWN_REFUND", "no such refund");
+    return this.refundCaseView(c);
+  }
+
+  /** Operator view of every refund case, oldest first. */
+  listRefundCases(): RefundCaseView[] {
+    return [...this.refundCases.values()].map((c) => this.refundCaseView(c));
+  }
+
+  /**
+   * The background job (main.ts runs it on an interval; tests call it directly). In order: reconcile every
+   * unresolved payment; abandon every payment still unknown unknownHoldLimitMs after it started, or at the show's
+   * start (seats freed); then look up every unknown refund and retry every failed one under maxRefundAttempts.
+   * Items already being worked on are skipped, so overlapping sweeps are safe (they just do less).
+   */
+  async sweep(): Promise<SweepReport> {
+    const payments = await this.reconcileAll();
+    const now = this.clock.now();
+    const abandoned: string[] = [];
+    for (const h of this.holds.values()) {
+      if (h.status !== "PAYMENT_UNKNOWN" || h.reconciling) continue;
+      const record = this.paymentLog.get(h.paymentKey!)!;
+      if (now - record.startedAt >= this.unknownHoldLimitMs || now >= this.shows.get(h.showId)!.startsAt) {
+        this.abandonHold(h, record);
+        abandoned.push(h.id);
+      }
+    }
+    const due = [...this.refundCases.values()].filter(
+      (c) => !c.reconciling && (c.status === "REFUND_UNKNOWN" || (c.status === "REFUND_FAILED" && c.attempts < this.maxRefundAttempts)),
+    );
+    const refunds = await Promise.all(due.map(async (c) => ({ caseId: c.id, result: await this.reconcileRefund(c.id) })));
+    const needsAttention = [...this.refundCases.values()]
+      .filter((c) => c.status === "REFUND_FAILED" && c.attempts >= this.maxRefundAttempts)
+      .map((c) => c.id);
+    return { payments, abandoned, refunds, needsAttention };
+  }
+
+  private startCancel(reference: string, userId: string): Promise<CancelOutcome> {
+    const now = this.clock.now();
+    checkUser(userId);
+    const b = typeof reference === "string" ? this.bookings.get(reference) : undefined;
+    if (!b || b.userId !== userId) throw new BookingError("UNKNOWN_BOOKING", "no such booking for this user");
+    if (b.cancelledAt !== undefined) throw new BookingError("ALREADY_CANCELLED", "this booking is already cancelled");
+    const show = this.shows.get(b.showId)!;
+    if (now >= show.startsAt) throw new BookingError("CANCELLATION_CLOSED", "the show has started; it can no longer be cancelled");
+    // An unpaid (stage 1) booking has nothing to refund.
+    const refundMinor = b.chargeId === undefined ? 0 : refundForMinor(this.refundPolicy, b.totalMinor, show.startsAt - now);
+    if (refundMinor > 0) this.requirePayments(); // always there when a chargeId is; checked before any write anyway
+
+    // Every check passed: cancel for good and give the seats back, before the refund's await.
+    for (const l of b.lines) show.bookedBy.delete(l.seatId);
+    b.cancelledAt = now;
+    b.refundMinor = refundMinor;
+    if (refundMinor === 0) return Promise.resolve(this.cancelOutcome(b));
+    const refundCase = this.openRefundCase("CANCELLATION", b.reference, b.holdId, b.chargeId!, refundMinor, now, b.reference);
+    b.refundCaseId = refundCase.id;
+    return this.startRefundAttempt(refundCase).then(() => this.cancelOutcome(b));
+  }
+
+  private cancelOutcome(b: BookingRecord): CancelOutcome {
+    const booking = this.bookingView(b);
+    const s = booking.status;
+    if (s !== "CANCELLED" && s !== "REFUND_UNKNOWN" && s !== "REFUND_FAILED") {
+      throw new Error(`internal: cancel of ${b.reference} settled as ${s}`);
+    }
+    return Object.freeze({ outcome: s, booking });
+  }
+
+  private openRefundCase(
+    kind: RefundCase["kind"],
+    id: string,
+    holdId: string,
+    chargeId: string,
+    amountMinor: number,
+    now: number,
+    bookingReference?: string,
+  ): RefundCase {
+    if (this.refundCases.has(id)) throw new Error(`internal: refund case ${id} opened twice`);
+    const c: RefundCase = {
+      id,
+      kind,
+      holdId,
+      ...(bookingReference !== undefined ? { bookingReference } : {}),
+      chargeId,
+      amountMinor,
+      status: "REFUND_FAILED", // nothing sent yet; startRefundAttempt moves it to REFUNDING at once
+      attempts: 0,
+      reconciling: false,
+      createdAt: now,
+    };
+    this.refundCases.set(id, c);
+    return c;
+  }
+
+  /** Claim (synchronously) and send one refund attempt under a fresh key. Only from REFUND_FAILED. */
+  private startRefundAttempt(c: RefundCase): Promise<RefundCaseView> {
+    const provider = this.requirePayments();
+    if (c.status !== "REFUND_FAILED") throw new Error(`internal: new refund attempt on ${c.id} while ${c.status}`);
+    c.status = "REFUNDING";
+    c.attempts++;
+    const key = `${c.id}:r${c.attempts}`;
+    c.key = key;
+    const attempt: RefundAttempt = { key, caseId: c.id, amountMinor: c.amountMinor, status: "PENDING", startedAt: this.clock.now() };
+    this.refundLog.set(key, attempt);
+    return this.runRefund(provider, c, attempt);
+  }
+
+  private async runRefund(provider: PaymentProvider, c: RefundCase, attempt: RefundAttempt): Promise<RefundCaseView> {
+    let answer: unknown;
+    let declined = false;
+    let failed = false;
+    try {
+      answer = await withTimeout(
+        (signal) => provider.refund(c.chargeId, attempt.amountMinor, attempt.key, signal),
+        this.paymentTimeoutMs,
+        this.timers,
+      );
+    } catch (e) {
+      if (e instanceof PaymentDeclinedError) declined = true;
+      else failed = true;
+    }
+    this.requireRefundWaitingOn(c, "REFUNDING", attempt);
+    const now = this.clock.now();
+    attempt.settledAt = now;
+    if (declined) {
+      // A definite no: nothing was refunded, so a later attempt under a new key is safe.
+      attempt.status = "FAILED";
+      c.status = "REFUND_FAILED";
+    } else if (!failed && isRefundFor(answer, attempt.key, c.chargeId, attempt.amountMinor)) {
+      this.settleRefunded(c, attempt, answer, now);
+    } else {
+      // The refund MAY have been made. Never send another one blindly; reconcileRefund() will look it up.
+      attempt.status = "UNKNOWN";
+      c.status = "REFUND_UNKNOWN";
+    }
+    return this.refundCaseView(c);
+  }
+
+  private startRefundReconcile(caseId: string): Promise<RefundCaseView> {
+    const provider = this.requirePayments();
+    const c = typeof caseId === "string" ? this.refundCases.get(caseId) : undefined;
+    if (!c) throw new BookingError("UNKNOWN_REFUND", "no such refund");
+    if (c.status === "REFUNDING") throw new BookingError("REFUND_IN_PROGRESS", "the refund call has not finished yet");
+    if (c.reconciling) throw new BookingError("RECONCILE_IN_PROGRESS", "this refund is already being reconciled");
+    if (c.status === "REFUND_FAILED") return this.startRefundAttempt(c);
+    if (c.status !== "REFUND_UNKNOWN") throw new BookingError("NOTHING_TO_RECONCILE", "this refund is already done");
+    c.reconciling = true; // claim before the await
+    return this.runRefundLookup(provider, c, this.refundLog.get(c.key!)!);
+  }
+
+  private async runRefundLookup(provider: PaymentProvider, c: RefundCase, attempt: RefundAttempt): Promise<RefundCaseView> {
+    let answer: unknown;
+    let failed = false;
+    try {
+      answer = await withTimeout((signal) => provider.lookupRefund(attempt.key, signal), this.paymentTimeoutMs, this.timers);
+    } catch {
+      failed = true;
+    }
+    c.reconciling = false;
+    this.requireRefundWaitingOn(c, "REFUND_UNKNOWN", attempt);
+    const now = this.clock.now();
+    if (!failed && answer === null) {
+      // Never refunded, and the key is closed now: the next attempt (new key) cannot make it two refunds.
+      attempt.status = "NOT_REFUNDED";
+      attempt.settledAt = now;
+      c.status = "REFUND_FAILED";
+    } else if (!failed && isRefundFor(answer, attempt.key, c.chargeId, attempt.amountMinor)) {
+      attempt.settledAt = now;
+      this.settleRefunded(c, attempt, answer, now);
+    }
+    return this.refundCaseView(c);
+  }
+
+  private settleRefunded(c: RefundCase, attempt: RefundAttempt, refund: Refund, now: number): void {
+    attempt.status = "REFUNDED";
+    attempt.refundId = refund.refundId;
+    c.status = "REFUNDED";
+    c.refundId = refund.refundId;
+    c.settledAt = now;
+  }
+
+  /** Defensive, like requireWaitingOn: after an await the case must still be waiting on exactly this attempt. */
+  private requireRefundWaitingOn(c: RefundCase, status: RefundCaseStatus, attempt: RefundAttempt): void {
+    if (c.status !== status || c.key !== attempt.key) {
+      throw new Error(`internal: refund ${c.id} changed while waiting on ${attempt.key}`);
     }
   }
 
@@ -732,6 +1110,8 @@ export class TicketBookingSystem {
       payments: sortedEntries(this.paymentLog),
       clientKeys: sortedEntries(this.clientKeys),
       reservedReferences: [...this.reservedReferences].sort(),
+      refundCases: sortedEntries(this.refundCases),
+      refunds: sortedEntries(this.refundLog),
     });
   }
 }

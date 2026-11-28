@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { FakePaymentProvider } from "../src/fake-payments.js";
 import { MINUTE_MS } from "../src/booking-system.js";
 import type { PaymentProvider } from "../src/payments.js";
-import { expectRefused, expectRefusedAsync, flush, setup, setupPaid, statusOf } from "./helpers.js";
+import { NO_REFUNDS, expectRefused, expectRefusedAsync, flush, setup, setupPaid, statusOf } from "./helpers.js";
 
 const TOTAL = 100000; // A1 + A2, two recliners
 
@@ -159,6 +159,7 @@ describe("payAndConfirm outcomes", () => {
           return bad(req.idempotencyKey, req.amountMinor) as never;
         },
         lookup: async () => null,
+        ...NO_REFUNDS,
       };
       const { sys } = setup({ payments: liar });
       const h = sys.holdSeats("show-1", "alice", ["A1"]);
@@ -172,6 +173,7 @@ describe("payAndConfirm outcomes", () => {
     const mk = (delta: number, keySuffix: string): PaymentProvider => ({
       charge: async (req) => ({ chargeId: "c1", idempotencyKey: req.idempotencyKey + keySuffix, amountMinor: req.amountMinor + delta }),
       lookup: async (key) => ({ chargeId: "c1", idempotencyKey: key + keySuffix, amountMinor: 50000 + delta }),
+      ...NO_REFUNDS,
     });
     for (const [delta, suffix, want] of [[0, "", "BOOKED"], [1, "", "UNKNOWN"], [0, "x", "UNKNOWN"]] as const) {
       const { sys } = setup({ payments: mk(delta, suffix) });
@@ -189,6 +191,7 @@ describe("payAndConfirm outcomes", () => {
       lookup: () => {
         throw new Error("boom");
       },
+      ...NO_REFUNDS,
     };
     const { sys } = setup({ payments: thrower });
     const h = sys.holdSeats("show-1", "alice", ["A1"]);

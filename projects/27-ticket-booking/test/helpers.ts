@@ -3,6 +3,7 @@ import { ManualClock } from "../src/clock.js";
 import { BookingError, type BookingErrorCode } from "../src/errors.js";
 import { MINUTE_MS, TicketBookingSystem, type BookingSystemOptions } from "../src/booking-system.js";
 import { FakePaymentProvider } from "../src/fake-payments.js";
+import type { PaymentProvider } from "../src/payments.js";
 
 export const T0 = 1_000_000_000_000;
 export const START = T0 + 6 * 60 * MINUTE_MS; // show-1 starts 6 hours after T0
@@ -17,10 +18,12 @@ export const ROWS = [
 ];
 export const SEAT_COUNT = 4 + 6 + 6 + 6;
 
-export function setup(options: Omit<BookingSystemOptions, "clock"> = {}) {
+/** `clockTimers: true` (stage 3) makes the ManualClock drive the provider deadlines too. */
+export function setup(options: Omit<BookingSystemOptions, "clock"> & { clockTimers?: boolean } = {}) {
   const clock = new ManualClock(T0);
   let n = 0;
-  const sys = new TicketBookingSystem({ clock, newId: () => `h${++n}`, ...options });
+  const { clockTimers, ...rest } = options;
+  const sys = new TicketBookingSystem({ clock, newId: () => `h${++n}`, ...(clockTimers ? { timers: clock } : {}), ...rest });
   sys.addVenue({ id: "v1", name: "Venue One" });
   sys.addScreen({ id: "s1", venueId: "v1", name: "Screen 1", rows: ROWS });
   sys.addShow({ id: "show-1", screenId: "s1", title: "Matinee", startsAt: START, pricesMinor: { ...PRICES } });
@@ -47,7 +50,10 @@ export function statusOf(sys: TicketBookingSystem, showId: string, seatId: strin
 }
 
 /** Same as setup(), with a fake payment provider (stage 2). */
-export function setupPaid(provider: FakePaymentProvider = new FakePaymentProvider(), options: Omit<BookingSystemOptions, "clock" | "payments"> = {}) {
+export function setupPaid(
+  provider: FakePaymentProvider = new FakePaymentProvider(),
+  options: Omit<BookingSystemOptions, "clock" | "payments"> & { clockTimers?: boolean } = {},
+) {
   return { ...setup({ payments: provider, ...options }), provider };
 }
 
@@ -72,6 +78,17 @@ export async function expectRefusedAsync(
   expect(sys.debugSnapshot()).toEqual(before);
   return caught as BookingError;
 }
+
+/**
+ * Stage 3 made refund / lookupRefund part of PaymentProvider. Hand-written stage 2 providers that never refund
+ * spread this in to satisfy the interface.
+ */
+export const NO_REFUNDS: Pick<PaymentProvider, "refund" | "lookupRefund"> = {
+  refund: async () => {
+    throw new Error("refunds are not used in this test");
+  },
+  lookupRefund: async () => null,
+};
 
 /** Let every already-settled promise chain run (fakes answer through microtasks, never timers). */
 export const flush = () => new Promise<void>((resolve) => setImmediate(resolve));

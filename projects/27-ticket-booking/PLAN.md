@@ -1,7 +1,7 @@
 # B10 Ticket Booking System (low-level design): plan
 
-Status (2026-11-28): stages 1 and 2 DONE -- see README.md for the test count and the mutation results. Stage 3 is
-planned, not started.
+Status (2026-11-29): B10 COMPLETE -- stages 1, 2 and 3 DONE. See README.md for the test count and the mutation
+results.
 
 ## Why this project
 
@@ -19,7 +19,7 @@ is where projects 17 (parking lot) and 22 (messaging) already showed the claim-b
 |---|---|---|
 | 1 | Venues, screens with a seat map (rows x positions, categories, gaps), shows with per-category prices in minor units; all-or-nothing `holdSeats` with limits and a sales cutoff; lazy expiry via the Clock; one active hold per user per show; `releaseHold`; `confirmBooking` with a short reference; availability that never says who; quotes; randomized invariant test against a model; mutation checks; demo | DONE 2026-11-28 |
 | 2 | Async payment between hold and confirm: a `PaymentProvider` interface (charge with an idempotency key and an AbortSignal, final lookup by key) and a scriptable fake (approve, decline, fail, lose-response, hang, defer); `payAndConfirm(holdId, userId, idempotencyKey?)` claims the hold (`PAYING`) synchronously before the first await; decline -> hold ACTIVE again; unknown -> `PAYMENT_UNKNOWN`, seats kept, never re-charged, resolved by `reconcile(holdId)` / `reconcileAll()`; client idempotency key replays the same outcome; the hold cannot expire, be released or be taken while paying; deterministic race tests with the deferred fake; randomized async invariant test; stage 2 mutation checks; demo parts 4-6 | DONE 2026-11-28 |
-| 3 | Cancellation and refund rules (full refund up to N hours before the show, partial after, none after start; booked seats become available again on cancel -- the first time stage 1's "booked is forever" invariant changes), a provider `refund(chargeId, amountMinor, idempotencyKey)` (every booking already carries its `chargeId`), and an Express 4.22.3 HTTP API mirroring projects/22-messaging/src/http (error code -> HTTP status map, user id from a header, no auth beyond that; `reconcile` behind an operator route or a background job, not a user route) | PLANNED |
+| 3 | `cancelBooking(reference, userId)` with a tiered refund policy (percent by time before the show, rounded down, fixed at cancel time; refused from the start); seats freed at the cancel claim; provider `refund(chargeId, amount, key, signal)` + final `lookupRefund(key)`, refund cases with REFUNDING / REFUND_UNKNOWN / REFUND_FAILED / REFUNDED, `reconcileRefund` (lookup, never a blind second refund; new key only after a definite no); stage 2 gaps closed: injectable `Timers` (ManualClock drives the provider deadline), `sweep()` (reconcile, abandon payments unknown past `unknownHoldLimitMs` or at the show's start, refund an orphan charge in full, look up / retry refunds up to `maxRefundAttempts`) run by an interval sweeper; Express 4.22.3 HTTP API with a user key + separate admin key; randomized cancellation/refund invariant test; stage 3 mutation checks; demo parts 7-9 | DONE 2026-11-29 |
 
 ## Stage 1 decisions (one recommendation each)
 
@@ -190,13 +190,129 @@ is where projects 17 (parking lot) and 22 (messaging) already showed the claim-b
     in one file, as in stage 1 decision 12); an event bus for payment outcomes (one caller awaits each outcome);
     real timers for reconciliation (the library stays timer-free except the per-call timeout).
 
-## Stage 3 notes (to decide when it starts)
+## Stage 3 decisions (one recommendation each)
 
-- Refund rules and who may trigger them; a refund is a new provider call with its own idempotency key and its own
-  unknown outcome, so it needs the same claim / reconcile treatment as a charge.
-- Cancelling frees booked seats: the first change to "booked is forever"; the index cleanup tests from stage 1
-  (M15/M16/M26) matter here.
-- HTTP: map every error code to a status as 22-messaging does; `payAndConfirm` takes `Idempotency-Key` from a header.
+1. **`cancelBooking(reference, userId)` is a claim, like a payment.** Refusals (`UNKNOWN_BOOKING` -- also for
+   someone else's booking --, `ALREADY_CANCELLED`, `CANCELLATION_CLOSED` at or after the start, bad input) reject at
+   once and change nothing. Otherwise, in one synchronous block before the refund is sent: the refund amount is fixed,
+   the booking is marked cancelled for good and its seats leave `bookedBy`. A second cancel in the same tick is
+   `ALREADY_CANCELLED`, so a booking cannot be cancelled twice and its refund cannot be started twice. The promise
+   resolves `CANCELLED` / `REFUND_UNKNOWN` / `REFUND_FAILED`. Mutation C6 moves the "cancelled" mark after the await
+   and the tests catch it. Rejected: an idempotency key for cancel. The claim already turns a repeat into a refusal
+   that changes nothing, and a client that lost the response reads the booking (its status says where the refund
+   is); a key would only add a replay path to test.
+
+2. **The seats are freed when the cancel is claimed, before the refund confirms.** This is the seats-vs-money
+   trade-off. Cancelling is the user's decision and it is final; the refund is a debt the system owes until it is paid
+   (decision 4), and it never needs the seats back. If we free the seats at once, they go back on sale the moment they
+   are given up. That matters most close to the show, which is when people cancel. No seat can be sold twice: the
+   booking can never return to CONFIRMED (there is no "un-cancel" path at all), so the only booking that can hold
+   those seats afterwards is a new one, and `holdSeats` already allows one at a time. Tested: while the refund is
+   still in flight another user holds and books the same seats, and the refund settling afterwards changes nothing
+   about them; the randomized test checks after every step that no seat is ever in two live bookings.
+   Rejected: (a) keeping the seats until the refund confirms. A provider outage would then lock seats nobody can use
+   (the user has left), and a definite refund failure would invite "restore the booking", which either double-sells
+   (the seats were offered meanwhile) or charges the user for a show they cancelled. (b) un-cancelling on a refund
+   failure, for the same reason.
+
+3. **The refund policy: percent tiers by time before the show, rounded down, fixed at cancel time.** A policy is a
+   list of `{ minBeforeStartMs, percent }` from earliest to latest. The first tier the cancellation qualifies for wins
+   (boundaries inclusive), and no tier means no refund. The default is 100% from 24 h before, 50% from 2 h before,
+   nothing in the last 2 h; it is configurable per system. `checkRefundPolicy` refuses unordered times, a percent
+   outside 0-100 or not an integer, a percent that RISES closer to the show, and more than 20 tiers. The rounding
+   rule is floor to a whole minor unit (50% of 30001 is 15000), and it is computed exactly: total = 100q + r, refund =
+   q*p + floor(r*p/100). That has no float error and no overflow for any safe total; tested against BigInt. (Mutation
+   P3, the naive `Math.floor(total / 100)`, survived and is equivalent: see README "Mutation checks".) The amount is computed
+   when the cancel is claimed and stored, and every retry refunds exactly that, even after the clock has crossed a
+   tier or the show has started. Cancelling is refused from `startsAt` on: a refund policy's "none after the start"
+   is the same as not cancelling, and freeing seats for a show that has begun is meaningless. An unpaid stage 1
+   booking cancels with a 0 refund and no provider call. Rejected: basis points or fractions (no real policy needed
+   them, and percent keeps the rounding rule obvious); round-half-up (a refund could then exceed its share, and the
+   direction would depend on the digits); re-evaluating the policy on a retry (a provider outage would cost the user
+   money).
+
+4. **A refund is owed until it is done, with stage 2's discipline.** Each cancellation with something to refund
+   opens one refund case, with id = the booking reference. Attempt n is sent under `${caseId}:r${n}` with the amount
+   fixed in decision 3. The outcomes: refunded -> `REFUNDED` (the booking reads `CANCELLED` with a `refundId`); a
+   definite no (`PaymentDeclinedError`: unknown charge, amount over what is left, refused) -> `REFUND_FAILED`; anything
+   else (timeout, network, an answer that is not a refund of exactly this charge, key and amount) -> `REFUND_UNKNOWN`.
+   `reconcileRefund(caseId)` resolves an unknown attempt by `lookupRefund(key)` and never sends it again. Found ->
+   `REFUNDED`. Not found -> `REFUND_FAILED`, and the provider has closed the key, so it can never land late. Lookup
+   failed -> unchanged. On `REFUND_FAILED` it starts a NEW attempt under a new key, which is safe because the last
+   attempt definitely refunded nothing. So a booking gets at most one refund, never more than its charge. The
+   provider contract grew rules 4-6 (payments.ts) for this, and the fake declines over-refunds like a real provider.
+   The randomized test checks the system's REQUESTS too, not only what the fake allowed: a new key is only ever sent
+   when every earlier key of that case refunded nothing. Rejected: retrying an unknown refund under the same key
+   (safe with an idempotent provider, but it can end unknown again, so the lookup is needed anyway -- stage 2 decision
+   4); one key per case forever (a lookup that finds nothing closes it, which would block every retry).
+
+5. **A booking's status is derived, not stored twice.** `CONFIRMED` until cancelled; then the refund case's status
+   (`REFUNDING`, `REFUND_UNKNOWN`, `REFUND_FAILED`), or `CANCELLED` once it is `REFUNDED` or if nothing was due. A
+   second stored status could disagree with the case; a derived one cannot.
+
+6. **Stage 2 gap (a), the real timer: closed with a small `Timers` interface.** `withTimeout` schedules its deadline
+   through `timers.setTimer(ms, fn) -> cancel`. `systemTimers` uses setTimeout. `ManualClock` is also a `Timers`: it
+   fires every due timer, earliest first, when `advance()` / `set()` reaches it. The system takes `timers` as an
+   option, default `systemTimers`, so stage 2's tests (real 20 ms deadlines) are unchanged. Stage 3's tests pass the
+   clock and sit exactly on the deadline (`advance(4999)` still in flight, `advance(1)` unknown), and check that a
+   settled call cancels its timer. Rejected: keeping setTimeout (exact-boundary tests impossible, tests sleep);
+   vitest's fake timers (global: they would also freeze Express and fetch in the HTTP tests); making the ManualClock
+   drive the timers by default (every stage 2 test with a hanging provider would then wait forever for an advance()).
+
+7. **Stage 2 gap (b), unknown forever: `sweep()` abandons a payment unknown too long, and refunds it if it turns
+   out to be charged.** `sweep()` reconciles every unresolved payment. Then every `PAYMENT_UNKNOWN` hold not being
+   reconciled is moved to `ABANDONED` once `unknownHoldLimitMs` (default 30 min) has passed since its payment
+   started, or once the show has started. Abandoning frees the seats, the user's one-hold slot and the reserved
+   reference. The attempt stays open and later sweeps keep asking the provider: never charged -> `NOT_CHARGED`, the
+   hold stays ABANDONED; charged -> `ORPHAN_REFUND`. In the orphan case the charge is recorded but NOT booked (the
+   seats may be someone else's now), and an ORPHAN refund case (id = the payment key) refunds it in full with the
+   decision 4 machinery. The same rule closes stage 2's "a booking can be made after the show started": a reconcile
+   that finds a charge at or after `startsAt` makes it an orphan refund instead of a booking. This is the real-world
+   behaviour ("payment pending -> seats released -> money returned in a few days"). The cost: a user whose payment
+   was slow gets money back instead of seats. Rejected: (a) locking forever (stage 2's documented cost: one provider
+   outage could lock a whole hall until someone intervenes); (b) booking a late-found charge anyway (the seats may
+   have been resold -- a double sell); (c) freeing the seats and forgetting the attempt (money taken and never
+   returned). A replay of an abandoned attempt's client key answers `ABANDONED` or `NOT_CHARGED`, never a booking. It
+   goes through the hold, not the attempt's reference, because abandoning gave that reference back and someone else's
+   booking may now carry it (tested with a random source that always draws the same reference; mutation S9).
+
+8. **The sweep's refund step and its bound.** After the payments, `sweep()` looks up every `REFUND_UNKNOWN` case
+   and retries every `REFUND_FAILED` one with fewer than `maxRefundAttempts` (default 5) attempts. Past the cap it
+   lists the case in `needsAttention`; `main.ts` logs that as an ALERT, and an operator can still push it with
+   `reconcileRefund`. Everything already in flight or being reconciled is skipped, so overlapping sweeps are safe and
+   just do less. The sweeper on top (`src/http/sweeper.ts`) runs one sweep at a time: an overlapping tick is skipped,
+   not queued, and a sweep that throws is logged without stopping the interval. The interval is unref'd. Tests call
+   `sweep()` / `runOnce()` directly. Rejected: retrying definite refund failures forever (a provider that keeps
+   refusing, e.g. a disputed charge, needs a human, not a hammer); a job-queue library (one in-process interval is
+   all this needs).
+
+9. **Reconcile and sweep stay operator-only.** They take no user id and act on anyone's hold, so the HTTP API puts
+   them under `/admin` behind a SEPARATE admin key. The user-service key gets 401 there, and the admin key gets 401
+   on user routes (an operator tool must not act as a user by accident). `createApp` refuses equal keys. Users never
+   need reconcile: the sweep runs it. Rejected: one key plus a role header (any bug in the user-facing service could
+   then call reconcile for everyone); a per-user reconcile route (adds an owner check to an operator step for no use).
+
+10. **HTTP API: outcomes are 2xx, refusals are 4xx, nothing expected is 500.** This follows stage 2 decision 1:
+    `BOOKED` 201 (Location `/bookings/:ref`), `UNKNOWN` 202, `DECLINED` / `NOT_CHARGED` / `ABANDONED` 200;
+    cancel `CANCELLED` 200, `REFUND_UNKNOWN` / `REFUND_FAILED` 202 (the system is still working on it). Every
+    `BookingErrorCode` has a status in `STATUS_BY_CODE` (typed `Record`, so a new code without one does not
+    compile): 400 malformed, 404 unknown (also someone else's), 409 state conflicts, 503 for `REFERENCE_UNAVAILABLE`.
+    A test asserts none is 500, and only a truly unexpected error is a logged, opaque 500. The end user is named by
+    `X-User-Id` (a service-to-service API, as in 22-messaging). `Idempotency-Key` is the library's client key. Bearer
+    keys are compared as sha256 digests with `timingSafeEqual`. No field-level checks: every library method
+    validates its own input and none throws anything but a `BookingError` on a wrong type, so `asyncRoute` +
+    `requireJson` + the error map are the whole layer. Express 4.22.3 is the project's first runtime dependency, and
+    only the HTTP layer uses it. `main.ts` seeds a small demo catalog because the library's setup calls are not a
+    user API. Rejected: 402 for a decline (it is a defined outcome, not an error); admin routes for venues / screens /
+    shows (not asked for, more surface).
+
+11. **`PaymentProvider` gained two required methods.** That is an API change: the three hand-written providers in
+    `test/payment.test.ts` now spread a `NO_REFUNDS` stub (test/helpers.ts); no assertion changed. Rejected:
+    optional `refund?` (a provider that can take money but not give it back would be a configuration the system has
+    to refuse at cancel time).
+
+12. **Patterns NOT used:** a refund state-machine class (four statuses, guarded transitions in one file, as before);
+    an event bus or outbox (one awaiting caller per outcome, plus the sweep); a scheduler library.
 
 ## Not in scope
 

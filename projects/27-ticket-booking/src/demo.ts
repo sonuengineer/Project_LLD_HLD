@@ -1,5 +1,7 @@
 // npm run demo: two users race for the same seats, a hold expires and frees them, and a booking is confirmed.
 // Stage 2 (parts 4-6): payments -- a decline, a timeout resolved by reconcile, and a double-submit.
+// Stage 3 (parts 7-9): a cancellation with a partial refund, a refund whose outcome is unknown -> reconcileRefund,
+// and a payment that stays unknown long enough for the sweep to abandon it.
 
 import {
   BookingError,
@@ -114,12 +116,20 @@ const describe = (r: PaymentOutcome) =>
     ? `BOOKED ${r.booking.reference} (charge ${r.booking.chargeId}, ${rupees(r.booking.totalMinor)})`
     : `${r.outcome}, hold is ${r.hold.status}`;
 
-async function payments(): Promise<void> {
+const seat = (seatId: string) => paid.availability("show-2").seats.find((s) => s.seatId === seatId)!.status;
+
+function refOf(r: PaymentOutcome): string {
+  if (r.outcome !== "BOOKED") throw new Error(`expected BOOKED, got ${r.outcome}`);
+  return r.booking.reference;
+}
+
+async function payments(): Promise<{ carolRef: string; erinRef: string }> {
   console.log("4. Decline: carol's first card is declined. Nothing is charged and her hold stays active.");
   const carol = paid.holdSeats("show-2", "carol", ["A1", "A2"]);
   console.log(`  pay with card 1: ${describe(await paid.payAndConfirm(carol.id, "carol", "carol-card-1"))}`);
   console.log(`  charged so far: ${rupees(provider.totalChargedMinor())}`);
-  console.log(`  pay with card 2 (new key): ${describe(await paid.payAndConfirm(carol.id, "carol", "carol-card-2"))}
+  const carolPaid = await paid.payAndConfirm(carol.id, "carol", "carol-card-2");
+  console.log(`  pay with card 2 (new key): ${describe(carolPaid)}
 `);
 
   console.log("5. Timeout -> reconcile: dave's payment gets no answer within the deadline.");
@@ -155,7 +165,55 @@ async function payments(): Promise<void> {
   console.log(`  both clicks: ${describe(a)} / ${describe(b)}`);
   const charges = provider.charges.filter((c) => c.idempotencyKey.startsWith(`${erin.id}:`));
   console.log(`  erin was charged ${charges.length} time(s), ${rupees(charges.reduce((t, c) => t + c.amountMinor, 0))}`);
-  console.log(`  total charged by the provider: ${rupees(provider.totalChargedMinor())}`);
+  console.log(`  total charged by the provider: ${rupees(provider.totalChargedMinor())}
+`);
+  return { carolRef: refOf(carolPaid), erinRef: refOf(a) };
 }
 
-await payments();
+// ---- stage 3: cancellation and refunds -----------------------------------------------------------------------
+
+async function cancellations(carolRef: string, erinRef: string): Promise<void> {
+  const hoursLeft = (paid.availability("show-2").startsAt - clock.now()) / (60 * MINUTE_MS);
+  console.log(`7. Partial refund: carol cancels ${hoursLeft.toFixed(2)} hours before the show.`);
+  console.log("  default policy: 100% from 24 h before, 50% from 2 h before, nothing in the last 2 h; rounded down");
+  const c = await paid.cancelBooking(carolRef, "carol");
+  console.log(`  ${c.outcome}: refund ${rupees(c.booking.refundMinor!)} of ${rupees(c.booking.totalMinor)} (refund ${c.booking.refundId})`);
+  console.log(`  A1 is ${seat("A1")} again, at once`);
+  try {
+    await paid.cancelBooking(carolRef, "carol");
+  } catch (e) {
+    if (!(e instanceof BookingError)) throw e;
+    console.log(`  carol cancels again: refused with ${e.code}`);
+  }
+  provider.enqueue("approve");
+  const frank = paid.holdSeats("show-2", "frank", ["A1", "A2"]);
+  console.log(`  frank buys the freed seats: ${describe(await paid.payAndConfirm(frank.id, "frank", "frank-1"))}
+`);
+
+  console.log("8. Refund unknown -> reconcile: the refund for erin's cancellation loses its response.");
+  provider.enqueueRefunds("lose-response");
+  const refundCallsBefore = provider.refundCalls;
+  const e1 = await paid.cancelBooking(erinRef, "erin");
+  console.log(`  cancel: ${e1.outcome}; the booking is ${e1.booking.status}, and B7 is already ${seat("B7")}`);
+  console.log("  the refund is NOT sent again: reconcileRefund asks the provider what happened to its key");
+  const rr = await paid.reconcileRefund(erinRef);
+  console.log(`  reconcileRefund: ${rr.status}, ${rupees(rr.amountMinor)} (refund ${rr.refundId}); refund calls: ${provider.refundCalls - refundCallsBefore}`);
+  console.log(`  erin's booking is now ${paid.getBooking(erinRef, "erin").status}
+`);
+
+  console.log("9. Abandoned: gina's payment gets no answer, and the provider stays unreachable for 30 minutes.");
+  provider.enqueue("fail");
+  provider.enqueueLookups("fail");
+  const gina = paid.holdSeats("show-2", "gina", ["B3"]);
+  console.log(`  pay: ${describe(await paid.payAndConfirm(gina.id, "gina", "gina-1"))}`);
+  clock.advance(30 * MINUTE_MS);
+  const sw = await paid.sweep();
+  console.log(`  sweep after 30 min: lookup ${sw.payments[0]!.result.outcome}, abandoned [${sw.abandoned.join(", ")}]; B3 is ${seat("B3")}`);
+  const later = await paid.sweep();
+  console.log(`  next sweep, provider back: ${later.payments[0]!.result.outcome} (never charged); gina's hold stays ${paid.getHold(gina.id, "gina").status}`);
+  console.log("  (had it been charged, the sweep would refund it in full: ORPHAN_REFUND, never a booking for freed seats)");
+  console.log(`  money: charged ${rupees(provider.totalChargedMinor())}, refunded ${rupees(provider.totalRefundedMinor())}`);
+}
+
+const refs = await payments();
+await cancellations(refs.carolRef, refs.erinRef);
