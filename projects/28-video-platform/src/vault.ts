@@ -6,7 +6,9 @@
 //   recordings/<id>/chunks/000000.part    uploaded chunks, kept until the recording is READY
 //   recordings/<id>/source.webm|mp4       chunks concatenated in order (rebuilt for every attempt)
 //   recordings/<id>/hls.tmp/              a transcode in progress (never served)
-//   recordings/<id>/hls/index.m3u8        + seg_00000.ts ... once READY
+//   recordings/<id>/hls/master.m3u8       once READY (stage 2, "abr" layout), with
+//   recordings/<id>/hls/<360p|720p|...>/index.m3u8 + seg_00000.ts ...
+//   recordings/<id>/hls/index.m3u8        + seg_00000.ts instead, for recordings made by stage 1 ("single" layout)
 //   recordings/<id>/thumb.jpg
 //   trash/                                directories being deleted (emptied at startup)
 //
@@ -26,20 +28,27 @@ import { mkdir, open, readFile, readdir, rename, rm, stat, statfs, unlink } from
 import { join } from "node:path";
 import { type Clock, HOUR_MS, systemClock, systemTimers, type Timers } from "./clock.js";
 import { VaultError } from "./errors.js";
+import { parseMasterPlaylist } from "./hls.js";
+import { kindOf, resolveMimeType, storedExtension, titleFromFileName } from "./media-types.js";
+import type { PhotoProcessor } from "./photo.js";
 import { isRecordingId, newRecordingId } from "./ids.js";
 import { KeyedMutex } from "./mutex.js";
 import { JobQueue } from "./queue.js";
 import { fsyncDir, INDEX_FILE, IndexCorruptError, RecordingStore } from "./store.js";
-import type { Transcoder } from "./transcoder.js";
-import type { Recording } from "./types.js";
+import { isPermanentFailure, parseVodPlaylist, SEGMENT_RE, type Transcoder } from "./transcoder.js";
+import type { Recording, RenditionInfo } from "./types.js";
 
 export interface VaultOptions {
   dataDir: string;
   transcoder: Transcoder;
+  /** Makes display.jpg + thumb.jpg for photos. Without one, photo jobs fail with a clear error. */
+  photos?: PhotoProcessor;
   clock?: Clock;
   timers?: Timers;
   /** Free bytes on the filesystem holding dataDir. Default: fs.statfs (bavail * bsize). */
   freeBytes?: (dir: string) => Promise<number>;
+  /** Size of that filesystem, for GET /api/storage. Default: fs.statfs (blocks * bsize); null if unknown. */
+  totalBytes?: (dir: string) => Promise<number | null>;
   maxChunkBytes?: number; // default 8 MiB
   maxChunks?: number; // default 20000 (about 16 h at one chunk per 3 s)
   maxRecordingBytes?: number; // default 2 GiB
@@ -58,15 +67,22 @@ export interface PutChunkResult {
   bytes: number;
 }
 
+export interface StorageReport {
+  /** Bytes the recordings use: READY ones as measured on disk, the others as their uploaded chunks. */
+  usedBytes: number;
+  freeBytes: number;
+  totalBytes: number | null;
+  recordings: number;
+  /** Chunks are refused (507) when free space would drop below this. */
+  minFreeBytes: number;
+}
+
 export interface SweepReport {
   finished: Array<{ id: string; totalChunks: number }>;
   deleted: string[];
 }
 
 export const MAX_TITLE_LENGTH = 200;
-const MAX_MIME_LENGTH = 100;
-// video/webm or video/mp4, optionally with parameters such as ;codecs="vp8,opus" or ;codecs=avc1.42E01E,mp4a.40.2
-const MIME_RE = /^video\/(webm|mp4)(\s*;\s*[a-z]+\s*=\s*("[a-z0-9.,\s]*"|[a-z0-9.,]*))*$/i;
 const CHUNK_NAME_DIGITS = 6;
 export const MAX_CHUNKS_LIMIT = 10 ** CHUNK_NAME_DIGITS;
 const ERROR_TEXT_LIMIT = 1000;
@@ -77,14 +93,25 @@ const defaultFreeBytes = async (dir: string) => {
   return s.bavail * s.bsize;
 };
 
+const defaultTotalBytes = async (dir: string) => {
+  try {
+    const s = await statfs(dir);
+    return s.blocks * s.bsize;
+  } catch {
+    return null;
+  }
+};
+
 export class Vault {
   readonly dataDir: string;
   private readonly recordingsDir: string;
   private readonly trashDir: string;
   private readonly transcoder: Transcoder;
+  private readonly photos: PhotoProcessor;
   private readonly clock: Clock;
   private readonly timers: Timers;
   private readonly freeBytes: (dir: string) => Promise<number>;
+  private readonly totalBytes: (dir: string) => Promise<number | null>;
   readonly maxChunkBytes: number;
   readonly maxChunks: number;
   readonly maxRecordingBytes: number;
@@ -99,6 +126,8 @@ export class Vault {
   private readonly mutex = new KeyedMutex();
   private readonly queue: JobQueue;
   private readonly retryTimers = new Map<string, () => void>();
+  /** Progress (0..1) of the transcodes that are running right now. In memory only: it changes every second. */
+  private readonly progress = new Map<string, number>();
   private stopping = false;
   private cancelSweep: (() => void) | null = null;
 
@@ -107,9 +136,15 @@ export class Vault {
     this.recordingsDir = join(this.dataDir, "recordings");
     this.trashDir = join(this.dataDir, "trash");
     this.transcoder = options.transcoder;
+    this.photos = options.photos ?? {
+      process: async () => {
+        throw new Error("photo processing is not configured on this server");
+      },
+    };
     this.clock = options.clock ?? systemClock;
     this.timers = options.timers ?? systemTimers;
     this.freeBytes = options.freeBytes ?? defaultFreeBytes;
+    this.totalBytes = options.totalBytes ?? defaultTotalBytes;
     this.maxChunkBytes = positiveInt(options.maxChunkBytes ?? 8 * 1024 * 1024, "maxChunkBytes");
     this.maxChunks = positiveInt(options.maxChunks ?? 20_000, "maxChunks");
     if (this.maxChunks > MAX_CHUNKS_LIMIT) throw new RangeError(`maxChunks must be at most ${MAX_CHUNKS_LIMIT}`);
@@ -144,6 +179,7 @@ export class Vault {
     }
     await mkdir(recordingsDir, { recursive: true });
     const vault = new Vault(options, store);
+    if (store.migrated > 0) vault.log(`startup: ${store.migrated} stage-1 record(s) loaded (READY ones play as single-rendition HLS)`);
     await vault.recover();
     return vault;
   }
@@ -181,6 +217,7 @@ export class Vault {
         }
       } else if (rec.state === "READY") {
         await this.cleanupAfterReady(rec);
+        if (rec.storedBytes === null) await this.measureStored(rec.id); // stage-1 records, or a crash before it ran
       }
     }
   }
@@ -197,14 +234,28 @@ export class Vault {
     return join(this.chunksDir(id), `${String(n).padStart(CHUNK_NAME_DIGITS, "0")}.part`);
   }
   private sourcePath(rec: Recording): string {
-    return join(this.recDir(rec.id), `source.${/^video\/mp4/i.test(rec.mimeType) ? "mp4" : "webm"}`);
+    return join(this.recDir(rec.id), `source.${storedExtension(rec.mimeType)}`);
   }
-  /** Absolute path of a media file, or null if the recording is not READY. The HTTP layer validates `file`. */
-  mediaPath(id: string, file: string): string | null {
+  /**
+   * Absolute path of a media file of a READY recording, or null. `rel` is "thumb.jpg", or a playlist/segment name,
+   * or "<rendition>/<file>". Checked against the recording's own layout (the HTTP layer has already applied its
+   * allow-list regexes; this is the second fence): "single" serves index.m3u8 and seg_NNNNN.ts at the top;
+   * "abr" serves master.m3u8 at the top and index.m3u8 / seg_NNNNN.ts only inside a rendition it has.
+   */
+  mediaPath(id: string, rel: string): string | null {
     if (!isRecordingId(id)) return null;
     const rec = this.store.get(id);
     if (rec === undefined || rec.state !== "READY") return null;
-    return file === "thumb.jpg" ? join(this.recDir(id), "thumb.jpg") : join(this.recDir(id), "hls", file);
+    if (rel === "thumb.jpg") return join(this.recDir(id), "thumb.jpg");
+    if (rec.kind === "photo") return rel === "display.jpg" ? join(this.recDir(id), "display.jpg") : null;
+    const hls = join(this.recDir(id), "hls");
+    const parts = rel.split("/");
+    const mediaFile = (f: string) => f === "index.m3u8" || SEGMENT_RE.test(f);
+    if (rec.hlsLayout === "single") return parts.length === 1 && mediaFile(rel) ? join(hls, rel) : null;
+    if (parts.length === 1) return rel === "master.m3u8" ? join(hls, rel) : null;
+    const [rendition, file] = parts;
+    if (parts.length !== 2 || !rec.renditions.some((r) => r.name === rendition) || !mediaFile(file!)) return null;
+    return join(hls, rendition!, file!);
   }
 
   // ---------------------------------------------------------------- reads
@@ -217,6 +268,29 @@ export class Vault {
     return this.require(id);
   }
 
+  /** The original file of a READY photo (for the download route), or null. Videos keep no original by default. */
+  originalPath(id: string): { path: string; rec: Recording } | null {
+    if (!isRecordingId(id)) return null;
+    const rec = this.store.get(id);
+    if (rec === undefined || rec.state !== "READY" || rec.kind !== "photo") return null;
+    return { path: this.sourcePath(rec), rec };
+  }
+
+  /** Percent (0..100) of a running transcode, null when none is running for this recording. */
+  progressOf(id: string): number | null {
+    const p = this.progress.get(id);
+    return p === undefined ? null : Math.floor(p * 100);
+  }
+
+  /** Disk use for the header of the web app. */
+  async storage(): Promise<StorageReport> {
+    let usedBytes = 0;
+    const all = this.store.all();
+    for (const r of all) usedBytes += r.state === "READY" ? (r.storedBytes ?? 0) : r.bytes;
+    const [freeBytes, totalBytes] = await Promise.all([this.freeBytes(this.dataDir), this.totalBytes(this.dataDir)]);
+    return { usedBytes, freeBytes, totalBytes, recordings: all.length, minFreeBytes: this.minFreeBytes };
+  }
+
   uploadStatus(id: string): { id: string; state: Recording["state"]; received: number[]; bytes: number } {
     const rec = this.require(id);
     return { id: rec.id, state: rec.state, received: [...rec.chunksReceived], bytes: rec.bytes };
@@ -224,12 +298,24 @@ export class Vault {
 
   // ---------------------------------------------------------------- writes
 
-  async create(input: { title?: unknown; mimeType?: unknown }): Promise<Recording> {
-    const mimeType = input.mimeType;
-    if (typeof mimeType !== "string" || mimeType.length > MAX_MIME_LENGTH || !MIME_RE.test(mimeType)) {
-      throw new VaultError("INVALID_MIME_TYPE", "mimeType must be a video/webm or video/mp4 type");
+  /**
+   * A new recording (camera) or upload (gallery file). `mimeType` may be empty for a gallery file whose type the
+   * browser does not know; then `fileName`'s extension decides (media-types.ts). Photos are always origin "file".
+   * Without a title, a gallery file is named after the file (without its extension).
+   */
+  async create(input: { title?: unknown; mimeType?: unknown; fileName?: unknown; origin?: unknown }): Promise<Recording> {
+    const mimeType = resolveMimeType(input.mimeType, input.fileName);
+    if (mimeType === null) {
+      throw new VaultError("INVALID_MIME_TYPE", "not an accepted type: video mp4/webm/quicktime/3gpp/x-matroska or image jpeg/png/webp/heic/heif/gif");
     }
-    const title = input.title === undefined ? "" : checkTitle(input.title);
+    if (input.fileName !== undefined && typeof input.fileName !== "string") throw new VaultError("INVALID_REQUEST", "fileName must be a string");
+    if (input.origin !== undefined && input.origin !== "camera" && input.origin !== "file") {
+      throw new VaultError("INVALID_REQUEST", 'origin must be "camera" or "file"');
+    }
+    const kind = kindOf(mimeType);
+    const origin = kind === "photo" || input.origin === "file" ? "file" : "camera";
+    const title =
+      input.title !== undefined ? checkTitle(input.title) : typeof input.fileName === "string" ? checkTitle(titleFromFileName(input.fileName, MAX_TITLE_LENGTH)) : "";
     const now = this.clock.now();
     const rec: Recording = {
       id: newRecordingId(),
@@ -247,6 +333,11 @@ export class Vault {
       height: null,
       error: null,
       attempts: 0,
+      kind,
+      origin,
+      hlsLayout: null,
+      renditions: [],
+      storedBytes: null,
     };
     await mkdir(this.chunksDir(rec.id), { recursive: true });
     this.store.put(rec);
@@ -426,7 +517,9 @@ export class Vault {
           if (rec === undefined || rec.state !== "RECORDING" || this.clock.now() - rec.lastChunkAt < this.staleAfterMs) return null;
           let prefix = 0;
           while (rec.chunksReceived[prefix] === prefix) prefix++;
-          if (prefix >= 1) {
+          // A gallery upload's prefix is not a usable file (an MP4's index is often at the end; half a JPEG is
+          // not a photo): an abandoned upload is deleted, only a camera recording is finished with its prefix.
+          if (prefix >= 1 && rec.origin === "camera") {
             await this.finishLocked(id, prefix, true);
             return { kind: "finished" as const, totalChunks: prefix };
           }
@@ -474,16 +567,32 @@ export class Vault {
       return next;
     });
     if (started === null) return;
+    try {
+      await this.transcodeAttempt(id, started, signal);
+    } finally {
+      this.progress.delete(id);
+    }
+  }
+
+  private async transcodeAttempt(id: string, started: Recording, signal: AbortSignal): Promise<void> {
+    if (started.kind === "photo") return this.photoAttempt(id, started, signal);
     const workDir = join(this.recDir(id), "hls.tmp");
     let result: { durationSec: number; width: number; height: number };
+    let renditions: RenditionInfo[];
+    this.progress.set(id, 0);
     try {
       await rm(workDir, { recursive: true, force: true });
       await this.buildSource(started);
       await mkdir(workDir, { recursive: true });
-      result = await this.transcoder.transcode({ sourcePath: this.sourcePath(started), outDir: workDir, signal });
-      for (const f of ["index.m3u8", "thumb.jpg"]) {
-        if (!existsSync(join(workDir, f))) throw new Error(`transcoder did not produce ${f}`);
-      }
+      result = await this.transcoder.transcode({
+        sourcePath: this.sourcePath(started),
+        outDir: workDir,
+        signal,
+        onProgress: (f) => {
+          if (Number.isFinite(f)) this.progress.set(id, Math.min(1, Math.max(0, f)));
+        },
+      });
+      renditions = await validateOutput(workDir);
     } catch (error) {
       await this.jobFailed(id, error, signal);
       return;
@@ -503,6 +612,8 @@ export class Vault {
         width: result.width,
         height: result.height,
         error: null,
+        hlsLayout: "abr",
+        renditions,
         updatedAt: this.clock.now(),
       };
       this.store.put(next);
@@ -511,11 +622,65 @@ export class Vault {
     // Cleanup AFTER READY is stored, on purpose: the other order would let a crash in between leave a PROCESSING
     // recording whose chunks are already gone (re-queued, it could only fail). This way a crash leaves a READY
     // recording with leftovers, which the next startup removes (recover -> cleanupAfterReady).
-    if (done !== null) await this.cleanupAfterReady(done);
+    if (done !== null) {
+      await this.cleanupAfterReady(done);
+      await this.measureStored(id);
+    }
+  }
+
+  /** The photo job: concat -> display.jpg + thumb.jpg in photo.tmp/ -> validated -> moved next to the original. */
+  private async photoAttempt(id: string, started: Recording, signal: AbortSignal): Promise<void> {
+    const workDir = join(this.recDir(id), "photo.tmp");
+    let result: { width: number; height: number };
+    this.progress.set(id, 0);
+    try {
+      await rm(workDir, { recursive: true, force: true });
+      await this.buildSource(started);
+      await mkdir(workDir, { recursive: true });
+      result = await this.photos.process({ sourcePath: this.sourcePath(started), mimeType: started.mimeType, outDir: workDir, signal });
+      for (const f of ["display.jpg", "thumb.jpg"]) {
+        const path = join(workDir, f);
+        if (!existsSync(path)) throw new Error(`photo processor did not produce ${f}`);
+        const head = (await readFile(path)).subarray(0, 2);
+        if (head[0] !== 0xff || head[1] !== 0xd8) throw new Error(`photo processor wrote a ${f} that is not a JPEG`);
+      }
+    } catch (error) {
+      await this.jobFailed(id, error, signal);
+      return;
+    }
+    const done = await this.mutex.run(id, async () => {
+      const rec = this.store.get(id);
+      if (rec === undefined || rec.state !== "PROCESSING") return null; // deleted meanwhile: touch nothing
+      const dir = this.recDir(id);
+      await rename(join(workDir, "display.jpg"), join(dir, "display.jpg"));
+      await rename(join(workDir, "thumb.jpg"), join(dir, "thumb.jpg"));
+      fsyncDir(dir);
+      const next: Recording = { ...rec, state: "READY", width: result.width, height: result.height, error: null, updatedAt: this.clock.now() };
+      this.store.put(next);
+      return next;
+    });
+    if (done !== null) {
+      await this.cleanupAfterReady(done);
+      await this.measureStored(id);
+    }
+  }
+
+  /** Stores the recording's size on disk (READY only). A failure is logged: it only affects the storage figure. */
+  private async measureStored(id: string): Promise<void> {
+    try {
+      const bytes = await dirSize(this.recDir(id));
+      await this.mutex.run(id, () => {
+        const rec = this.store.get(id);
+        if (rec !== undefined && rec.state === "READY") this.store.put({ ...rec, storedBytes: bytes });
+      });
+    } catch (error) {
+      this.log(`could not measure the size of ${id}`, error);
+    }
   }
 
   private async jobFailed(id: string, error: unknown, signal: AbortSignal): Promise<void> {
     const text = (error instanceof Error ? error.message : String(error)).slice(0, ERROR_TEXT_LIMIT);
+    const permanent = isPermanentFailure(error);
     await this.mutex.run(id, async () => {
       const rec = this.store.get(id);
       if (rec === undefined || rec.state !== "PROCESSING") return; // deleted meanwhile
@@ -526,8 +691,9 @@ export class Vault {
         return;
       }
       await rm(join(this.recDir(id), "hls.tmp"), { recursive: true, force: true });
-      if (rec.attempts >= this.maxAttempts) {
-        this.log(`transcode ${id} failed for good after ${rec.attempts} attempts: ${text}`);
+      await rm(join(this.recDir(id), "photo.tmp"), { recursive: true, force: true });
+      if (rec.attempts >= this.maxAttempts || permanent) {
+        this.log(`transcode ${id} failed for good after ${rec.attempts} attempt(s): ${text}`);
         await rm(this.sourcePath(rec), { force: true });
         this.store.put({ ...rec, state: "FAILED", error: text, updatedAt: this.clock.now() });
         return;
@@ -568,7 +734,9 @@ export class Vault {
     const dir = this.recDir(rec.id);
     await rm(join(dir, "chunks"), { recursive: true, force: true });
     await rm(join(dir, "hls.tmp"), { recursive: true, force: true });
-    if (!this.keepSource) await rm(this.sourcePath(rec), { force: true });
+    await rm(join(dir, "photo.tmp"), { recursive: true, force: true });
+    // A photo's source IS the original the owner can download: always kept. A video's only with keepSource.
+    if (!this.keepSource && rec.kind === "video") await rm(this.sourcePath(rec), { force: true });
   }
 
   // ---------------------------------------------------------------- lifecycle
@@ -607,6 +775,36 @@ function checkTitle(value: unknown): string {
     throw new VaultError("INVALID_REQUEST", `title must be at most ${MAX_TITLE_LENGTH} characters, without control characters`);
   }
   return title;
+}
+
+/**
+ * Checks what a transcoder left in workDir before it may become hls/: a thumbnail, a master playlist that parses,
+ * and for every variant a finished VOD playlist whose segments all exist. Returns the renditions for the index.
+ */
+async function validateOutput(workDir: string): Promise<RenditionInfo[]> {
+  for (const f of ["master.m3u8", "thumb.jpg"]) {
+    if (!existsSync(join(workDir, f))) throw new Error(`transcoder did not produce ${f}`);
+  }
+  const variants = parseMasterPlaylist(await readFile(join(workDir, "master.m3u8"), "utf8"));
+  for (const v of variants) {
+    const playlist = parseVodPlaylist(await readFile(join(workDir, v.name, "index.m3u8"), "utf8"));
+    for (const s of playlist.segments) {
+      if (!existsSync(join(workDir, v.name, s.uri))) throw new Error(`transcoder did not produce ${v.name}/${s.uri}`);
+    }
+  }
+  return variants
+    .map((v) => ({ name: v.name, width: v.width, height: v.height, bandwidth: v.bandwidth, averageBandwidth: v.averageBandwidth }))
+    .sort((a, b) => a.bandwidth - b.bandwidth);
+}
+
+async function dirSize(dir: string): Promise<number> {
+  let total = 0;
+  for (const e of await readdir(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) total += await dirSize(p);
+    else if (e.isFile()) total += (await stat(p)).size;
+  }
+  return total;
 }
 
 async function writeFileDurable(path: string, data: Buffer): Promise<void> {

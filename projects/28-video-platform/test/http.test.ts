@@ -8,9 +8,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { hashPassword, OwnerAuth, parsePasswordHash } from "../src/auth.js";
 import { ManualClock, MINUTE_MS } from "../src/clock.js";
 import type { VaultErrorCode } from "../src/errors.js";
-import { createApp, mediaType, readCookie, STATUS_BY_CODE } from "../src/http/app.js";
+import { createApp, mediaFile, mediaType, readCookie, STATUS_BY_CODE } from "../src/http/app.js";
 import type { VaultOptions } from "../src/vault.js";
-import { chunkBytes, GB, makeVault, PLAYLIST, SEGMENT, START, THUMB } from "./helpers.js";
+import { chunkBytes, GB, makeVault, MASTER, PLAYLIST, SEGMENT, START, tempDir, THUMB, writeStage1Fixture } from "./helpers.js";
 
 const PASSWORD = "owner password 123";
 const hashP = hashPassword(PASSWORD, { N: 2 ** 14, r: 8, p: 1 }).then(parsePasswordHash);
@@ -109,7 +109,7 @@ describe("public endpoints", () => {
     const res = await call(base, "GET", "/", { csrf: false });
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toMatch(/text\/html/);
-    expect(res.text).toContain("<script src=\"/app.js\"");
+    expect(res.text).toContain('<script type="module" src="/app.js">');
     expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
     expect(res.headers.get("content-security-policy")).toContain("script-src 'self' https://cdn.jsdelivr.net");
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
@@ -117,6 +117,11 @@ describe("public endpoints", () => {
     expect(res.headers.get("referrer-policy")).toBe("no-referrer");
     expect(res.headers.get("x-powered-by")).toBeNull();
     expect((await call(base, "GET", "/app.js", { csrf: false })).status).toBe(200);
+    // ES modules are only executed when served with a JavaScript MIME type.
+    for (const f of ["/app.js", "/upload-queue.js"]) {
+      const js = await call(base, "GET", f, { csrf: false });
+      expect([js.status, js.headers.get("content-type")], f).toEqual([200, "application/javascript; charset=UTF-8"]);
+    }
   });
 
   it("everything under /api and /media needs a session", async () => {
@@ -255,8 +260,14 @@ describe("recordings API", () => {
       durationSec: 6.02,
       width: 1280,
       height: 720,
-      playlistUrl: `/media/${id}/index.m3u8`,
+      playlistUrl: `/media/${id}/master.m3u8`,
       thumbUrl: `/media/${id}/thumb.jpg`,
+      hlsLayout: "abr",
+      renditions: [
+        { name: "360p", width: 640, height: 360, bandwidth: 900000 },
+        { name: "720p", width: 1280, height: 720, bandwidth: 2800000 },
+      ],
+      progress: null,
     });
     expect(got.json).not.toHaveProperty("chunks");
 
@@ -373,12 +384,17 @@ describe("media route", () => {
     const { base, login, vault } = await start();
     const cookie = await login();
     const id = await readyRecording(base, cookie, vault);
-    const m3u8 = await fetch(`${base}/media/${id}/index.m3u8`, { headers: { cookie } });
+    const master = await fetch(`${base}/media/${id}/master.m3u8`, { headers: { cookie } });
+    expect(master.status).toBe(200);
+    expect(master.headers.get("content-type")).toBe("application/vnd.apple.mpegurl");
+    expect(master.headers.get("cache-control")).toBe("private, max-age=86400");
+    expect(await master.text()).toBe(MASTER);
+    const m3u8 = await fetch(`${base}/media/${id}/720p/index.m3u8`, { headers: { cookie } });
     expect(m3u8.status).toBe(200);
     expect(m3u8.headers.get("content-type")).toBe("application/vnd.apple.mpegurl");
     expect(m3u8.headers.get("cache-control")).toBe("private, max-age=86400");
     expect(await m3u8.text()).toBe(PLAYLIST);
-    const seg = await fetch(`${base}/media/${id}/seg_00000.ts`, { headers: { cookie } });
+    const seg = await fetch(`${base}/media/${id}/360p/seg_00000.ts`, { headers: { cookie } });
     expect(seg.headers.get("content-type")).toBe("video/mp2t");
     expect(Buffer.from(await seg.arrayBuffer()).equals(SEGMENT)).toBe(true);
     const thumb = await fetch(`${base}/media/${id}/thumb.jpg`, { headers: { cookie } });
@@ -391,12 +407,12 @@ describe("media route", () => {
     const { base, login, vault } = await start();
     const cookie = await login();
     const id = await readyRecording(base, cookie, vault);
-    const res = await fetch(`${base}/media/${id}/seg_00000.ts`, { headers: { cookie, range: "bytes=100-199" } });
+    const res = await fetch(`${base}/media/${id}/720p/seg_00000.ts`, { headers: { cookie, range: "bytes=100-199" } });
     expect(res.status).toBe(206);
     expect(res.headers.get("content-range")).toBe(`bytes 100-199/${SEGMENT.length}`);
     expect(res.headers.get("content-type")).toBe("video/mp2t");
     expect((await res.arrayBuffer()).byteLength).toBe(100);
-    const bad = await fetch(`${base}/media/${id}/seg_00000.ts`, { headers: { cookie, range: `bytes=${SEGMENT.length + 10}-` } });
+    const bad = await fetch(`${base}/media/${id}/720p/seg_00000.ts`, { headers: { cookie, range: `bytes=${SEGMENT.length + 10}-` } });
     expect(bad.status).toBe(416);
   });
 
@@ -486,5 +502,167 @@ describe("readCookie", () => {
     expect(readCookie("xvault_session=abc", "vault_session")).toBeUndefined();
     expect(readCookie(undefined, "vault_session")).toBeUndefined();
     expect(readCookie("novalue; vault_session=", "vault_session")).toBe("");
+  });
+});
+
+describe("stage 2 over HTTP", () => {
+  it("serves renditions; every name outside the allow-list or the recording's own renditions is a 404", async () => {
+    const { base, login, vault } = await start();
+    const cookie = await login();
+    const id = await readyRecording(base, cookie, vault);
+    for (const ok of [`/media/${id}/master.m3u8`, `/media/${id}/360p/index.m3u8`, `/media/${id}/720p/seg_00000.ts`, `/media/${id}/thumb.jpg`]) {
+      expect((await rawGet(base, ok, cookie)).status, ok).toBe(200);
+    }
+    const probes = [
+      `/media/${id}/index.m3u8`, // single-layout name on an abr recording
+      `/media/${id}/1080p/index.m3u8`, // not one of its renditions
+      `/media/${id}/360P/index.m3u8`,
+      `/media/${id}/0360p/index.m3u8`,
+      `/media/${id}/360p/master.m3u8`,
+      `/media/${id}/360p/thumb.jpg`,
+      `/media/${id}/360p/seg_1.ts`,
+      `/media/${id}/360p/seg_00000.ts.bak`,
+      `/media/${id}/360p%2Findex.m3u8`,
+      `/media/${id}/360p%5Cindex.m3u8`,
+      `/media/${id}/360p/..%2F..%2F..%2Frecordings.json`,
+      `/media/${id}/360p/%2e%2e%2fmaster.m3u8`,
+      `/media/${id}/..%2F${id}/master.m3u8`,
+      `/media/${id}/%2e%2e/master.m3u8`,
+      `/media/${id}/360p/../../../recordings.json`,
+      `/media/${id}/hls/360p/index.m3u8`,
+      `/media/${id}/360p/index.m3u8/x`,
+      `/media/${id}/360p/index.m3u8%00`,
+      `/media/${id}/display.jpg`, // photo-only name
+      `/media/${id}/source.webm`,
+      `/media/${id}/360p/`,
+    ];
+    for (const p of probes) {
+      const r = await rawGet(base, p, cookie);
+      expect(r.status, p).toBe(404);
+      expect(r.body, p).not.toContain("#EXTM3U");
+      expect(r.body, p).not.toContain('"version":1');
+    }
+  });
+
+  it("mediaFile: the allow-list itself", () => {
+    expect(mediaFile(null, "master.m3u8")).toEqual({ rel: "master.m3u8", type: "application/vnd.apple.mpegurl" });
+    expect(mediaFile(null, "display.jpg")).toEqual({ rel: "display.jpg", type: "image/jpeg" });
+    expect(mediaFile("720p", "index.m3u8")).toEqual({ rel: "720p/index.m3u8", type: "application/vnd.apple.mpegurl" });
+    expect(mediaFile("1080p", "seg_00012.ts")).toEqual({ rel: "1080p/seg_00012.ts", type: "video/mp2t" });
+    for (const [r, f] of [
+      ["720p", "master.m3u8"],
+      ["720p", "thumb.jpg"],
+      ["720p", "display.jpg"],
+      ["720", "index.m3u8"],
+      ["720p/..", "index.m3u8"],
+      ["..", "index.m3u8"],
+      ["720p", "../index.m3u8"],
+      ["720p", "seg_0001.ts"],
+      [null, "720p/index.m3u8"],
+      [null, "source.jpg"],
+      [null, "original"],
+    ] as const) {
+      expect(mediaFile(r, f), `${r}/${f}`).toBeNull();
+    }
+  });
+
+  it("GET /api/storage reports used, free and total bytes", async () => {
+    const { base, login, vault, disk } = await start();
+    const cookie = await login();
+    disk.free = 3 * GB;
+    expect((await call(base, "GET", "/api/storage")).status).toBe(401);
+    const empty = await call(base, "GET", "/api/storage", { cookie });
+    expect(empty.json).toEqual({ usedBytes: 0, freeBytes: 3 * GB, totalBytes: 500 * GB, recordings: 0, minFreeBytes: 1024 ** 3 });
+    expect(empty.headers.get("cache-control")).toBe("no-store");
+    await readyRecording(base, cookie, vault);
+    const after = await call(base, "GET", "/api/storage", { cookie });
+    expect(after.json.recordings).toBe(1);
+    expect(after.json.usedBytes).toBeGreaterThan(SEGMENT.length * 2);
+  });
+
+  it("the recording view carries progress while the job runs, and null once READY", async () => {
+    const { base, login, vault, fake } = await start();
+    const cookie = await login();
+    let release!: () => void;
+    fake.beforeWrite = () => new Promise<void>((r) => (release = r));
+    const id = (await call(base, "POST", "/api/recordings", { cookie, body: { mimeType: "video/webm" } })).json.id as string;
+    await call(base, "PUT", `/api/recordings/${id}/chunks/0`, { cookie, body: chunkBytes(0) });
+    await call(base, "POST", `/api/recordings/${id}/finish`, { cookie, body: { totalChunks: 1 } });
+    while (release === undefined) await new Promise((r) => setTimeout(r, 5));
+    const during = await call(base, "GET", `/api/recordings/${id}`, { cookie });
+    expect(during.json).toMatchObject({ state: "PROCESSING", progress: 50 });
+    expect((await call(base, "GET", "/api/recordings", { cookie })).json[0].progress).toBe(50);
+    release();
+    await vault.idle();
+    expect((await call(base, "GET", `/api/recordings/${id}`, { cookie })).json.progress).toBeNull();
+  });
+
+  it("photos: upload with an empty type (extension fallback), display + thumb served, original only via /download as an attachment", async () => {
+    const { base, login, vault } = await start();
+    const cookie = await login();
+    const created = await call(base, "POST", "/api/recordings", { cookie, body: { mimeType: "", fileName: "IMG_0042.HEIC", origin: "file" } });
+    expect(created.status).toBe(201);
+    expect(created.json).toMatchObject({ kind: "photo", origin: "file", title: "IMG_0042", mimeType: "image/heic", displayUrl: null, downloadUrl: null });
+    const id = created.json.id as string;
+    await call(base, "PUT", `/api/recordings/${id}/chunks/0`, { cookie, body: chunkBytes(0) });
+    await call(base, "PUT", `/api/recordings/${id}/chunks/1`, { cookie, body: chunkBytes(1, 37) });
+    await call(base, "POST", `/api/recordings/${id}/finish`, { cookie, body: { totalChunks: 2 } });
+    await vault.idle();
+    const view = (await call(base, "GET", `/api/recordings/${id}`, { cookie })).json;
+    expect(view).toMatchObject({
+      state: "READY",
+      kind: "photo",
+      playlistUrl: null,
+      thumbUrl: `/media/${id}/thumb.jpg`,
+      displayUrl: `/media/${id}/display.jpg`,
+      downloadUrl: `/download/${id}`,
+      width: 2048,
+      height: 1536,
+    });
+    const display = await fetch(`${base}${view.displayUrl}`, { headers: { cookie } });
+    expect([display.status, display.headers.get("content-type"), display.headers.get("cache-control")]).toEqual([200, "image/jpeg", "private, max-age=86400"]);
+    const dl = await fetch(`${base}/download/${id}`, { headers: { cookie } });
+    expect(dl.status).toBe(200);
+    expect(dl.headers.get("content-disposition")).toBe('attachment; filename="IMG_0042.heic"');
+    expect(dl.headers.get("content-type")).toBe("application/octet-stream");
+    expect(dl.headers.get("cache-control")).toBe("private, max-age=86400");
+    expect(dl.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(Buffer.from(await dl.arrayBuffer()).equals(Buffer.concat([chunkBytes(0), chunkBytes(1, 37)]))).toBe(true);
+    expect((await call(base, "GET", `/download/${id}`)).status).toBe(401);
+    for (const p of [`/media/${id}/source.heic`, `/media/${id}/master.m3u8`, `/media/${id}/original`, `/download/${id}/x`, `/download/..%2F${id}`, `/download/${id.toUpperCase()}`]) {
+      expect((await rawGet(base, p, cookie)).status, p).toBe(404);
+    }
+    // a video has no original to download
+    const vid = await readyRecording(base, cookie, vault);
+    expect((await call(base, "GET", `/download/${vid}`, { cookie })).status).toBe(404);
+  });
+
+  it("refuses types outside the allow-list, by type and by extension", async () => {
+    const { base, login } = await start();
+    const cookie = await login();
+    for (const body of [{ mimeType: "image/svg+xml" }, { mimeType: "", fileName: "x.svg" }, { mimeType: "", fileName: "x.exe" }, { mimeType: "text/html", fileName: "x.jpg" }]) {
+      const r = await call(base, "POST", "/api/recordings", { cookie, body });
+      expect([r.status, r.json.error.code], JSON.stringify(body)).toEqual([400, "INVALID_MIME_TYPE"]);
+    }
+    for (const body of [{ mimeType: "video/quicktime", fileName: "IMG_1.MOV", origin: "file" }, { mimeType: "", fileName: "a.3gp", origin: "file" }]) {
+      expect((await call(base, "POST", "/api/recordings", { cookie, body })).status, JSON.stringify(body)).toBe(201);
+    }
+  });
+
+  it("a stage-1 data directory plays over HTTP after the upgrade: index.m3u8, not master.m3u8", async () => {
+    const dataDir = tempDir();
+    const ids = writeStage1Fixture(dataDir);
+    const ctx = await makeVault({}, dataDir);
+    const auth = new OwnerAuth({ passwordHash: await hashP });
+    const base = await listen(createApp({ vault: ctx.vault, auth, cookieSecure: false }));
+    const login = await fetch(`${base}/api/login`, { method: "POST", headers: { ...CSRF, "content-type": "application/json" }, body: JSON.stringify({ password: PASSWORD }) });
+    const cookie = `vault_session=${readCookie(login.headers.get("set-cookie")?.split(";")[0], "vault_session")}`;
+    const view = (await call(base, "GET", `/api/recordings/${ids.ready}`, { cookie })).json;
+    expect(view).toMatchObject({ state: "READY", hlsLayout: "single", kind: "video", playlistUrl: `/media/${ids.ready}/index.m3u8`, renditions: [] });
+    const pl = await fetch(`${base}${view.playlistUrl}`, { headers: { cookie } });
+    expect([pl.status, await pl.text()]).toEqual([200, PLAYLIST]);
+    expect((await call(base, "GET", `/media/${ids.ready}/seg_00000.ts`, { cookie })).status).toBe(200);
+    expect((await call(base, "GET", `/media/${ids.ready}/master.m3u8`, { cookie })).status).toBe(404);
+    expect((await call(base, "GET", `/media/${ids.ready}/720p/index.m3u8`, { cookie })).status).toBe(404);
   });
 });

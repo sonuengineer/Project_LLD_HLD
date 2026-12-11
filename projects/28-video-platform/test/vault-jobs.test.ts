@@ -5,7 +5,7 @@ import { HOUR_MS } from "../src/clock.js";
 import { VaultError } from "../src/errors.js";
 import { INDEX_FILE, IndexCorruptError, RecordingStore } from "../src/store.js";
 import { Vault } from "../src/vault.js";
-import { chunkBytes, FakeTranscoder, makeVault, PLAYLIST, recordingWithChunks, tempDir, waitFor } from "./helpers.js";
+import { chunkBytes, FAKE_RENDITIONS, FakeTranscoder, makeVault, PLAYLIST, recordingWithChunks, tempDir, waitFor } from "./helpers.js";
 
 const recDir = (dataDir: string, id: string) => join(dataDir, "recordings", id);
 
@@ -26,12 +26,15 @@ describe("transcode job", () => {
     await vault.finish(id, 3);
     await vault.idle();
     const rec = vault.get(id);
-    expect(rec).toMatchObject({ state: "READY", durationSec: 6.02, width: 1280, height: 720, error: null, attempts: 1 });
+    expect(rec).toMatchObject({ state: "READY", durationSec: 6.02, width: 1280, height: 720, error: null, attempts: 1, hlsLayout: "abr" });
+    expect(rec.renditions).toEqual(FAKE_RENDITIONS);
     const dir = recDir(dataDir, id);
     expect(readdirSync(dir).sort()).toEqual(["hls", "thumb.jpg"]);
-    expect(readdirSync(join(dir, "hls")).sort()).toEqual(["index.m3u8", "seg_00000.ts"]);
-    expect(readFileSync(join(dir, "hls", "index.m3u8"), "utf8")).toBe(PLAYLIST);
-    expect(vault.mediaPath(id, "index.m3u8")).toBe(join(dir, "hls", "index.m3u8"));
+    expect(readdirSync(join(dir, "hls")).sort()).toEqual(["360p", "720p", "master.m3u8"]);
+    expect(readdirSync(join(dir, "hls", "720p")).sort()).toEqual(["index.m3u8", "seg_00000.ts"]);
+    expect(readFileSync(join(dir, "hls", "720p", "index.m3u8"), "utf8")).toBe(PLAYLIST);
+    expect(vault.mediaPath(id, "master.m3u8")).toBe(join(dir, "hls", "master.m3u8"));
+    expect(vault.mediaPath(id, "720p/index.m3u8")).toBe(join(dir, "hls", "720p", "index.m3u8"));
     expect(vault.mediaPath(id, "thumb.jpg")).toBe(join(dir, "thumb.jpg"));
   });
 
@@ -55,7 +58,7 @@ describe("transcode job", () => {
     await waitFor(() => fake.blocked === 1);
     expect(fake.calls[0]!.outDir).toBe(join(recDir(dataDir, id), "hls.tmp"));
     expect(existsSync(join(recDir(dataDir, id), "hls"))).toBe(false);
-    expect(vault.mediaPath(id, "index.m3u8")).toBeNull(); // not READY: nothing is served
+    expect(vault.mediaPath(id, "master.m3u8")).toBeNull(); // not READY: nothing is served
     fake.release();
     await vault.idle();
     expect(vault.get(id).state).toBe("READY");
@@ -67,7 +70,7 @@ describe("transcode job", () => {
     const { id } = await recordingWithChunks(vault, 1);
     await vault.finish(id, 1);
     await vault.idle();
-    expect(vault.get(id)).toMatchObject({ state: "FAILED", error: "transcoder did not produce index.m3u8" });
+    expect(vault.get(id)).toMatchObject({ state: "FAILED", error: "transcoder did not produce master.m3u8" });
   });
 
   it("retries a failed attempt after retryDelayMs, then succeeds", async () => {

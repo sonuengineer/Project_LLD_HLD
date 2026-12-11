@@ -21,6 +21,11 @@ const rec = (id: string, extra: Partial<Recording> = {}): Recording => ({
   height: null,
   error: null,
   attempts: 0,
+  kind: "video",
+  origin: "camera",
+  hlsLayout: null,
+  renditions: [],
+  storedBytes: null,
   ...extra,
 });
 const A = "a".repeat(32);
@@ -37,7 +42,7 @@ describe("RecordingStore", () => {
     const dir = tempDir();
     const s = RecordingStore.open(dir);
     s.put(rec(A));
-    s.put(rec(B, { state: "READY", chunksReceived: [0, 1], totalChunks: 2, bytes: 10, durationSec: 4.5, width: 1280, height: 720 }));
+    s.put(rec(B, { state: "READY", chunksReceived: [0, 1], totalChunks: 2, bytes: 10, durationSec: 4.5, width: 1280, height: 720, hlsLayout: "single" }));
     expect(readdirSync(dir)).toEqual([INDEX_FILE]);
     const onDisk = JSON.parse(readFileSync(join(dir, INDEX_FILE), "utf8"));
     expect(onDisk.version).toBe(1);

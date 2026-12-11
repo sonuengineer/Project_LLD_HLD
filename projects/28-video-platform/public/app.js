@@ -1,11 +1,13 @@
-// Video vault web app: plain JS, no build step. Views: login (overlay), record, my videos, watch.
-// Every request: same-origin cookie + the X-Requested-With header the server requires on state changes.
-"use strict";
+// Video vault web app: plain JS (an ES module), no build step. Views: login (overlay), record, my vault (videos +
+// photos), watch (a video), viewer (photos, full screen). Uploads of every kind go through ONE queue
+// (upload-queue.js): camera chunks are persisted in IndexedDB before they are sent; gallery files are sliced from
+// the File and only their metadata is persisted.
+import { FILE_CHUNK_BYTES, memoryStorage, openIdbStorage, UploadQueue } from "./upload-queue.js";
 
 const HLS_SRC = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
 const HLS_SRI = "sha384-9v3HcdYrO3D+OPDTjZ40RXocgE4GtXVCd3/mCS62JsM93JXgI1afJVuwjFvsu6ni";
 const TIMESLICE_MS = 3000;
-const PENDING_KEY = "vault.pendingRecording";
+const LEGACY_PENDING_KEY = "vault.pendingRecording"; // stage 1's "finish it" note, migrated into the queue once
 // vp8 before vp9: much cheaper to encode in real time on a phone. Then mp4 (iPhone Safari).
 const MIME_CANDIDATES = [
   "video/webm;codecs=vp8,opus",
@@ -33,9 +35,7 @@ let loginWaiters = [];
 async function api(method, path, body, { timeoutMs = 30000 } = {}) {
   const headers = { "X-Requested-With": "vault" };
   let payload;
-  if (body instanceof Blob) {
-    payload = body;
-  } else if (body !== undefined) {
+  if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     payload = JSON.stringify(body);
   }
@@ -107,8 +107,6 @@ $("logout").addEventListener("click", async () => {
 
 // ------------------------------------------------------------------ helpers
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
 function fmtDuration(sec) {
   if (sec == null) return "";
   const s = Math.round(sec);
@@ -123,11 +121,13 @@ function fmtDate(ms) {
 }
 
 function fmtBytes(n) {
+  if (n == null) return "?";
   if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  if (n < 1024 ** 3) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 ** 3).toFixed(1)} GB`;
 }
 
-const titleOf = (r) => r.title || `Recording ${fmtDate(r.createdAt)}`;
+const titleOf = (r) => r.title || `${r.kind === "photo" ? "Photo" : "Recording"} ${fmtDate(r.createdAt)}`;
 
 function el(tag, props = {}, children = []) {
   const e = document.createElement(tag);
@@ -140,92 +140,151 @@ function el(tag, props = {}, children = []) {
   return e;
 }
 
+async function refreshStorage() {
+  try {
+    const s = await authed("GET", "/api/storage");
+    $("storage").textContent = `${fmtBytes(s.usedBytes)} used -- ${fmtBytes(s.freeBytes)} free`;
+  } catch {
+    $("storage").textContent = "";
+  }
+}
+
 // ------------------------------------------------------------------ upload queue
 
-/**
- * Uploads chunks strictly in order, one at a time. A failure is retried with exponential backoff (1 s, 2 s, 4 s
- * ... up to 30 s, with jitter) for as long as the page is open: the chunk stays in memory until the server has it.
- * A 401 asks for the password and carries on. Only answers that retrying cannot fix stop the queue.
- */
-class Uploader {
-  constructor(id, onChange) {
-    this.id = id;
-    this.onChange = onChange;
-    this.queue = [];
-    this.running = false;
-    this.failures = 0;
-    this.fatal = null;
-    this.lastError = "";
-    this.uploaded = 0;
-    this.drainWaiters = [];
-    this.wakeUp = null;
-  }
+let storage;
+try {
+  storage = await openIdbStorage();
+} catch {
+  storage = memoryStorage(); // private mode / very old browser: uploads still work, but do not survive a reload
+}
+const queue = new UploadQueue({
+  storage,
+  fetch: (url, init) => fetch(url, init),
+  onUnauthorized: () => needLogin(),
+  isOnline: () => navigator.onLine,
+  onChange: () => scheduleUploadsRender(),
+});
 
-  push(n, blob) {
-    this.queue.push({ n, blob });
-    this.onChange(this);
-    void this.run();
-  }
+let renderPending = false;
+function scheduleUploadsRender() {
+  if (renderPending) return;
+  renderPending = true;
+  setTimeout(() => {
+    renderPending = false;
+    void renderUploads();
+    void renderRecordUpload();
+  }, 250);
+}
 
-  get waiting() {
-    return this.queue.length;
-  }
+let pickAgainFor = null;
+$("pick-again").addEventListener("change", async () => {
+  const file = $("pick-again").files[0];
+  $("pick-again").value = "";
+  if (!file || !pickAgainFor) return;
+  const ok = await queue.reattachFile(pickAgainFor, file);
+  $("uploads-notice").textContent = ok ? "" : `"${file.name}" is not the same file (name, size, date or content differ).`;
+});
 
-  /** Cuts a backoff wait short (the browser says it is back online). */
-  wake() {
-    if (this.wakeUp) this.wakeUp();
-  }
-
-  drained() {
-    if (this.fatal) return Promise.reject(this.fatal);
-    if (this.queue.length === 0 && !this.running) return Promise.resolve();
-    return new Promise((resolve, reject) => this.drainWaiters.push({ resolve, reject }));
-  }
-
-  async run() {
-    if (this.running) return;
-    this.running = true;
-    while (this.queue.length > 0 && !this.fatal) {
-      const item = this.queue[0];
-      try {
-        await api("PUT", `/api/recordings/${this.id}/chunks/${item.n}`, item.blob, { timeoutMs: 120000 });
-        this.queue.shift();
-        this.uploaded++;
-        this.failures = 0;
-        this.lastError = "";
-      } catch (e) {
-        if (e instanceof ApiError && e.status === 401) {
-          this.lastError = "logged out -- log in to continue uploading";
-          this.onChange(this);
-          await needLogin();
-          continue;
-        }
-        if (e instanceof ApiError && [400, 404, 409, 413].includes(e.status)) {
-          this.fatal = e; // CHUNK_CONFLICT, NOT_RECORDING, too large, deleted: retrying cannot help
-          break;
-        }
-        // Network error, timeout, 5xx, 507 (disk full): wait and try the same chunk again.
-        this.failures++;
-        this.lastError = e instanceof ApiError ? e.message : "network problem";
-        const delay = Math.min(30000, 1000 * 2 ** (this.failures - 1)) * (0.5 + Math.random() * 0.5);
-        this.onChange(this);
-        await new Promise((resolve) => {
-          const t = setTimeout(resolve, delay);
-          this.wakeUp = () => {
-            clearTimeout(t);
-            resolve();
-          };
-        });
-        this.wakeUp = null;
+let lastUploadCount = 0;
+async function renderUploads() {
+  const items = (await queue.summary()).filter((s) => !s.recording);
+  const banner = $("uploads-banner");
+  banner.hidden = items.length === 0 && queue.notices.length === 0;
+  $("uploads-title").textContent = items.length === 0 ? "" : `${items.length} upload(s) waiting${queue.state === "offline" ? " (offline)" : queue.state === "backoff" ? ` (retrying: ${queue.lastError})` : ""}`;
+  $("uploads-resume").hidden = items.length === 0;
+  $("uploads-list").replaceChildren(
+    ...items.map((s) => {
+      const li = el("li");
+      let text;
+      if (s.error) text = `${s.fileName || titleOrDate(s)}: stopped -- ${s.error}`;
+      else if (s.mode === "camera") text = `Recording from ${fmtDate(s.createdAt)}: ${s.waitingChunks} piece(s) waiting to upload`;
+      else if (s.needsFile) text = `Upload of ${s.fileName} paused${s.percent != null ? ` at ${s.percent}%` : ""} -- pick the same file again to continue`;
+      else text = `${s.fileName}: ${s.percent ?? 0}%${s.bytesPerSec ? ` (${(s.bytesPerSec / 1024 / 1024).toFixed(1)} MB/s)` : ""}`;
+      li.append(el("span", { text }));
+      if (s.needsFile && !s.error) {
+        const pick = el("button", { type: "button", class: "link", text: "Pick file" });
+        pick.onclick = () => {
+          pickAgainFor = s.id;
+          $("pick-again").click();
+        };
+        li.append(pick);
       }
-      this.onChange(this);
+      const discard = el("button", { type: "button", class: "link", text: "Discard" });
+      discard.onclick = async () => {
+        if (confirm("Give up on this upload? What reached the server is deleted too.")) await queue.discard(s.id);
+      };
+      li.append(discard);
+      return li;
+    }),
+  );
+  $("uploads-notice").textContent = queue.notices.slice(-3).map((n) => n.text).join(" -- ");
+  if (items.length < lastUploadCount && currentView() === "videos") void showVideos(); // something finished
+  lastUploadCount = items.length;
+}
+
+const titleOrDate = (s) => s.title || fmtDate(s.createdAt);
+
+$("uploads-resume").addEventListener("click", () => {
+  queue.wake();
+  queue.kick();
+});
+window.addEventListener("online", () => {
+  queue.wake();
+  queue.kick();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  queue.wake();
+  queue.kick();
+  if (recorder && recorder.state === "recording") void requestWakeLock();
+});
+
+/** Ask the browser not to evict our IndexedDB under storage pressure (best effort; Chrome may grant silently). */
+let persistAsked = false;
+function askPersist() {
+  if (persistAsked || !navigator.storage || !navigator.storage.persist) return;
+  persistAsked = true;
+  navigator.storage.persist().catch(() => {});
+}
+
+/** Stage 1 kept an unfinished recording's id in localStorage. Hand it to the queue once (it finishes the prefix). */
+async function migrateLegacyPending() {
+  const raw = localStorage.getItem(LEGACY_PENDING_KEY);
+  if (!raw) return;
+  localStorage.removeItem(LEGACY_PENDING_KEY);
+  try {
+    const p = JSON.parse(raw);
+    if (/^[0-9a-f]{32}$/.test(p.id) && !(await storage.getUpload(p.id))) {
+      await storage.putUpload({ id: p.id, mode: "camera", mimeType: "video/webm", title: "", createdAt: p.startedAt || Date.now(), totalChunks: null });
     }
-    this.running = false;
-    this.onChange(this);
-    const waiters = this.drainWaiters;
-    this.drainWaiters = [];
-    for (const w of waiters) (this.fatal ? w.reject(this.fatal) : w.resolve());
+  } catch {
+    // unreadable note: the stale sweep on the server finishes it anyway
   }
+}
+
+// ------------------------------------------------------------------ gallery uploads
+
+async function uploadFiles(files) {
+  askPersist();
+  const problems = [];
+  for (const file of files) {
+    try {
+      const rec = await authed("POST", "/api/recordings", { mimeType: file.type || "", fileName: file.name, origin: "file" });
+      await queue.startFile(rec.id, file, rec.mimeType, rec.title, FILE_CHUNK_BYTES);
+    } catch (e) {
+      problems.push(`${file.name}: ${e.code === "INVALID_MIME_TYPE" ? "not a supported photo or video type" : e.message}`);
+    }
+  }
+  $("uploads-notice").textContent = problems.join(" -- ");
+  scheduleUploadsRender();
+}
+
+for (const input of document.querySelectorAll(".pick-videos, .pick-photos")) {
+  input.addEventListener("change", () => {
+    const files = [...input.files];
+    input.value = "";
+    if (files.length > 0) void uploadFiles(files);
+  });
 }
 
 // ------------------------------------------------------------------ record view
@@ -233,11 +292,13 @@ class Uploader {
 let stream = null;
 let facing = "environment";
 let recorder = null;
-let uploader = null;
+let recordingId = null;
 let nextIndex = 0;
+let chunkWrites = [];
 let timerHandle = null;
 let startedAt = 0;
 let wakeLock = null;
+let stoppedForQuota = false;
 
 function pickMimeType() {
   if (typeof MediaRecorder === "undefined") return null;
@@ -249,19 +310,11 @@ function setRecordStatus(text) {
   $("record-status").textContent = text;
 }
 
-function renderUpload(u) {
-  if (!u) {
-    $("upload-status").textContent = "";
-    return;
-  }
-  const parts = [`${u.uploaded} chunk(s) uploaded`];
-  if (u.waiting > 0) parts.push(`${u.waiting} chunk(s) waiting`);
-  if (u.lastError) parts.push(`retrying: ${u.lastError}`);
-  if (u.fatal) parts.push(`upload stopped: ${u.fatal.message}`);
-  $("upload-status").textContent = parts.join(" -- ");
+async function renderRecordUpload() {
+  if (!recordingId) return;
+  const s = (await queue.summary()).find((x) => x.id === recordingId);
+  $("upload-status").textContent = s ? `${s.waitingChunks} piece(s) saved on this phone, waiting to upload` : "";
 }
-
-window.addEventListener("online", () => uploader && uploader.wake());
 
 async function startCamera() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -296,37 +349,47 @@ function stopCamera() {
 
 async function requestWakeLock() {
   try {
-    if ("wakeLock" in navigator) {
-      wakeLock = await navigator.wakeLock.request("screen");
-    }
+    if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen");
   } catch {
     wakeLock = null; // battery saver, or not allowed: recording still works
   }
 }
 
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && recorder && recorder.state === "recording") void requestWakeLock();
-});
-
 async function startRecording() {
   const mimeType = pickMimeType();
   if (!stream || !mimeType) return;
+  askPersist();
   $("rec-start").disabled = true;
   setRecordStatus("Starting...");
   let rec;
   try {
-    rec = await authed("POST", "/api/recordings", { mimeType });
+    rec = await authed("POST", "/api/recordings", { mimeType, origin: "camera" });
+    await queue.startCamera(rec.id, mimeType);
   } catch (e) {
     setRecordStatus(`Could not start: ${e.message}`);
     $("rec-start").disabled = false;
     return;
   }
-  localStorage.setItem(PENDING_KEY, JSON.stringify({ id: rec.id, startedAt: Date.now() }));
+  recordingId = rec.id;
   nextIndex = 0;
-  uploader = new Uploader(rec.id, renderUpload);
+  chunkWrites = [];
+  stoppedForQuota = false;
   recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 2500000, audioBitsPerSecond: 128000 });
   recorder.addEventListener("dataavailable", (e) => {
-    if (e.data && e.data.size > 0) uploader.push(nextIndex++, e.data);
+    if (!e.data || e.data.size === 0) return;
+    const n = nextIndex++;
+    const write = queue.addChunk(rec.id, n, e.data).then(
+      (r) => {
+        void renderRecordUpload();
+        if (r.quota && !stoppedForQuota) {
+          stoppedForQuota = true;
+          stopRecording();
+          setRecordStatus("This phone's storage for the vault is full: recording stopped. Everything recorded so far is kept and uploads now.");
+        }
+      },
+      (err) => setRecordStatus(`Could not save a piece of the recording: ${err.message}`),
+    );
+    chunkWrites.push(write);
   });
   recorder.addEventListener("stop", () => void afterStop(rec.id));
   recorder.addEventListener("error", (e) => setRecordStatus(`Recorder error: ${e.error ? e.error.message : "unknown"}`));
@@ -346,7 +409,7 @@ async function startRecording() {
 function stopRecording() {
   if (recorder && recorder.state !== "inactive") {
     $("rec-stop").disabled = true;
-    setRecordStatus("Stopping...");
+    if (!stoppedForQuota) setRecordStatus("Stopping...");
     recorder.stop(); // fires a last dataavailable, then "stop"
   }
 }
@@ -356,24 +419,18 @@ async function afterStop(id) {
   $("rec-indicator").hidden = true;
   if (wakeLock) wakeLock.release().catch(() => {});
   wakeLock = null;
+  await Promise.allSettled(chunkWrites); // every chunk is in storage (or memory) before the total is fixed
   const total = nextIndex;
-  try {
-    setRecordStatus(uploader.waiting > 0 ? `Uploading the last ${uploader.waiting} chunk(s)... keep this page open.` : "Finishing...");
-    await uploader.drained();
-    if (total === 0) {
-      await authed("DELETE", `/api/recordings/${id}`);
-      setRecordStatus("Nothing was recorded.");
-    } else {
-      await authed("POST", `/api/recordings/${id}/finish`, { totalChunks: total });
-      setRecordStatus("Uploaded. Processing on the server -- it will appear in My videos.");
-    }
-    localStorage.removeItem(PENDING_KEY);
-    resetRecordControls();
-    if (total > 0) location.hash = "#/videos";
-  } catch (e) {
-    setRecordStatus(`Could not finish: ${e.message}. Reopen this page to finish what was uploaded.`);
-    resetRecordControls();
+  if (total === 0) {
+    await queue.discard(id);
+    setRecordStatus("Nothing was recorded.");
+  } else {
+    await queue.finishCamera(id, total);
+    if (!stoppedForQuota) setRecordStatus("Saved. Uploading in the background -- it continues on your next visit if you close this page.");
   }
+  recordingId = null;
+  $("upload-status").textContent = "";
+  resetRecordControls();
 }
 
 function resetRecordControls() {
@@ -393,100 +450,166 @@ $("flip").addEventListener("click", () => {
 $("rec-start").addEventListener("click", () => void startRecording());
 $("rec-stop").addEventListener("click", stopRecording);
 window.addEventListener("beforeunload", (e) => {
-  if ((recorder && recorder.state !== "inactive") || (uploader && uploader.waiting > 0)) {
+  // Camera chunks are safe in storage; a running recorder and gallery uploads (which need the file picked again)
+  // are worth a warning.
+  const fileUploading = [...queue.files.keys()].length > 0;
+  if ((recorder && recorder.state !== "inactive") || fileUploading) {
     e.preventDefault();
     e.returnValue = "";
   }
 });
 
-/** A recording from an earlier visit that never got finished (tab closed, phone died, crash). */
-async function checkPending() {
-  const banner = $("pending-banner");
-  banner.hidden = true;
-  const raw = localStorage.getItem(PENDING_KEY);
-  if (!raw || recorder) return;
-  let pending;
-  try {
-    pending = JSON.parse(raw);
-  } catch {
-    localStorage.removeItem(PENDING_KEY);
-    return;
-  }
-  let status;
-  try {
-    status = await authed("GET", `/api/recordings/${pending.id}/upload-status`);
-  } catch (e) {
-    if (e instanceof ApiError && e.status === 404) localStorage.removeItem(PENDING_KEY);
-    return;
-  }
-  if (status.state !== "RECORDING") {
-    localStorage.removeItem(PENDING_KEY);
-    return;
-  }
-  let prefix = 0;
-  while (status.received[prefix] === prefix) prefix++;
-  $("pending-text").textContent =
-    `An unfinished recording from ${fmtDate(pending.startedAt)}: ${prefix} chunk(s) (about ${fmtDuration((prefix * TIMESLICE_MS) / 1000)}) reached the server.`;
-  banner.hidden = false;
-  $("pending-finish").disabled = prefix === 0;
-  $("pending-finish").onclick = async () => {
-    try {
-      await authed("POST", `/api/recordings/${pending.id}/finish`, { totalChunks: prefix, truncate: true });
-      localStorage.removeItem(PENDING_KEY);
-      location.hash = "#/videos";
-    } catch (e) {
-      $("pending-text").textContent = `Could not finish it: ${e.message}`;
-    }
-  };
-  $("pending-discard").onclick = async () => {
-    if (!confirm("Delete the unfinished recording?")) return;
-    await authed("DELETE", `/api/recordings/${pending.id}`).catch(() => {});
-    localStorage.removeItem(PENDING_KEY);
-    banner.hidden = true;
-  };
-}
-
-// ------------------------------------------------------------------ videos view
+// ------------------------------------------------------------------ vault view (videos + photos)
 
 let pollHandle = null;
+let filter = "all";
+let lastItems = [];
+
+for (const b of document.querySelectorAll("[data-filter]")) {
+  b.addEventListener("click", () => {
+    filter = b.dataset.filter;
+    renderList();
+  });
+}
 
 async function showVideos() {
   clearTimeout(pollHandle);
-  const list = $("video-list");
-  let items;
   try {
-    items = await authed("GET", "/api/recordings");
+    lastItems = await authed("GET", "/api/recordings");
   } catch (e) {
     $("videos-status").textContent = `Could not load: ${e.message}`;
     return;
   }
-  $("videos-status").textContent = items.length === 0 ? "Nothing here yet. Record something." : "";
-  list.replaceChildren(
-    ...items.map((r) => {
-      const thumb = el("div", { class: "thumb" });
-      if (r.thumbUrl) thumb.append(el("img", { src: r.thumbUrl, alt: "", loading: "lazy" }));
-      else if (r.state === "PROCESSING") thumb.append(el("div", { class: "spinner", "aria-label": "processing" }));
-      else thumb.textContent = r.state === "RECORDING" ? "not finished" : r.state.toLowerCase();
-      const meta = el("div", { class: "meta" }, [
-        el("div", { class: "t", text: titleOf(r) }),
-        el("div", { class: "small", text: `${fmtDate(r.createdAt)}${r.durationSec != null ? ` -- ${fmtDuration(r.durationSec)}` : ""}` }),
-      ]);
-      if (r.state !== "READY") meta.append(el("span", { class: `badge ${r.state}`, text: r.state.toLowerCase() }));
-      return el("li", {}, [el("a", { href: `#/watch/${r.id}` }, [thumb, meta])]);
-    }),
-  );
-  if (items.some((r) => r.state === "PROCESSING") && currentView() === "videos") {
+  renderList();
+  void refreshStorage();
+  if (lastItems.some((r) => r.state === "PROCESSING") && currentView() === "videos") {
     pollHandle = setTimeout(() => void showVideos(), 3000);
   }
 }
 
+function visibleItems() {
+  return lastItems.filter((r) => filter === "all" || r.kind === filter);
+}
+
+function renderList() {
+  for (const b of document.querySelectorAll("[data-filter]")) b.classList.toggle("active", b.dataset.filter === filter);
+  const items = visibleItems();
+  $("videos-status").textContent = items.length === 0 ? "Nothing here yet. Record something, or upload from your gallery." : "";
+  $("video-list").replaceChildren(
+    ...items.map((r) => {
+      const thumb = el("div", { class: "thumb" });
+      if (r.thumbUrl) thumb.append(el("img", { src: r.thumbUrl, alt: "", loading: "lazy" }));
+      else if (r.state === "PROCESSING") {
+        thumb.append(el("div", { class: "spinner", "aria-label": "processing" }));
+        if (r.progress != null) thumb.append(el("span", { class: "pct", text: `${r.progress}%` }));
+      } else thumb.textContent = r.state === "RECORDING" ? "not finished" : r.state.toLowerCase();
+      const sub = [fmtDate(r.createdAt)];
+      if (r.durationSec != null) sub.push(fmtDuration(r.durationSec));
+      const meta = el("div", { class: "meta" }, [el("div", { class: "t", text: titleOf(r) }), el("div", { class: "small", text: sub.join(" -- ") })]);
+      if (r.state !== "READY") meta.append(el("span", { class: `badge ${r.state}`, text: r.state.toLowerCase() }));
+      const href = r.kind === "photo" && r.state === "READY" ? `#/photo/${r.id}` : `#/watch/${r.id}`;
+      return el("li", { class: r.kind }, [el("a", { href }, [thumb, meta])]);
+    }),
+  );
+}
+
 $("refresh").addEventListener("click", () => void showVideos());
+
+// ------------------------------------------------------------------ photo viewer
+
+let viewerIds = [];
+let viewerIndex = 0;
+
+async function openViewer(id) {
+  if (lastItems.length === 0) await showVideos();
+  viewerIds = lastItems.filter((r) => r.kind === "photo" && r.state === "READY" && (filter === "all" || filter === "photo")).map((r) => r.id);
+  if (!viewerIds.includes(id)) viewerIds = [id];
+  viewerIndex = viewerIds.indexOf(id);
+  $("viewer").hidden = false;
+  await renderViewer();
+}
+
+async function renderViewer() {
+  const id = viewerIds[viewerIndex];
+  let r = lastItems.find((x) => x.id === id);
+  if (!r) {
+    try {
+      r = await authed("GET", `/api/recordings/${id}`);
+    } catch (e) {
+      $("viewer-status").textContent = e.message;
+      return;
+    }
+  }
+  $("viewer-status").textContent = "";
+  $("viewer-img").src = r.displayUrl || "";
+  $("viewer-img").alt = titleOf(r);
+  $("viewer-title").textContent = titleOf(r);
+  $("viewer-count").textContent = `${viewerIndex + 1} / ${viewerIds.length}`;
+  $("viewer-download").href = r.downloadUrl || "#";
+  $("viewer-prev").disabled = viewerIndex === 0;
+  $("viewer-next").disabled = viewerIndex === viewerIds.length - 1;
+  $("viewer-rename").onclick = async () => {
+    const title = prompt("New title", r.title);
+    if (title === null) return;
+    try {
+      const updated = await authed("PATCH", `/api/recordings/${r.id}`, { title });
+      Object.assign(r, updated);
+      $("viewer-title").textContent = titleOf(r);
+    } catch (e) {
+      alert(`Could not rename: ${e.message}`);
+    }
+  };
+  $("viewer-delete").onclick = async () => {
+    if (!confirm(`Delete "${titleOf(r)}" for good?`)) return;
+    try {
+      await authed("DELETE", `/api/recordings/${r.id}`);
+      lastItems = lastItems.filter((x) => x.id !== r.id);
+      viewerIds.splice(viewerIndex, 1);
+      if (viewerIds.length === 0) return closeViewer();
+      viewerIndex = Math.min(viewerIndex, viewerIds.length - 1);
+      location.replace(`#/photo/${viewerIds[viewerIndex]}`);
+    } catch (e) {
+      alert(`Could not delete: ${e.message}`);
+    }
+  };
+}
+
+function step(delta) {
+  const i = viewerIndex + delta;
+  if (i < 0 || i >= viewerIds.length) return;
+  location.replace(`#/photo/${viewerIds[i]}`); // replace: the back button closes the viewer instead of paging
+}
+
+function closeViewer() {
+  $("viewer").hidden = true;
+  $("viewer-img").removeAttribute("src");
+  if (location.hash.startsWith("#/photo/")) location.hash = "#/videos";
+}
+
+$("viewer-prev").addEventListener("click", () => step(-1));
+$("viewer-next").addEventListener("click", () => step(1));
+$("viewer-close").addEventListener("click", closeViewer);
+document.addEventListener("keydown", (e) => {
+  if ($("viewer").hidden) return;
+  if (e.key === "ArrowLeft") step(-1);
+  else if (e.key === "ArrowRight") step(1);
+  else if (e.key === "Escape") closeViewer();
+});
+let touchX = null;
+$("viewer").addEventListener("touchstart", (e) => (touchX = e.changedTouches[0].clientX), { passive: true });
+$("viewer").addEventListener("touchend", (e) => {
+  if (touchX === null) return;
+  const dx = e.changedTouches[0].clientX - touchX;
+  touchX = null;
+  if (Math.abs(dx) > 50) step(dx < 0 ? 1 : -1); // swipe left = next
+});
 
 // ------------------------------------------------------------------ watch view
 
 let hls = null;
 let hlsLoading = null;
 let watchPoll = null;
+let statsTimer = null;
 
 function loadHlsJs() {
   if (window.Hls) return Promise.resolve(window.Hls);
@@ -506,19 +629,62 @@ function loadHlsJs() {
 }
 
 function stopPlayer() {
+  clearInterval(statsTimer);
   if (hls) hls.destroy();
   hls = null;
   const v = $("player");
   v.removeAttribute("src");
   v.load();
+  $("quality-row").hidden = true;
+  $("player-stats").textContent = "";
+}
+
+const levelName = (l) => `${Math.min(l.width, l.height)}p`;
+
+function bufferAhead(video) {
+  const t = video.currentTime;
+  for (let i = 0; i < video.buffered.length; i++) {
+    if (video.buffered.start(i) <= t + 0.1 && t <= video.buffered.end(i)) return video.buffered.end(i) - t;
+  }
+  return 0;
+}
+
+/** Quality picker (Auto + each level), "now playing" label and a stats line, for hls.js only. */
+function wireQuality(Hls) {
+  const select = $("quality");
+  const now = () => {
+    const lvl = hls.levels[hls.currentLevel];
+    $("quality-now").textContent = lvl ? `playing ${levelName(lvl)}${hls.autoLevelEnabled ? " (auto)" : ""}` : "";
+  };
+  hls.on(Hls.Events.MANIFEST_PARSED, () => {
+    select.replaceChildren(
+      el("option", { value: "-1", text: "Auto" }),
+      ...hls.levels.map((l, i) => el("option", { value: String(i), text: `${levelName(l)} (${Math.round(l.bitrate / 1000)} kbit/s)` })),
+    );
+    select.value = "-1";
+    $("quality-row").hidden = hls.levels.length < 1;
+  });
+  hls.on(Hls.Events.LEVEL_SWITCHED, now);
+  select.onchange = () => {
+    hls.currentLevel = Number(select.value); // -1 = automatic (ABR); a number = that level, switched now
+    now();
+  };
+  const video = $("player");
+  statsTimer = setInterval(() => {
+    if (!hls) return;
+    const bw = hls.bandwidthEstimate;
+    $("player-stats").textContent = `bandwidth estimate ${Number.isFinite(bw) ? (bw / 1e6).toFixed(2) : "?"} Mbit/s -- buffer ${bufferAhead(video).toFixed(1)} s`;
+  }, 1000);
 }
 
 async function attachPlayer(url) {
   const video = $("player");
   const nativeHls = video.canPlayType("application/vnd.apple.mpegurl") !== "";
   // iPhone/iPad Safari: no plain MediaSource, native HLS works -> use it (and do not download hls.js at all).
+  // Safari picks the quality itself from the master playlist; there is no API for a manual choice.
   if (!window.MediaSource && nativeHls) {
     video.src = url;
+    $("player-stats").textContent = "Quality: chosen automatically by Safari.";
     return;
   }
   try {
@@ -528,6 +694,7 @@ async function attachPlayer(url) {
       hls.on(Hls.Events.ERROR, (_ev, data) => {
         if (data.fatal) $("watch-status").textContent = `Playback error: ${data.details}`;
       });
+      wireQuality(Hls);
       hls.loadSource(url);
       hls.attachMedia(video);
       return;
@@ -554,24 +721,30 @@ async function showWatch(id) {
     $("watch-meta").textContent = e.message;
     return;
   }
+  if (r.kind === "photo" && r.state === "READY") {
+    location.replace(`#/photo/${r.id}`);
+    return;
+  }
   $("watch-title").textContent = titleOf(r);
   const bits = [fmtDate(r.createdAt)];
   if (r.durationSec != null) bits.push(fmtDuration(r.durationSec));
   if (r.width) bits.push(`${r.width}x${r.height}`);
-  bits.push(fmtBytes(r.bytes) + " uploaded");
+  if (r.renditions && r.renditions.length > 0) bits.push(r.renditions.map((x) => x.name).join(" / "));
+  bits.push(fmtBytes(r.storedBytes ?? r.bytes) + (r.storedBytes != null ? " stored" : " uploaded"));
   $("watch-meta").textContent = bits.join(" -- ");
   $("retry").hidden = r.state !== "FAILED";
-  $("player").hidden = r.state !== "READY";
+  $("player").hidden = r.state !== "READY" || r.kind !== "video";
   if (r.state === "READY") {
     if (r.thumbUrl) $("player").poster = r.thumbUrl;
     await attachPlayer(r.playlistUrl);
   } else if (r.state === "PROCESSING") {
-    $("watch-status").textContent = `Processing on the server (attempt ${Math.max(1, r.attempts)})...`;
-    watchPoll = setTimeout(() => currentView() === "watch" && void showWatch(id), 3000);
+    const pct = r.progress != null ? `${r.progress}%` : "queued";
+    $("watch-status").textContent = `Processing on the server: ${pct} (attempt ${Math.max(1, r.attempts)})...`;
+    watchPoll = setTimeout(() => currentView() === "watch" && void showWatch(id), 2000);
   } else if (r.state === "FAILED") {
     $("watch-status").textContent = `Processing failed: ${r.error || "unknown error"}`;
   } else {
-    $("watch-status").textContent = "This recording was never finished. Open Record to finish or discard it.";
+    $("watch-status").textContent = "Still uploading (or never finished). Waiting uploads are listed at the top.";
   }
   $("rename").onclick = async () => {
     const title = prompt("New title", r.title);
@@ -609,7 +782,7 @@ function currentView() {
   const h = location.hash;
   if (h.startsWith("#/watch/")) return "watch";
   if (h === "#/record") return "record";
-  return "videos";
+  return "videos"; // also #/photo/<id>: the viewer sits on top of the vault view
 }
 
 function route() {
@@ -618,8 +791,13 @@ function route() {
   for (const a of document.querySelectorAll("[data-nav]")) a.classList.toggle("active", a.dataset.nav === view);
   if (view !== "watch") stopPlayer();
   if (view !== "record" && !recorder) stopCamera();
-  if (view === "videos") void showVideos();
-  if (view === "record") void checkPending();
+  const photo = /^#\/photo\/([0-9a-f]{32})$/.exec(location.hash);
+  if (photo) void openViewer(photo[1]);
+  else if (!$("viewer").hidden) {
+    $("viewer").hidden = true;
+    $("viewer-img").removeAttribute("src");
+  }
+  if (view === "videos" && !photo) void showVideos();
   if (view === "watch") {
     const id = location.hash.slice("#/watch/".length);
     if (/^[0-9a-f]{32}$/.test(id)) void showWatch(id);
@@ -639,6 +817,10 @@ window.addEventListener("hashchange", route);
     await needLogin();
   }
   $("topbar").hidden = false;
-  if (!location.hash) location.hash = localStorage.getItem(PENDING_KEY) ? "#/record" : "#/videos";
+  if (!location.hash) location.hash = "#/videos";
   route();
+  void refreshStorage();
+  await migrateLegacyPending();
+  queue.kick(); // resume whatever an earlier visit left in storage
+  void renderUploads();
 })();

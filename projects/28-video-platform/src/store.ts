@@ -10,12 +10,19 @@
 // write means two changes can never interleave: commit() builds the next state, writes it, and only then makes it
 // the in-memory state. A failed write throws and leaves memory exactly as it was.
 //
+// Stage-1 indexes load unchanged (migration on load): records without the stage-2 fields get them filled in --
+// hlsLayout "single" for READY ones (their files are hls/index.m3u8 + seg_NNNNN.ts), null otherwise; renditions [];
+// storedBytes null (the vault measures it at startup); kind "video", origin "camera". The file keeps version 1: the
+// new fields are additive, so a rollback to stage 1 still loads it (stage 1 ignores fields it does not know; it
+// would show stage-2 recordings, and photos, as unplayable, but delete nothing).
+//
 // Loading is strict. An index that exists but cannot be parsed, or holds a record that does not validate, stops
 // the server (with the file left alone for a human to look at) instead of starting empty -- starting empty would
 // make every recording on disk look like an orphan.
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
+import { RENDITION_RE } from "./hls.js";
 import { isRecordingId } from "./ids.js";
 import type { Recording, RecordingState } from "./types.js";
 
@@ -52,15 +59,23 @@ export class RecordingStore {
       throw new IndexCorruptError(`${path} is not a version ${INDEX_VERSION} recordings index; refusing to start`);
     }
     const records = new Map<string, Recording>();
-    for (const r of parsed.recordings) {
+    let migrated = 0;
+    for (const raw of parsed.recordings) {
+      const r = migrateRecord(raw);
+      if (r !== raw) migrated++;
       const problem = validateRecord(r);
       if (problem !== null) throw new IndexCorruptError(`${path}: bad record (${problem}); refusing to start`);
       const rec = r as Recording;
       if (records.has(rec.id)) throw new IndexCorruptError(`${path}: duplicate id ${rec.id}; refusing to start`);
       records.set(rec.id, rec);
     }
-    return new RecordingStore(dataDir, records, true);
+    const store = new RecordingStore(dataDir, records, true);
+    store.migrated = migrated;
+    return store;
   }
+
+  /** How many records were stage-1 shaped when the index was loaded (filled in memory; written on their next change). */
+  migrated = 0;
 
   get(id: string): Recording | undefined {
     return this.records.get(id);
@@ -125,6 +140,25 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+/**
+ * Fills in the stage-2 fields of a stage-1 record. Returns `r` itself when there is nothing to fill in. A READY
+ * record with hlsLayout null can only come from stage-1 code (a rollback that transcoded a recording created by
+ * stage 2), so it is "single" too.
+ */
+export function migrateRecord(r: unknown): unknown {
+  if (!isObject(r)) return r;
+  const fixLayout = !("hlsLayout" in r) || (r.state === "READY" && r.hlsLayout === null && r.kind !== "photo");
+  if (!fixLayout && "renditions" in r && "storedBytes" in r && "kind" in r && "origin" in r) return r;
+  return {
+    ...r,
+    kind: "kind" in r ? r.kind : "video",
+    origin: "origin" in r ? r.origin : "camera",
+    hlsLayout: fixLayout ? (r.state === "READY" ? "single" : null) : r.hlsLayout,
+    renditions: "renditions" in r ? r.renditions : [],
+    storedBytes: "storedBytes" in r ? r.storedBytes : null,
+  };
+}
+
 const isCount = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v >= 0;
 const isNullableNumber = (v: unknown) => v === null || (typeof v === "number" && Number.isFinite(v) && v >= 0);
 
@@ -142,5 +176,18 @@ function validateRecord(r: unknown): string | null {
     if (!isNullableNumber(r[f])) return `bad ${f} for ${r.id}`;
   }
   if (r.error !== null && typeof r.error !== "string") return `bad error for ${r.id}`;
+  if (r.hlsLayout !== null && r.hlsLayout !== "abr" && r.hlsLayout !== "single") return `bad hlsLayout for ${r.id}`;
+  if (r.kind !== "video" && r.kind !== "photo") return `bad kind for ${r.id}`;
+  if (r.origin !== "camera" && r.origin !== "file") return `bad origin for ${r.id}`;
+  const wantsLayout = r.kind === "video" && r.state === "READY";
+  if ((r.hlsLayout !== null) !== wantsLayout) return `hlsLayout does not match state/kind for ${r.id}`;
+  if (!Array.isArray(r.renditions) || !r.renditions.every(isRendition)) return `bad renditions for ${r.id}`;
+  if ((r.hlsLayout === "abr") !== (r.renditions.length > 0)) return `renditions do not match hlsLayout for ${r.id}`;
+  if (r.storedBytes !== null && !isCount(r.storedBytes)) return `bad storedBytes for ${r.id}`;
   return null;
+}
+
+function isRendition(v: unknown): boolean {
+  if (!isObject(v) || typeof v.name !== "string" || !RENDITION_RE.test(v.name)) return false;
+  return (["width", "height", "bandwidth", "averageBandwidth"] as const).every((f) => isCount(v[f]) && (v[f] as number) > 0);
 }

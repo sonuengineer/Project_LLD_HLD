@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { hashPassword, OwnerAuth, parsePasswordHash } from "../auth.js";
 import { ConfigError, loadConfig } from "../config.js";
 import { commandWorks, FfmpegTranscoder } from "../ffmpeg.js";
+import { FfmpegPhotoProcessor } from "../photo.js";
 import { Vault } from "../vault.js";
 import { createApp } from "./app.js";
 import { startServer } from "./server.js";
@@ -24,10 +25,32 @@ delete process.env.OWNER_PASSWORD; // not needed any more; keep it out of anythi
 for (const tool of [config.ffmpegPath, config.ffprobePath]) {
   if (!(await commandWorks(tool))) console.error(`WARNING: ${tool} does not run; recordings will fail to transcode until it is installed`);
 }
+// Lower the encoder's CPU priority where `nice` exists (Linux, the container): the web server and uploads stay
+// responsive while ffmpeg uses every spare cycle. Windows has no `nice`; there it runs at normal priority.
+const niceWorks = config.transcodeNice > 0 && process.platform !== "win32" && (await commandWorks("nice", ["-n", "1", config.ffmpegPath, "-version"]));
+if (config.transcodeNice > 0 && !niceWorks) console.log("NOTE: `nice` not available; ffmpeg runs at normal priority");
+if (!(await commandWorks(config.heifConvertPath, ["--version"]))) {
+  console.error(`WARNING: ${config.heifConvertPath} does not run; HEIC/HEIF photos will fail to process (apt install libheif-examples)`);
+}
 
 const vault = await Vault.open({
   dataDir: resolve(config.dataDir),
-  transcoder: new FfmpegTranscoder({ ffmpegPath: config.ffmpegPath, ffprobePath: config.ffprobePath, timeoutMs: config.transcodeTimeoutMs }),
+  transcoder: new FfmpegTranscoder({
+    ffmpegPath: config.ffmpegPath,
+    ffprobePath: config.ffprobePath,
+    timeout: { factor: config.transcodeTimeoutFactor, minMs: config.transcodeTimeoutMinMs, maxMs: config.transcodeTimeoutMs },
+    ladder: config.ladder,
+    threads: config.transcodeThreads,
+    niceness: niceWorks ? config.transcodeNice : 0,
+    limits: { maxSide: config.maxSourceSide, minSide: 64, maxDurationSec: config.maxDurationSec },
+  }),
+  photos: new FfmpegPhotoProcessor({
+    ffmpegPath: config.ffmpegPath,
+    ffprobePath: config.ffprobePath,
+    heifConvertPath: config.heifConvertPath,
+    niceness: niceWorks ? config.transcodeNice : 0,
+    limits: { maxSide: 16384, maxMegapixels: config.maxPhotoMegapixels },
+  }),
   maxChunkBytes: config.maxChunkBytes,
   maxChunks: config.maxChunks,
   maxRecordingBytes: config.maxRecordingBytes,
