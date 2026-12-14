@@ -1,0 +1,784 @@
+# B7 + B9 Ride-hailing and food delivery on one platform ("Mirvo"): plan
+
+Status (2026-12-14): stage 0 -- plan only. No application code yet.
+
+Name: **Mirvo** (platform), **Mirvo Ride** (ride-hailing), **Mirvo Food** (food delivery), **Mirvo Ops** (operations
+console). The name, logo and look are original. Nothing in this project uses or imitates the name, logo, colours,
+screens or copy of any real ride-hailing or food-delivery company. All people, cars, restaurants, dishes, cities and
+payments are synthetic.
+
+## Why this project
+
+"Design a ride-hailing app" and "design a food-delivery app" are two of the most asked system design rounds, and they
+share most of their hard parts: finding the nearest free driver fast, live location over WebSockets, a dispatch loop
+that must never give one driver two jobs, a price that moves with demand, a payment that is authorised early and
+captured late, and a pile of failure paths (no driver, restaurant rejects, payment provider times out, a worker dies
+mid-job). Building BOTH products on ONE set of core services is the honest answer to the follow-up "what would you
+share between the two?", and it is exactly how the real problem is shaped.
+
+The owner's goals for this project (2026-12-14):
+
+1. One platform, two products, live on the internet, showable to anyone -- not a toy page.
+2. **Two working products with a professional UI**: Mirvo Ride and Mirvo Food each a complete app that looks like a
+   real product (mobile-first, one consistent design system, loading / empty / error states, real-time updates), each
+   with its own entry point and landing page so it can be shown on its own.
+3. It must cover the major system design concepts an interviewer asks about, each one visible in code, tests and the
+   ops console (concept map in section 2).
+4. It must move on its own (simulator) and survive deliberate failure drills that a visitor can watch.
+5. It fits on ONE free Oracle A1 server next to a live app, with no paid services.
+
+This file follows the repo's style: staged builds, one recommendation per decision with the rejected alternatives,
+randomized invariant tests, mutation checks, an interview bank and a portfolio page at the end.
+
+---
+
+## 1. Product scope
+
+### Who uses it
+
+| Actor | Product | What they can do |
+|---|---|---|
+| Rider | Ride | Pick pickup and drop on the map, see ride options with a fare quote (surge shown) and ETA, request, watch the driver come in real time, ride, pay (demo card), rate, see history and receipts |
+| Driver | Ride | Go online / offline, see surge zones, get a ride offer with a countdown, accept / decline, navigate (simulated drive) to pickup, start and end the trip, see earnings |
+| Eater | Food | Set a delivery address, browse and search restaurants and dishes, open a menu, build a cart (one restaurant), check out (demo card), track the order (status timeline + live courier map), rate, see history |
+| Restaurant | Food | Kitchen console: open / close the store, receive orders, accept with a prep time or reject, mark ready, toggle item availability and edit prices (visible cache invalidation) |
+| Courier | Food | Go online / offline, get a delivery offer (pickup, drop, payout, countdown), go to restaurant, pick up, deliver, see earnings |
+| Ops | Platform | Live map per city, KPIs, service health, queue lag, DLQ, SLOs and error budget, traces, simulator controls, failure drills |
+| Visitor | all | Anyone on the internet: lands on a product page, one click becomes a guest rider / driver / eater / restaurant / courier, or watches the ops console |
+
+### Explicitly NOT built
+
+- Real payments, real cards, real payouts, KYC, tax, invoices with legal meaning. Payments go to the repo's own
+  payments service (09-payments) with its MOCK provider only.
+- Real maps, real addresses, real GPS tracking of real people. The cities are fictional (section 3.6); a visitor
+  playing driver drives a simulated car.
+- Real SMS / email / push providers. Notifications are in-app (WebSocket + inbox); Web Push is a stretch (stage 6).
+- Native mobile apps. The web apps are mobile-first PWAs-in-spirit (installable is a stretch, not a goal).
+- Chat between rider and driver, free-text reviews, user photo uploads -- anything where a visitor could show text or
+  images to other visitors (keeps moderation out of scope; see section 7.3).
+- Scheduled rides, ride pooling / shared rides, multi-stop trips, grocery, group orders, coupons and promotions,
+  loyalty, tipping, support tickets, driver onboarding documents, fraud scoring.
+- Multi-region deployment, Kubernetes, Kafka, Elasticsearch: discussed in the interview bank as "what changes at real
+  scale", not deployed (section 4 explains why each was rejected).
+
+---
+
+## 2. Concept -> component map
+
+Every concept below has a named home, a reason it is needed HERE (not just "because interviews"), and the interview
+question it lets the owner answer from his own code. "Stage" says when it lands.
+
+| Concept | Where it lives | Why it is needed here | Interview question it answers | Stage |
+|---|---|---|---|---|
+| API gateway | Two layers: Caddy at the edge (TLS, static apps, `/api` and `/ws` routing per hostname) + the `gateway` layer in the `api` process (auth, rate limit, request id, idempotency, body limits, error shape, routing to modules) | Three hostnames and five client apps hit one backend; cross-cutting rules must live in one place, not in every handler | "What does an API gateway do, and would you put business logic in it?" | 1, 3 |
+| Auth | `identity` module: one-click guest accounts per role (signed session token, 2 h TTL), ops admin login (scrypt + lockout, same pattern as 28-video-platform); identity derived server-side, never from the request body | A public demo needs zero-friction sign-in, but roles still matter (a rider must not accept a ride offer) | "How do you authenticate drivers vs riders vs restaurants? Session vs JWT? How do you revoke?" | 1 |
+| Rate limiting | `ratelimit-kit` (19-rate-limit) with its Redis store: token bucket per user and per IP on writes, sliding window on guest creation and drill runs | A public demo will be clicked by bots and by curious people; one script must not be able to flood dispatch | "Design a rate limiter. Token bucket vs sliding window? Where does it run when you have several API instances?" | 3 |
+| Caching and invalidation | `cache-kit` (20-cache): L1 LRU per process + Redis L2 with pub/sub invalidation for menus, restaurant cards and surge cells; single-flight against stampedes; menu edit -> outbox event -> invalidate | The eater home page and menus are read thousands of times per edit; the kitchen console edits prices live, so stale menus are a visible bug | "How do you cache menus and still show a price change at once? What is a cache stampede?" | 3 |
+| Queues / streams and outbox | Redis Streams (one stream per event type per city, consumer groups, `XAUTOCLAIM` for dead consumers, `MAXLEN` retention) fed by a transactional outbox table in Postgres and a relay in the `worker` process | "Order placed" must reach payments, the kitchen, dispatch and notifications even if a process dies right after the commit; dual writes (DB + queue) lose events | "How do you publish an event exactly when the DB commit happens? What is the outbox pattern? At-least-once vs exactly-once?" | 3 |
+| Idempotency | `Idempotency-Key` on every money- or state-creating POST (request ride, place order, accept offer), stored in `platform.idempotency_keys` (replay same response, 422 on a different body, 409 while in progress -- the semantics 09-payments already uses); consumers dedupe through an inbox table | Mobile clients retry on flaky networks; a double tap must not book two rides or charge twice | "The client times out and retries 'place order'. What stops a second order and a second charge?" | 1, 3 |
+| Saga (payment / order) | Orchestrated sagas in the `worker` process, state in `platform.sagas`: food order (authorise -> kitchen accepts -> courier assigned -> delivered -> capture; compensations: void, refund) and ride (authorise quote upper bound at request -> trip ends -> capture actual fare; no driver -> void) | Several services must all succeed or be undone, and there is no distributed transaction across payments, kitchen and dispatch | "How do you keep an order and its payment consistent across services? Orchestration vs choreography?" | 3 |
+| Consistency per data item | Table in section 3.5: strong (Postgres transaction / conditional update) for money, trip and order state, driver assignment; eventual for locations, surge, search, ratings, read models | Choosing the consistency level per item, not per system, is the real-world answer | "Which data must be strongly consistent in a ride app, and which can be eventual?" | 1-5 |
+| Geo indexing | `geo` module in `packages/core`: own geohash implementation (encode, neighbours, cell ring expansion) and an in-memory per-city index of available drivers / couriers keyed by geohash cell (precision 6, about 1.2 x 0.6 km) | "Find free drivers near this point" runs on every request and every location ping; a table scan of all drivers does not scale and a DB query per ping is too slow | "How do you find the nearest drivers? Geohash vs quadtree vs H3? What breaks at a cell edge?" | 2 |
+| Nearest-driver search | `dispatch` module: ring search over geohash cells until K candidates or max radius, then road ETA (A* on the city road graph) for the top N, rank by ETA | Straight-line distance lies across rivers and one-way streets; ETA is what the rider feels | "Nearest by distance or by ETA? How do you avoid computing ETA for 500 drivers?" | 2 |
+| Matching and dispatch | `dispatch` process: per-city loop consumes `ride.requested` / `delivery.requested`, offers to one driver at a time with a 10 s countdown, an offer lock (Redis `SET NX PX`) as the fast path and a conditional `UPDATE ... WHERE state = 'OFFERED' AND offer_id = $x` as the truth; radius expansion; give up after 60 s. Couriers: same engine, assignment timed to the kitchen's ready time | The core of both products; double assignment is the classic bug | "How do you make sure a driver never gets two rides? What if the driver never answers? Greedy vs batch matching?" | 2, 5 |
+| Surge pricing | `pricing` module: per geohash-5 cell demand (requests in the last 5 min) vs supply (idle drivers), multiplier = clamp(1 + k x (demand / supply - 1), 1.0, 2.5), smoothed (EMA), stepped to 0.1, recomputed every 30 s; a signed quote (HMAC, 2 min TTL) locks the price between "see price" and "request"; food uses the same module for a busy delivery fee | Without it, demand spikes leave riders with no car; without the quote lock, the price changes under the rider's finger | "Design surge pricing. How do you stop the price changing between quote and booking? How do you avoid flapping?" | 2 |
+| Real-time location over WebSocket | `realtime` process (`ws` library): drivers / couriers send position every 2-4 s; riders and eaters subscribed to their trip / order get the counterpart's position; fan-out across processes through Redis pub/sub; per-connection conflation (only the newest position is kept if the client is slow) | Watching the car come is the product; polling every second from every client wastes the box | "How do you push live driver locations to riders? WebSocket vs SSE vs polling? How do you scale WebSocket servers?" | 2 |
+| Presence | `realtime`: heartbeat over the socket refreshes a Redis key `presence:{role}:{id}` with a 15 s TTL; expiry -> driver removed from the geo index and from dispatch; ops shows online counts | A driver whose phone died must not get offers | "How do you know a driver is online? What happens when the connection drops without a close?" | 2 |
+| Notifications | `notification-system` (21-notification) as a library inside the `worker`: catalog, templates, preferences, quiet hours, queue with leases, retries, per-channel breaker, frequency caps, in-app inbox; channel = in-app (WebSocket push + inbox) | Every state change (driver arriving, order ready) must reach the user once, even after a reconnect | "Design a notification system. How do you avoid sending the same push twice? What if the provider is down?" | 3 |
+| Sharding / partitioning by city | Every hot table has `city_id`; Postgres LIST partitioning by city for trips, orders, offers, breadcrumbs; streams and WebSocket rooms per city; dispatch owns cities through Redis leases (two dispatcher instances split the cities, failover on lease expiry); a shard map (city -> shard -> connection string) in code, both shards on one Postgres instance in production, two real instances in the test | Cities are the natural partition key: a ride never crosses cities, and one hot city must not slow the other | "How would you shard this? What is the shard key and why? What about a hot city? Cross-shard queries?" | 5 |
+| Read replicas / CQRS read models | CQRS read models built by stream consumers (order tracking view, ops KPIs, restaurant cards, earnings) in Redis hashes and summary tables; a Postgres streaming replica for history / receipts reads in stage 5 if RAM allows, with read-your-writes (read the primary for a few seconds after the user's own write) | Ops and history reads must not compete with dispatch writes; the order tracking page is read far more than it changes | "What is CQRS and when is it worth it? How do you handle replica lag for a user who just paid?" | 5 |
+| Search (restaurants / menus) | `food` module: a denormalised `food.search_docs` table updated from outbox events, Postgres full-text search (`tsvector`) + `pg_trgm` for typo tolerance, filtered by city and delivery radius | Eaters search "biryani" or "panir" (typo); a LIKE scan is slow and has no ranking | "How do you build restaurant search? Why not query the menu tables directly? When would you add Elasticsearch?" | 3 |
+| CDN / object storage for images | `media` module: images behind a storage interface (local-disk adapter on the server; S3-compatible adapter possible), resized variants, content-hashed URLs served by Caddy with `Cache-Control: public, max-age=31536000, immutable`; images are generated illustrations, not photos | Menu pages are image-heavy; immutable hashed URLs are how a CDN is used correctly (no purges) | "How do you serve menu images? How do you change an image that is cached for a year?" | 3 |
+| Observability | JSON logs with request id and trace id; Prometheus metrics (`prom-client`) from every process; OpenTelemetry manual spans exported to Jaeger (in-memory); W3C `traceparent` carried through HTTP AND stream messages; SLOs with error budgets shown in Mirvo Ops | A drill is only convincing if you can SEE the breaker open and the queue drain; a request that crosses 4 processes needs a trace | "How do you debug a slow order across services? What are your SLOs? What is an error budget?" | 4 |
+| Backpressure | Bounded stream length (`MAXLEN ~`), bounded consumer concurrency (bulkhead), admission control in the gateway (shed low-priority work -- new guest sessions, extra location pings -- with 503 + Retry-After when queue lag or event-loop lag is high), WebSocket send-buffer limit with conflation, slow clients disconnected | A burst (drill D6) must degrade gracefully instead of taking the whole box down -- the box also runs another live app | "What happens when producers are faster than consumers? Load shedding vs queueing?" | 3, 5 |
+| Circuit breaker | `resilience-kit` (18-resilience): timeout, retry with backoff + jitter + retry budget, circuit breaker and bulkhead around the payments client, the notification channel and internal HTTP calls; breaker state exported as a metric | When the payment provider hangs, threads (event-loop slots, sockets) pile up and the whole API slows; the breaker fails fast and lets it recover | "What is a circuit breaker? How do retries cause a retry storm and how does a retry budget stop it?" | 3 |
+| DLQ | Per consumer group: an entry delivered more than N times (from the pending list) or failing with a permanent error moves to `dlq:{stream}` with the error; ops page lists it and has replay / discard (admin only) | A poison message must not block a partition forever or be silently dropped | "What is a dead-letter queue? When do you retry and when do you give up? How do you replay safely?" | 3 |
+| Load testing | k6 scripts (free, ARM binary) for location ingest, ride request, menu read and place order; run against the live box with the simulator paused, at a quiet time, capped duration, results in README | Claims like "handles N pings/s" need numbers from the real 2-core box | "How many location updates per second can this handle and where does it break first?" | 5 |
+| Failure drills | `ops` module + `chaos-proxy` process: allow-listed drills (slow / failing / down payments, kill dispatch, kill realtime, failing notification channel, 10x burst), each with auto-revert and a timeline in Mirvo Ops (section 7.2) | Resilience code that is never exercised is untested; drills are the proof and the best demo | "How do you test that your system survives a dependency outage? What is chaos engineering?" | 4 |
+| Data retention | `worker` retention job: trips / orders older than 24 h rolled into daily aggregates and deleted (or kept with PII-free columns), breadcrumbs 24 h, streams by `MAXLEN`, DLQ 7 days, Prometheus 48 h, Jaeger in-memory cap, Docker log rotation; guest accounts deleted after 24 h | An always-on simulator writes forever; on a 96 GB disk with no DBA, unbounded growth is an outage scheduled for later | "How long do you keep location data and why? How do you delete at scale without locking tables?" | 5 |
+| State machines | `packages/core`: pure transition tables for Trip, Order, Offer, Driver state, Payment (as seen by us); every transition goes through one function with a version check (optimistic concurrency) | Most production bugs in these apps are illegal transitions under races (cancel while assigning) | "Model the life cycle of a ride. What happens if the rider cancels while the driver is accepting?" | 1, 2 |
+| Modular monolith vs services | Section 3.1 | The deploy target is one small box | "Would you build this as microservices? Why or why not?" | 0 |
+
+---
+
+## 3. High-level design
+
+### 3.1 Decision: modular monolith, deployed as a few processes (+ one reused service)
+
+**Recommendation:** one TypeScript codebase with strict module boundaries (`identity`, `geo`, `pricing`, `dispatch`,
+`rides`, `food`, `payments-adapter`, `notifications`, `media`, `ops`, `platform`), built into ONE Docker image that
+starts as five different processes by role (`api`, `realtime`, `dispatch`, `worker`, `simulator`), plus the repo's
+existing payments service (09-payments, Python) as a genuinely separate service, plus a tiny `chaos-proxy`.
+
+Why:
+
+- The box has 2 ARM cores and shares 12 GB with a live app. Twelve microservices would each pay Node's baseline
+  (about 40-60 MB), each need its own deploy, health check and dashboard, and the network hops would add latency for
+  no benefit at this traffic.
+- The processes are split where the RUNTIME behaviour differs, which is the honest reason to split: long-lived
+  WebSocket connections (`realtime`), a CPU-bound matching loop with partition ownership (`dispatch`), background
+  work with retries (`worker`), load generation that must not steal the API's event loop (`simulator`). Each can be
+  killed in a drill without killing the others.
+- Module boundaries are enforced in code (each module owns its Postgres schema; no cross-schema joins; modules call
+  each other only through an exported interface for queries and through events for side effects; a test fails the
+  build if a module imports another module's internals). That keeps a later split cheap and is the real interview
+  answer: "monolith first, with seams; split when a team or a scaling need forces it".
+- Payments is the one place where a real service boundary pays off: money needs its own ledger and its own failure
+  handling, and 09-payments already has idempotency keys, a state machine, a double-entry ledger, a mock provider
+  with failure modes, recovery and reconciliation. Reusing it as a separate service (different language, own DB) is
+  the "polyglot service with a contract" story, and it avoids rebuilding a ledger.
+
+Rejected: (a) one single process -- cannot show a dispatcher dying while the API stays up, and WebSocket fan-out and
+matching would share one event loop with HTTP; (b) a service per module (10+ processes) -- RAM and operational cost
+far above the value on one box, and most boundaries would be fake network calls; (c) rewriting payments in
+TypeScript -- duplicates 09-payments' ledger and recovery work.
+
+### 3.2 Processes and boundaries
+
+```
+                         Internet (80/443 only)
+                                  |
+                      +-----------v------------+
+                      | Caddy (host, systemd)  |  TLS, static apps (ride / food / ops builds),
+                      | already on the server  |  /api -> api, /ws -> realtime, per hostname
+                      +---+----------------+---+
+                          |                |
+                 /api     |                | /ws (WebSocket upgrade)
+                          v                v
+                   +-------------+   +-------------+
+                   |    api      |   |  realtime   |  locations in, positions / status out,
+                   | gateway +   |   |  presence   |  presence TTL keys, Redis pub/sub fan-out
+                   | modules     |   +------+------+
+                   +--+---+---+--+          |
+                      |   |   |             |
+     outbox rows in   |   |   | quotes,     |
+     the same tx      |   |   | geo reads   |
+                      v   |   v             v
+              +-----------+---------------------------+
+              |  Postgres 17 (schemas per module,     |      +------------------------------+
+              |  partitions by city; DB "payments"    |<-----| payments-api / provider /    |
+              |  for 09-payments)                      |      | worker (09-payments, Python) |
+              +-----------+---------------------------+      +--------------^---------------+
+                          |                                                 |
+                          v  outbox relay                                   | HTTP + Idempotency-Key
+              +-----------+---------------------------+          +----------+-----------+
+              |  Redis 7: streams (per city), pub/sub, |          |    chaos-proxy       |
+              |  cache L2, rate limits, locks,         |          |  (fault injection)   |
+              |  presence, read models                 |          +----------^-----------+
+              +----+--------------+-------------+-----+                     |
+                   |              |             |                           |
+                   v              v             v                           |
+            +-----------+  +-----------+  +-----------+                     |
+            | dispatch  |  |  worker   |--+ sagas,    +---------------------+
+            | per-city  |  | relay,    |  | notifs,   |
+            | leases    |  | retention |  | DLQ       |
+            +-----------+  +-----------+  +-----------+
+                   ^
+                   | same public API + WebSocket as real clients
+            +------+-----+
+            | simulator  |   synthetic riders, drivers, couriers, restaurants, eaters
+            +------------+
+
+  Prometheus scrapes /metrics of every process; spans go to Jaeger (both 127.0.0.1 only).
+```
+
+| Process | Owns | Talks to |
+|---|---|---|
+| `api` | HTTP for all apps: gateway layer; identity, catalog, cart, orders, rides, quotes, kitchen actions, ops read endpoints; writes state + outbox in one transaction | Postgres, Redis (cache, rate limit, idempotency fast path); never calls payments synchronously (authorisation runs in the worker's saga, see 3.4) |
+| `realtime` | WebSocket connections, location ingest, presence, fan-out of positions and status events | Redis (pub/sub, presence keys, latest-position hashes), Postgres (sampled breadcrumbs, batched) |
+| `dispatch` | The in-memory geo index per owned city, matching, offers and their timeouts | Redis (streams, offer locks, city leases, latest positions), Postgres (conditional assignment updates + outbox) |
+| `worker` | Outbox relay, saga orchestrator, payments calls, notifications (21-notification inside), search and read-model projections, DLQ moves, retention, surge recompute | Postgres, Redis, payments via chaos-proxy |
+| `simulator` | Synthetic actors; behaves like real clients through the public HTTP API and WebSocket (never writes the DB directly) | api, realtime (over the internal network, with a simulator credential) |
+| `chaos-proxy` | Small HTTP proxy in front of payments-api: latency, error rate, down (connection refused), blackhole -- set by drills | payments-api |
+| `payments-*` | 09-payments unchanged: api, mock provider, recovery worker, own DB `payments` | Postgres |
+
+### 3.3 Data stores
+
+| Store | Used for | Why this one |
+|---|---|---|
+| Postgres 17 | Source of truth: accounts, catalog, orders, trips, offers, sagas, outbox / inbox, idempotency keys, search docs, aggregates; 09-payments' own database | Transactions, conditional updates, partitioning, FTS + trigram in one engine; already the repo's standard (`postgres:17-alpine`) |
+| Redis 7 (AOF everysec) | Streams, pub/sub, cache L2, rate-limit buckets, offer locks, city leases, presence TTL keys, latest positions, read models | One small process covers six roles; the kits already speak Redis; streams have consumer groups and a pending list |
+| Local disk (volume) | Generated images, the fictional city map (GeoJSON) and road graph | Served by Caddy as static files with immutable caching |
+| Prometheus (TSDB, 48 h) | Metrics for Mirvo Ops and SLOs | Standard, small with low cardinality |
+| Jaeger all-in-one (memory) | Traces | No disk, capped; acceptable to lose on restart |
+
+### 3.4 Message flows
+
+Notation: `[tx]` = one Postgres transaction that also inserts the outbox row(s). `=>` = event through the outbox
+relay into a Redis stream. Every consumer dedupes by event id in its inbox table inside its own transaction.
+
+#### Book a ride (happy path)
+
+```
+Rider app          api                 worker / payments      dispatch                 realtime        Driver app
+   |  GET /quote     |                         |                     |                        |              |
+   |---------------->| pricing: route ETA,     |                     |                        |              |
+   |                 | surge cell multiplier,  |                     |                        |              |
+   |<----------------| signed quote (2 min)    |                     |                        |              |
+   | POST /rides     |                         |                     |                        |              |
+   | Idempotency-Key |                         |                     |                        |              |
+   |---------------->| verify quote sig+TTL    |                     |                        |              |
+   |                 | [tx] trip REQUESTED,    |                     |                        |              |
+   |<-- 202 trip ----|  outbox ride.requested  |                     |                        |              |
+   |                 |=> ride.requested.{city} |                     |                        |              |
+   |                 |                         | saga: authorise     |                        |              |
+   |                 |                         | quote upper bound   |                        |              |
+   |                 |                         | (09 POST /payments  |                        |              |
+   |                 |                         |  capture=false)     |                        |              |
+   |                 |                         | [tx] trip AUTHORISED|                        |              |
+   |                 |                         |=> ride.authorised   |                        |              |
+   |                 |                         |                     | geohash ring search,   |              |
+   |                 |                         |                     | ETA top N, pick best,  |              |
+   |                 |                         |                     | lock driver (SET NX),  |              |
+   |                 |                         |                     | [tx] offer OFFERED     |              |
+   |                 |                         |                     |=> offer.created ------>| push offer   |
+   |                 |                         |                     |                        |------------->|
+   |                 |  POST /offers/:id/accept (Idempotency-Key)    |                        |   (10 s)     |
+   |                 |<---------------------------------------------------------------------------------------|
+   |                 | [tx] UPDATE offer ... WHERE state='OFFERED'   |                        |              |
+   |                 |  driver ASSIGNED, trip MATCHED, outbox        |                        |              |
+   |                 |=> trip.matched -------------------------------------------------------> push to rider |
+   |<================ live driver position every 2-4 s (driver -> realtime -> Redis pub/sub -> rider) =========|
+   |                 | arrive / start / end: driver POSTs, each [tx] with version check + outbox           |
+   |                 |=> trip.completed        |                     |                        |              |
+   |                 |                         | saga: fare from the actual route (never above the quote    |
+   |                 |                         | bound), 09 capture(amount); [tx] trip PAID, earnings row   |
+   |                 |                         | => notification "receipt" (in-app)                          |
+```
+
+Failure paths (each is a test, most are drills):
+
+| Failure | What happens |
+|---|---|
+| Rider double-taps / client retries `POST /rides` | Same `Idempotency-Key` -> same trip returned (`Idempotent-Replayed: true`); different body with the same key -> 422 |
+| Quote expired or signature wrong | 409 `QUOTE_EXPIRED` -> app fetches a fresh quote and shows the new price before asking again |
+| Payment authorise declined | Trip `PAYMENT_FAILED`, rider asked for another (demo) card; no dispatch happened (dispatch waits for `ride.authorised`) |
+| Payments slow / down (breaker open) | Saga step retries with the SAME idempotency key under the retry budget; after the deadline the trip is `PAYMENT_UNKNOWN`, the saga asks 09 by merchant reference later (never a blind second charge); the rider sees "confirming payment" |
+| No driver within radius after 60 s | Trip `NO_DRIVERS`, compensation: void the authorisation; rider sees "no cars right now, try again" with the surge hint |
+| Driver ignores the offer (10 s) or declines | Offer `EXPIRED` / `DECLINED` by a conditional update, lock released, next candidate; the driver gets a cool-down so the same driver is not re-offered at once |
+| Driver accepts after the offer expired | Conditional update matches 0 rows -> 409 `OFFER_GONE` in the driver app |
+| Two dispatchers think they own the city (lease handover) | The conditional `UPDATE ... WHERE state` is the truth; the losing dispatcher's update matches 0 rows; invariant test: never two active trips per driver |
+| Rider cancels while the driver is accepting | Both are conditional transitions on the trip version; exactly one wins; if the rider wins after MATCHED, a cancellation fee rule applies (flat, demo) |
+| Dispatch process dies mid-offer | Stream entries stay pending; on restart (or another instance after the lease expires) `XAUTOCLAIM` takes them; expired offers are swept by their deadline column, not by memory |
+| Driver phone goes silent | Presence key expires (15 s) -> removed from the index; if on a trip, the rider sees "driver connection lost" and the trip continues server-side |
+| Capture fails after the trip | Saga retries; after N attempts the entry goes to the DLQ with the error and the trip is `PAYMENT_ATTENTION`; ops can replay |
+
+#### Order food (happy path)
+
+```
+Eater app          api                 worker / payments      Kitchen app             dispatch            Courier app
+   | GET menus (cache-kit L1/L2, invalidated on edit)          |                        |                    |
+   | POST /orders  Idempotency-Key                             |                        |                    |
+   |---------------->| price the cart from the CURRENT menu    |                        |                    |
+   |                 | (client prices ignored), fees, busy fee |                        |                    |
+   |                 | [tx] order PLACED + outbox order.placed |                        |                    |
+   |<-- 202 order ---|=> order.placed.{city}   |               |                        |                    |
+   |                 |                         | saga: authorise total (09, capture=false)                   |
+   |                 |                         | [tx] order AUTHORISED => order.sent_to_kitchen              |
+   |                 |                         |-------------->| new order alert        |                    |
+   |                 | POST /kitchen/orders/:id/accept {prepMinutes}                    |                    |
+   |                 |<------------------------|---------------|                        |                    |
+   |                 | [tx] order ACCEPTED, ready_at = now + prep, outbox               |                    |
+   |                 |=> delivery.requested (assign when courier ETA ~ time to ready)   |                    |
+   |                 |                         |               |                        | offer -> accept    |
+   |                 |                         |               |                        |------------------->|
+   |                 | kitchen: READY; courier: PICKED_UP, DELIVERED (each [tx] + outbox)                    |
+   |<=============== live courier position + status timeline over WebSocket =================================|
+   |                 |=> order.delivered       | saga: capture total; [tx] order PAID; earnings rows;     |
+   |                 |                         | notification "delivered" + receipt                          |
+```
+
+Failure paths:
+
+| Failure | What happens |
+|---|---|
+| Menu price changed after the eater loaded the page | Server prices the cart; if the total differs from what the client showed (client sends its expected total), 409 `PRICE_CHANGED` with the new cart, never a silent different charge |
+| Item became unavailable | 409 `ITEM_UNAVAILABLE` with the item list; the cart page marks them |
+| Authorise declined | Order `PAYMENT_FAILED`, never sent to the kitchen |
+| Kitchen rejects or does not answer in 90 s | Saga compensation: void the authorisation, order `REJECTED`, eater notified with an apology state and "try another restaurant" |
+| No courier when the food is ready (+ 10 min) | Order `DELAYED` shown to the eater; widen radius; after the limit: cancel + void (or refund if captured), kitchen notified |
+| Courier drops after pickup | Presence lost -> ops alert and re-dispatch is NOT automatic (the food is with the courier); order flagged `ATTENTION` (honest limit, documented) |
+| Payments down during authorise | Same as rides: retries with the same key, breaker, `PAYMENT_UNKNOWN`, lookup by merchant reference later; order waits in `PAYMENT_PENDING`, kitchen never sees an unpaid order |
+| Capture fails at delivery | Retries then DLQ + `PAYMENT_ATTENTION`; food is already delivered, so this is a reconciliation item, not a cancellation |
+| Outbox relay dies after commit | Rows stay `unpublished`; the next relay (or restart) publishes them; consumers dedupe, so a row published twice has one effect |
+| Redis loses the last second of stream data (AOF everysec) | The outbox in Postgres is the truth: the relay keeps published rows for 24 h and a "republish window" admin action re-sends a time range; consumers dedupe |
+
+### 3.5 Consistency choice per data item
+
+| Data | Choice | How |
+|---|---|---|
+| Payments, captures, refunds | Strong, owned by 09-payments | Its ledger and state machine; we store only the payment id and our view of its state |
+| Trip / order state | Strong, single writer per transition | Conditional update with a version column; every transition through the core state machine |
+| Driver / courier assignment | Strong | Conditional update on driver state + offer id; Redis lock only as a fast filter |
+| Quoted price | Strong for 2 min | HMAC-signed quote token, verified server-side |
+| Menu and prices | Eventual for reads (seconds), strong at checkout | Cache with invalidation for display; server re-prices the cart in the order transaction |
+| Driver locations | Eventual, last-write-wins by device timestamp, lossy | Redis hash + in-memory index; old pings dropped |
+| Surge multipliers | Eventual (30 s) | Recomputed by the worker; cached |
+| Search docs | Eventual (seconds) | Projection from outbox events |
+| Read models (tracking, ops KPIs, earnings) | Eventual | Stream projections; rebuildable from Postgres |
+| Notifications | At-least-once delivery, deduped per (user, event) | 21-notification idempotency + inbox |
+| Presence | Eventual, TTL-based | 15 s keys |
+
+### 3.6 Maps and geography (decision)
+
+**Recommendation:** two fictional cities ("Harbourline" and "Kestrel Valley") generated once from a seed and
+committed as data: districts, a road graph (nodes, edges with speeds and one-ways), landmarks and restaurant sites,
+placed in an empty lat/lng area so real geohash math applies. The road graph powers A* routing and ETAs in process;
+the map is drawn with MapLibre GL JS from local GeoJSON and a local style -- no tile server, no API key, no external
+request, no licence question.
+
+Why: synthetic data only, zero external dependencies, deterministic tests (same seed, same city), and two cities make
+city partitioning real. Rejected: real-city OpenStreetMap extract with self-hosted PMTiles + a routing engine (OSRM
+needs far more RAM to prepare and serve, and real streets invite "is this a real person's address?" questions; kept as
+an open point); a third-party map API (keys, quotas, costs, external dependency for a demo).
+
+---
+
+## 4. Tech choices
+
+| Area | Choice | One-line justification |
+|---|---|---|
+| Language (platform) | TypeScript on Node 20 | The repo's standard for the B-series and every kit; one language for server, simulator and apps |
+| HTTP | Express 4.22.3 | Same pinned version as 21, 22, 27, 28; the kits ship Express adapters |
+| WebSocket | `ws` | Small, the de-facto Node WebSocket server; no Socket.IO protocol layer needed |
+| DB driver | `pg` (node-postgres) + SQL migrations in plain `.sql` files with a tiny runner | No ORM: the interview value is in the SQL (conditional updates, partitions, SKIP LOCKED) |
+| Redis client | `ioredis` 5.4.1 | The client the kits are already tested with |
+| Queue / streams | Redis Streams | Already needed for cache / limits / presence; consumer groups + pending list + `XAUTOCLAIM` cover at-least-once and dead consumers. NATS JetStream = one more process; Kafka = far too much RAM for a shared 12 GB box |
+| Payments | 09-payments (reused, unchanged) with its mock provider | Idempotency keys, state machine, ledger, recovery, reconciliation already built and tested |
+| Notifications | 21-notification (reused as a library) | Catalog, preferences, quiet hours, queue, breaker, caps, inbox already built |
+| Resilience | resilience-kit (18) | Timeout, retry + budget, breaker, bulkhead with events for metrics |
+| Rate limiting | ratelimit-kit (19), Redis store | Atomic Lua token bucket / sliding window shared by all processes |
+| Caching | cache-kit (20) with Redis L2 + pub/sub invalidation | Single-flight, SWR, negative caching, cross-process invalidation |
+| Fault injection | Own `chaos-proxy` (about 200 lines, in this project) | Drills need network faults between services without touching 09-payments' code or mounting the Docker socket |
+| Metrics | `prom-client` + Prometheus (48 h retention) | Standard exposition; Mirvo Ops reads Prometheus' HTTP API server-side |
+| Tracing | OpenTelemetry JS SDK, manual spans only, OTLP to Jaeger all-in-one (memory store) | Real traces across HTTP and streams; auto-instrumentation skipped to save RAM (cut first if over budget) |
+| Load testing | k6 | Free, single binary on ARM, scriptable scenarios; used before in this repo (project 01) |
+| Frontend | React 18 + Vite 5 + TypeScript + Tailwind 3 (same pinned versions as `portfolio/`) | The bar is "looks like a real product" with real-time state across many screens; the repo's no-build plain HTML/JS style (fine for 28's single-user vault) does not scale to five apps with a shared design system |
+| UI primitives | Radix UI primitives wrapped in our own `packages/ui` (shadcn-style: components copied and owned, not a theme dependency) | Accessible dialogs, sheets, toasts, tabs without inheriting someone else's look |
+| Data fetching | TanStack Query | Loading / error / retry / cache states for free and consistent; easy optimistic updates |
+| Routing | React Router | Standard, small |
+| Icons / font | lucide-react (ISC); Inter, self-hosted (OFL) | Free licences, no external font request |
+| Map | MapLibre GL JS (BSD) with local GeoJSON + local style | Smooth pan / zoom and animated markers, no tiles or keys |
+| Charts (ops) | Recharts 2.13.3 | Already used by `portfolio/` |
+| UI tests | Vitest + Testing Library for components; Playwright for smoke flows at 390 px and desktop | Proves each app's main journey and its empty / error states in a real browser |
+| Packaging | npm workspaces inside `projects/29-ride-food` (one lockfile), kits as `file:` dependencies built by `npm run build:deps` (21-notification's pattern) | Matches the repo; no new package manager |
+| Containers | One multi-stage arm64 image for all Node roles; 09-payments' own image; official `postgres:17-alpine`, `redis:7-alpine`, `prom/prometheus`, `jaegertracing/all-in-one` | One build for five roles; nothing paid |
+| Edge | The existing systemd Caddy on the server; static apps via `file_server`, `/api` and `/ws` via `reverse_proxy` | Already installed and proven for NeoCBS and 28 (WebSocket upgrades pass through without extra config) |
+
+### 4.1 Deploy target and RAM / CPU budget
+
+Target: **portfolio-a1** (Oracle A1, ARM64, 2 OCPU, 12 GB RAM, 96 GB disk, 4 GB swap, Ubuntu 24.04, Docker 29 with
+compose v5, systemd Caddy 2.11, only 22/80/443 open). It runs NeoCBS, measured at about 2 GB on 2026-11-19 (NeoCBS
+`docs/DEPLOY_A1_LOG.md`); NeoCBS has since added AML workers, so its current use is UNKNOWN and must be measured
+(`free -m`, `docker stats`) before stage 6. NeoCBS uses a remote database, so there is no Postgres or Redis on A1 to
+share -- and none should be shared with another app anyway.
+
+Budget rule: Mirvo's hard cap is **3 GB of container memory limits** (about 25% of the box), leaving NeoCBS room to
+grow and the OS + page cache comfortable. Every container gets `mem_limit` and `cpus` in compose; Node processes get
+`--max-old-space-size` below their limit.
+
+| Process | Memory limit | Expected steady use | CPU limit | Notes |
+|---|---|---|---|---|
+| postgres 17 | 320 MB | 180-250 MB | 0.75 | `shared_buffers=96MB`, `max_connections=40`, holds Mirvo + 09's `payments` DB |
+| redis 7 | 160 MB | 40-80 MB | 0.25 | `maxmemory 112mb`, `volatile-lru` (only TTL keys evicted; streams trimmed by MAXLEN, never evicted), AOF everysec |
+| api | 256 MB | 90-140 MB | 0.75 | `--max-old-space-size=192` |
+| realtime | 192 MB | 60-100 MB | 0.5 | connection caps in section 7.3 |
+| dispatch | 160 MB | 60-90 MB | 0.5 | geo index for two cities is tiny (hundreds of actors) |
+| worker | 192 MB | 70-110 MB | 0.5 | relay, sagas, notifications, projections, retention |
+| simulator | 160 MB | 50-80 MB | 0.25 | fixed population (section 7.4) |
+| chaos-proxy | 64 MB | 30-40 MB | 0.1 | |
+| payments-api (09) | 160 MB | 80-120 MB | 0.25 | Python 3.12, uvicorn, 1 worker |
+| payments-provider (09) | 96 MB | 60-80 MB | 0.1 | mock provider |
+| payments-worker (09) | 128 MB | 60-80 MB | 0.1 | recovery worker |
+| prometheus | 256 MB | 100-180 MB | 0.25 | 48 h retention, 15 s scrape, low cardinality (no per-user labels) |
+| jaeger (memory) | 192 MB | 80-150 MB | 0.25 | `--memory.max-traces=10000`, 10% head sampling + always-sample errors |
+| **Total (stages 1-4)** | **2,336 MB** | **about 1.0-1.5 GB** | | |
+| + Postgres read replica (stage 5) | 256 MB | 150 MB | 0.25 | only if measured headroom allows |
+| + second dispatcher (stage 5) | 160 MB | 70 MB | 0.25 | shows city leases and failover |
+| **Total (all stages)** | **2,752 MB** | **about 1.3-1.8 GB** | | under the 3 GB cap |
+
+Static apps cost no process: Caddy serves the built files.
+
+CPU: the steady-state demo target is under 25% of the 2 cores on average (simulator rates in 7.4 are set for this).
+Load tests run only with the simulator paused, at a quiet hour, with a short duration, and stop if NeoCBS' health
+endpoint slows (pre-check and post-check in the load-test script).
+
+**If it does not fit, cut in this order:** (1) Jaeger -> trace ids in logs + span timings kept by the worker for the
+last 15 min only; (2) the read replica; (3) the second dispatcher; (4) Prometheus -> Mirvo Ops scrapes `/metrics`
+directly and keeps 1 h in a ring buffer; (5) merge `dispatch` + `worker` + `chaos-proxy` into one "background"
+process; (6) run 09-payments' recovery as a periodic call to its admin endpoint from our worker instead of its own
+worker process. Product features are never cut to save RAM; observability extras are.
+
+Side effect worth noting: A1 is currently "idle" by Oracle's reclaim rule (memory p95 about 18% on 2026-11-28,
+`oracle-servers-notes.md`). Mirvo's steady use would lift memory above 20%, which removes the reclaim risk with real
+work instead of a keepalive.
+
+---
+
+## 5. Data model sketch (per module; each module owns one Postgres schema)
+
+Money is always integer minor units (`BIGINT`) with a currency code (synthetic "INR"), the repo's convention.
+Hot tables are LIST-partitioned by `city_id` (stage 5; stage 1 tables already carry the column).
+
+**identity**
+- `accounts(id, role[rider|driver|eater|courier|restaurant|ops], display_name (generated), is_guest, created_at, expires_at)`
+- `sessions(token_hash, account_id, created_at, expires_at)` -- only the hash is stored
+- `ops_admins(id, password_hash, failed_count, locked_until)`
+
+**geo**
+- `cities(id, name, center_lat, center_lng, timezone, bbox)`
+- `road_nodes(city_id, id, lat, lng, geohash)`, `road_edges(city_id, from_id, to_id, length_m, speed_kmh, one_way)` -- loaded into memory; the tables are the seed source
+- `places(city_id, id, name, kind, lat, lng)` -- synthetic gazetteer for search-as-you-type pickups
+
+**pricing**
+- `fare_rules(city_id, product, base, per_km, per_min, minimum, booking_fee, cancel_fee)`
+- `surge_cells(city_id, geohash5, multiplier, demand, supply, computed_at)` -- also cached
+- quote = signed token (no table): `{city, product, from, to, distance_m, duration_s, multiplier, total_upper, exp}`
+
+**dispatch**
+- `workers(account_id, kind[driver|courier], city_id, vehicle, state[OFFLINE|IDLE|OFFERED|ASSIGNED|ON_JOB], current_job_id, version, last_seen_at)`
+- `offers(id, city_id, job_kind[ride|delivery], job_id, worker_id, state[OFFERED|ACCEPTED|DECLINED|EXPIRED|CANCELLED], expires_at, created_at)`
+- `city_leases` live in Redis (`lease:dispatch:{city}`), not Postgres
+
+**rides**
+- `trips(id, city_id, rider_id, driver_id, state, version, pickup, dropoff, quote_token_hash, quoted_upper, fare_final, payment_id, requested_at, matched_at, started_at, ended_at, cancel_reason)`
+- `trip_events(trip_id, seq, from_state, to_state, at, actor)` -- append-only history
+- `trip_breadcrumbs(trip_id, city_id, at, lat, lng)` -- sampled every 10 s, 24 h retention
+
+**food**
+- `restaurants(id, city_id, name, cuisine[], lat, lng, is_open, prep_minutes_default, owner_account_id, is_sandbox)`
+- `menu_sections(id, restaurant_id, name, sort)`, `menu_items(id, restaurant_id, section_id, name, description, price, is_available, image_key, version)`
+- `item_options(id, item_id, group_name, name, price_delta, min, max)`
+- `carts` live in the client + Redis (short-lived), not Postgres
+- `orders(id, city_id, eater_id, restaurant_id, courier_id, state, version, items_json (priced snapshot), subtotal, delivery_fee, busy_fee, total, payment_id, placed_at, accepted_at, ready_at, picked_up_at, delivered_at, cancel_reason)`
+- `order_events(order_id, seq, from_state, to_state, at, actor)`
+- `search_docs(id, city_id, kind[restaurant|dish], restaurant_id, title, body, tsv, geohash5)` + GIN indexes (tsvector, trigram)
+
+**payments-adapter** (our side only; the money lives in 09-payments)
+- `payment_refs(id, owner_kind[trip|order], owner_id, payments_service_id, merchant_reference, state_seen, amount_authorised, amount_captured, updated_at)`
+- `earnings(id, city_id, account_id, owner_kind, owner_id, amount, created_at)` -- driver / courier / restaurant share; read model, not a ledger
+
+**notifications**: 21-notification's own in-memory stores for preferences, inbox and idempotency in stage 3, with the
+inbox persisted to `notifications.inbox(id, account_id, type, title, body, read_at, created_at)` -- whether 21's
+inbox can take a persistent store without changing 21 is UNCERTAIN (see risks).
+
+**platform**
+- `outbox(id BIGSERIAL, event_id UUID, stream, city_id, aggregate, aggregate_id, type, payload JSONB, traceparent, created_at, published_at)`
+- `inbox(consumer, event_id, processed_at)` PK (consumer, event_id)
+- `idempotency_keys(account_id, key, request_hash, state[IN_PROGRESS|DONE], response_status, response_body, created_at)`
+- `sagas(id, kind[ride_payment|food_order], owner_id, step, state[RUNNING|COMPENSATING|DONE|FAILED|ATTENTION], attempts, next_run_at, last_error, version)`
+- `dlq_audit(id, stream, entry_id, error, moved_at, replayed_at, replayed_by)`
+- `daily_aggregates(city_id, day, product, trips, orders, gmv, p50_match_s, p95_match_s, cancels, ...)`
+
+**ops**
+- `drills(id, kind, started_by, params, started_at, ends_at, reverted_at, notes)`
+- `chaos` state lives in Redis (`chaos:{target}`) with a TTL = the drill's auto-revert
+
+---
+
+## 6. Stages (smallest useful piece first)
+
+Each stage ends with: typecheck clean, all tests green, a mutation-check run (`scripts/mutate.mjs`, survivors argued
+or fixed, the repo's style), README updated with real numbers, `Listofproject.md` B7 / B9 rows updated. UI work is
+part of every stage's done-criteria, not a last-stage polish pass.
+
+### Stage 1 -- Platform skeleton + Mirvo Food end to end (in process)
+
+Scope:
+- Workspace: `packages/core` (pure domain: money, state machines, clock), `packages/ui` (design system v1),
+  `packages/sdk` (typed API client), `server/` (modules + `api` entry), `apps/food-web`, `migrations/`.
+- `identity` (guest accounts per role, sessions, roles enforced in the gateway), `food` (restaurants, menus, options,
+  server-side cart pricing, order state machine with version checks), `platform` (idempotency keys, error shape,
+  request ids). Payments behind a `PaymentsPort` with an in-memory fake (09-payments arrives in stage 3). Courier
+  step is a simple auto-assign stub (real dispatch arrives in stage 2). Status updates by polling (WebSocket arrives
+  in stage 2).
+- Seed: two fictional cities' restaurants and menus with generated illustrations.
+- Design system v1: tokens (colour, type scale, spacing, radius, elevation, motion), light theme, product accents
+  (section 6.8), components: Button, IconButton, Input, Select, Checkbox, Stepper (quantity), Card, ListItem, Badge,
+  Tag, Price, Rating stars, Avatar (generated), BottomSheet, Dialog, Toast, Tabs, Skeleton, EmptyState, ErrorState,
+  Timeline, AppShell (mobile header + bottom nav, desktop side layout).
+- **Mirvo Food screens (eater):** landing page; address / city picker; home (restaurant list, cuisine chips, ETA and
+  fee per card); restaurant page (sections, sticky category nav); item sheet (options, quantity); cart; checkout
+  (demo card, place order with idempotency key, double-tap safe); order status (timeline, polling); order history;
+  receipt.
+- **Mirvo Food screens (restaurant / kitchen):** orders board (new / accepted / preparing / ready columns, new-order
+  highlight); accept with prep time / reject; mark ready; menu availability toggle and price edit.
+
+Tests: state machine transition tables (every illegal transition refused, state unchanged); pricing of carts with
+options in minor units; idempotency semantics (replay, mismatch, in-progress, concurrent duplicates); randomized
+invariant test (random interleavings of place / accept / reject / cancel / ready / deliver against a model: no order
+in two states, totals always equal the priced snapshot, every terminal order has a consistent payment outcome);
+Postgres integration tests (infra compose, port 55432); component tests for the ui package states; Playwright smoke:
+eater places an order and the kitchen accepts it, at 390 px and 1280 px.
+
+Done when: an eater and a kitchen in two browser tabs complete an order locally; every eater and kitchen screen has a
+loading skeleton, an empty state and an error state with retry (checked in the Playwright run by forcing API errors);
+mutation checks run.
+
+### Stage 2 -- Mirvo Ride: geo index, matching, surge, WebSocket locations
+
+Scope:
+- `geo`: city generator (seeded), road graph, A* with ETA, own geohash (encode / decode / neighbours / rings).
+- `dispatch` process: per-city in-memory index, ring search, ETA ranking, offers with 10 s deadlines, conditional
+  assignment, radius expansion, give-up; the same engine replaces the food courier stub (assignment timed to ready).
+- `pricing`: fare rules, surge cells, signed quotes; busy delivery fee for food.
+- `rides` module: trip state machine, request / cancel / arrive / start / end, fare from the actual route capped by
+  the quote.
+- `realtime` process: authenticated WebSocket, location ingest, presence TTL keys, trip / order subscriptions,
+  conflation, reconnect with resume (client re-subscribes and fetches current state).
+- `apps/ride-web` and the courier screens in `apps/food-web`; both apps switch from polling to WebSocket updates.
+- **Mirvo Ride screens (rider):** landing page; map home with pickup / drop (tap on map or search the gazetteer);
+  ride options (product tiers, fare, surge badge, ETA); confirm; finding a driver (animated search, cancel);
+  driver assigned (driver card, car, live marker, ETA); on trip (route progress); trip complete (receipt, rating);
+  trip history; trip detail.
+- **Mirvo Ride screens (driver):** online / offline toggle; idle map with surge zones; offer sheet with countdown ring
+  (accept / decline); to pickup (simulated drive, "auto-drive" for visitors); arrived / start trip; on trip;
+  complete with earnings; earnings summary; history.
+- **Mirvo Food screens (courier):** online toggle; offer card (restaurant, drop, payout, countdown); to restaurant;
+  picked up; to customer; delivered; earnings.
+- Connection banner (live / reconnecting / offline) in every app; optimistic UI only where it is safe (never for
+  money or assignment).
+- Private deploy rehearsal on A1 (behind Caddy basic auth): measure real RAM / CPU of api + realtime + dispatch +
+  Postgres + Redis on ARM before building more.
+
+Tests: geohash against known vectors and neighbour symmetry; randomized nearest-K from the index equals brute force
+for random points (including cell edges and city borders); A* equals Dijkstra on random graphs; surge multiplier
+bounded, monotone in demand / supply, smoothing never jumps more than the step; quote signature tamper and expiry;
+randomized dispatch invariant test with random accepts, declines, timeouts, cancels and two competing dispatchers:
+never two active jobs per driver, every request ends MATCHED / NO_DRIVERS / CANCELLED, no offer accepted after
+expiry; WebSocket tests with real sockets (subscribe, conflation under a slow reader, presence expiry); Playwright:
+rider requests and a driver (second browser) accepts and completes.
+
+Done when: locally, a rider and a driver in two browsers complete a trip with the car moving live; a food order is
+delivered by a courier through real dispatch; the rehearsal numbers are in the README; mutation checks run.
+
+### Stage 3 -- Reliability: outbox, streams, sagas, payments, resilience, notifications, cache, search
+
+Scope:
+- Transactional outbox + relay (SKIP LOCKED, LISTEN / NOTIFY wake-up), Redis Streams per city, consumer groups,
+  inbox dedupe, `XAUTOCLAIM`, DLQ with replay / discard, trace context in every message.
+- Orchestrated sagas for ride payment and food order with compensations (section 3.4); 09-payments integrated
+  through `chaos-proxy` with Idempotency-Keys and merchant references; `PAYMENT_UNKNOWN` resolved by lookup, never by
+  a blind retry with a new key.
+- resilience-kit around every outbound call (payments, notification channel), retry budget, breaker events as
+  metrics; ratelimit-kit in the gateway and on WebSocket messages; cache-kit for menus / restaurant cards / surge with
+  invalidation from outbox events; Postgres FTS + trigram search; image pipeline with hashed immutable URLs.
+- 21-notification for in-app notifications + inbox screen in all apps.
+- **UI:** notifications inbox (all apps); eater search (restaurants and dishes, typo-tolerant, recent searches,
+  empty "no results" state with suggestions); payment states shown honestly ("confirming payment", "payment
+  failed -- try another card", "refunded"); cancellation flows with fee disclosure; kitchen sees "price change
+  published" and the eater's menu updates without reload.
+
+Tests: outbox -- kill the relay between publish and mark (fault hooks): every event published at least once,
+effects exactly once; randomized saga test against a fake payments service that declines, times out, answers late or
+twice: every authorisation ends captured or voided, nothing captured twice, no order reaches the kitchen unpaid;
+integration tests against the REAL 09-payments containers (authorise / capture / void / refund, replay with the same
+key, `tok_slow` and `tok_flaky`); breaker opens and half-opens under the chaos-proxy; DLQ after N deliveries and
+replay idempotent; cache invalidation (edit -> every process sees the new price within the bound); search ranking
+and typo cases; rate-limit 429 with Retry-After.
+
+Done when: every failure row in section 3.4 has a passing test; the payments flow uses the real 09 service locally;
+mutation checks run.
+
+### Stage 4 -- Simulator, Mirvo Ops, failure drills, observability
+
+Scope:
+- `simulator` process: synthetic riders, drivers, couriers, eaters and restaurants with simple behaviour models
+  (arrival rates per hour-of-day curve, acceptance probabilities, kitchen prep variance, driving along the road graph
+  at a demo speed factor), "demo boost" that guarantees a visitor gets a match fast (section 7.1), fixed population
+  caps, all through the public API + WebSocket.
+- Metrics in every process, Prometheus, OpenTelemetry spans to Jaeger, SLO definitions and error-budget math.
+- `chaos-proxy` + in-process fault hooks + `ops` drills with auto-revert and a timeline.
+- `apps/ops-web` (Mirvo Ops) and the product landing pages with a live mini-map.
+- **Mirvo Ops screens:** overview (live map per city: drivers, couriers, trips, orders, surge heat; KPIs: active
+  trips / orders, match rate, p95 time-to-match, cancellations); service health (each process up / restarts / event
+  loop lag / memory, breaker states); queues (stream length, consumer lag, pending, DLQ size, replay / discard for
+  admins); SLOs (latency p95 / p99, error rate, burn rate, budget left); traces (recent slow and failed traces with a
+  span waterfall rendered in Mirvo Ops itself, so Jaeger's UI is never exposed); drills (catalogue, run with cooldown,
+  live timeline of what broke and what recovered, auto-revert countdown); simulator controls (admin only: rates,
+  pause); cities (surge zones, supply / demand per cell).
+- Product landing pages final: live mini-map (public, coarse, synthetic actors only), live counters, "Try as ..."
+  buttons, how it works, link to the other product and to Mirvo Ops.
+
+Tests: simulator determinism with a seed; drill auto-revert even if the ops process restarts (TTL in Redis);
+SLO / burn-rate math; each drill run in an automated end-to-end test that asserts recovery (queue lag back under the
+bound, breaker closed, no lost orders); ops UI states (no data yet, Prometheus down -> degraded banner).
+
+Done when: locally, the whole system runs unattended for 2 hours with the simulator, every drill recovers on its own,
+and the ops console shows it; mutation checks run.
+
+### Stage 5 -- Scale topics: partitioning, CQRS, replica, backpressure, load tests, retention
+
+Scope: LIST partitions by city; shard map + router with a test against two real Postgres instances; dispatch city
+leases with two dispatcher instances and failover; CQRS read models (tracking, KPIs, earnings) rebuildable from
+Postgres; read replica + read-your-writes (if measured RAM allows, else documented); admission control and load
+shedding by priority class; WebSocket connection / message caps; retention jobs; k6 scenarios and measured numbers on
+A1 (location pings/s, ride requests/s, menu reads/s, p95 / p99, where it broke first). Optional: batched matching
+(every 2 s, global greedy by ETA) compared with one-by-one offers on the simulator's numbers.
+
+Tests: leases -- kill a dispatcher, the other takes the city within the lease TTL and no request is lost or doubled;
+shard router never crosses cities; read-your-writes under induced replica lag; backpressure -- producers 10x faster:
+memory bounded, low priority shed first, trips in progress unaffected; retention deletes only what it should
+(randomized dates) and in batches.
+
+Done when: load-test numbers and the first bottleneck are in the README with the exact setup; memory stays under the
+3 GB cap during the tests; mutation checks run.
+
+### Stage 6 -- Live deploy, interview bank, portfolio page
+
+Scope: compose file for A1 with limits from section 4.1; Caddy blocks for three DuckDNS hostnames (Ride, Food, Ops);
+abuse limits from section 7.3 verified live; NeoCBS health checked before and after; deployment log in
+`deployment/` (new numbered file) and the server change log; Playwright smoke against the live URLs (each app's main
+journey on a phone viewport); final README (status, numbers, how to run); interview bank
+`interview/data/p29-ride-food` (100+ questions, all 15 categories, Hinglish, validator `[OK]`); portfolio entry and
+page; screenshots of each app. Stretch: Web Push for "driver arriving" / "order delivered", installable PWA manifest.
+
+Done when: anyone can open the two product URLs on a phone, try them as a guest and see things move within 30
+seconds; Mirvo Ops shows a drill recovering; the memory measured on A1 is recorded; the bank validates.
+
+### 6.8 UI bar and design system (applies to every stage)
+
+- Mobile-first (390 px design width), responsive up to desktop (rider / eater / driver / courier are phone layouts;
+  kitchen and ops are tablet / desktop layouts that still work on a phone).
+- One design system (`packages/ui`) shared by all apps; each product sets its accent. Original palette: Mirvo Ride =
+  deep indigo accent, Mirvo Food = plum / berry accent, shared slate neutrals, semantic green / amber / red only for
+  status. No black-and-white-only scheme, no orange / red / lime brand colours (keeps clear of real brands). Logo: an
+  original geometric mark (two route dots joined by a curve) drawn as SVG.
+- Every data view has four states: loading (skeleton, never a spinner-only page), empty (illustration + next action),
+  error (plain message + retry), and live (real-time updates with subtle motion). A connection banner shows WebSocket
+  state.
+- Accessibility: keyboard reachable, visible focus, colour contrast AA, `prefers-reduced-motion` respected; checked
+  with axe in Playwright on the main screens.
+- Performance: each app's initial JS under about 250 KB gzipped excluding the lazily loaded map; Lighthouse mobile
+  score recorded in the README (target 85+ performance, 95+ accessibility).
+- Copy: plain, friendly, original; synthetic names generated from neutral word lists.
+- Each product has its own landing page, entry point, title, favicon and hostname, and can be demoed without
+  mentioning the other.
+
+### 6.9 Code layout (planned)
+
+```
+projects/29-ride-food/
+  PLAN.md  README.md  package.json (npm workspaces)  package-lock.json
+  packages/core/        pure domain: money, state machines, geohash, A*, surge math, matching scoring, clock
+  packages/ui/          design system (tokens, components, map wrapper, states)
+  packages/sdk/         typed HTTP + WebSocket client shared by apps and the simulator
+  server/src/modules/   identity, geo, pricing, dispatch, rides, food, payments-adapter, notifications, media, ops, platform
+  server/src/main-*.ts  api, realtime, dispatch, worker, simulator, chaos-proxy entry points
+  apps/ride-web/        Mirvo Ride (rider + driver)
+  apps/food-web/        Mirvo Food (eater + courier + kitchen)
+  apps/ops-web/         Mirvo Ops
+  migrations/           numbered .sql files
+  data/cities/          generated city GeoJSON + road graphs (seeded)
+  deploy/               docker-compose.yml, Caddy snippet, prometheus.yml, k6/
+  scripts/              build-deps.mjs, mutate.mjs, seed, generate-city
+  test/                 unit, randomized invariants, integration, e2e (Playwright)
+```
+
+---
+
+## 7. Live demo design
+
+### 7.1 The first 30 seconds
+
+- **Mirvo Ride landing (0-5 s):** a live mini-map of Harbourline with cars moving (synthetic, 1 Hz, coarse), counters
+  ("38 cars online, 12 trips in progress"), two buttons: "Try as a rider" and "Try as a driver".
+- **Rider (5-30 s):** one click -> guest session -> map with a pickup already set near cars and a suggested drop ->
+  ride options with price and ETA -> "Request" -> the simulator's demo boost makes sure a synthetic driver near the
+  pickup is idle and accepts within about 5 s -> the car moves toward the pickup on the map. The trip runs at a demo
+  speed factor so the whole ride takes about 60-90 s.
+- **Driver:** one click -> online in a busy zone -> the simulator sends a synthetic rider request nearby within about
+  10 s -> offer sheet with countdown -> accept -> "auto-drive" moves the car along the route.
+- **Mirvo Food landing -> eater:** a pre-selected open restaurant near the default address -> add a dish -> place
+  order -> the synthetic kitchen accepts in about 5 s -> courier assigned -> delivered in about 90 s, with the live
+  courier marker.
+- **Restaurant visitor:** gets a personal sandbox restaurant (cloned from a template, 1 h TTL, `is_sandbox`); the
+  simulator sends it a few orders so the board fills up; edits affect only the sandbox.
+- **Courier visitor:** like the driver, with delivery offers from synthetic orders.
+- **Mirvo Ops (public, read-only):** the live map, KPI tiles moving, queue lag flat, all services green, and a "Run a
+  drill" button (allow-listed drills, global cooldown) that shows the system breaking and recovering in about a
+  minute.
+
+### 7.2 Failure drills
+
+| Drill | Mechanism | What the visitor sees recover |
+|---|---|---|
+| D1 Payments slow (2 s) | chaos-proxy latency | Timeouts, retries with the same key, breaker opens, orders wait in "confirming payment", drain after revert |
+| D2 Payments failing (50% 500s) | chaos-proxy error rate | Retries under the budget, no double charge (ledger check shown), DLQ stays empty or small |
+| D3 Payments down | chaos-proxy refuses connections | Breaker open, fail-fast, `PAYMENT_UNKNOWN` resolved by lookup after revert |
+| D4 Kill dispatch | process exits; Docker restarts it | Consumer lag rises, restart, `XAUTOCLAIM`, lag back to normal, no request lost |
+| D5 Kill realtime | process exits; Docker restarts it | Apps show "reconnecting", reconnect with backoff + jitter, resubscribe, positions resume |
+| D6 Burst 10x | simulator burst for 60 s | Admission control sheds low-priority work (429 / 503 with Retry-After), trips in progress unaffected, lag bounded |
+| D7 Notification channel failing | in-process fault hook | 21-notification's breaker opens, retries, inbox catches up |
+
+Drills never touch NeoCBS, the Docker socket, Postgres or Redis themselves (a database drill on a shared box is not
+worth the risk); every drill auto-reverts through a Redis TTL even if the ops process dies; one drill at a time.
+
+### 7.3 Abuse limits for a public demo
+
+- Guest accounts: created only by the landing buttons; per IP at most 5 per hour (sliding window); global cap of 200
+  active guests (beyond it: a "demo is busy, watch Mirvo Ops" page); guests expire after 2 h and are deleted after 24 h.
+- Writes: token bucket per account and per IP (for example 30 writes / min); one active trip / order per guest; one
+  sandbox restaurant per guest.
+- WebSocket: at most 5 connections per IP, 500 in total; inbound message rate limit per connection; 4 KB max message
+  size; location pings from guests are accepted only for their own simulated vehicle.
+- No user-generated content is visible to anyone else: names are generated, ratings are stars only, no free text, no
+  uploads by guests (images are the generated set). This removes moderation and most XSS risk.
+- Drills: public drills are allow-listed, one at a time, global cooldown 10 min, auto-revert in 60-90 s; the
+  simulator controls, DLQ replay and free-form drills need the ops admin login.
+- Edge: Caddy request body limit, security headers (CSP without inline scripts, HSTS, frame-ancestors none),
+  Prometheus / Jaeger / 09-payments bound to 127.0.0.1 or the compose network only.
+- Self-healing: an hourly reset job restores seed menus and prices, deletes expired sandboxes and guest data.
+- Payments: only 09's mock tokens; the demo card form accepts nothing that looks like a real card number (it shows a
+  fixed demo card).
+
+### 7.4 Simulator inside the budget
+
+- Fixed population per city: 40 drivers, 25 couriers, 12 restaurants, and a pool of riders / eaters that arrive as a
+  Poisson process (about 1 ride request per 6 s and 1 order per 8 s per city, shaped by an hour-of-day curve, lower
+  at night).
+- Moving actors send a location every 3 s -> about 2 x 65 x (1/3) = about 45 pings/s for the whole box: trivial.
+- One event loop, actors as small state objects ticked by one timer (no timer per actor, no thread per actor).
+- Demo speed factor makes trips short (60-90 s) instead of changing the business clock.
+- When no visitor is connected for 15 min the simulator drops to a low "idle" rate (still moving, cheaper).
+- The simulator is a client: if it misbehaves, the same rate limits apply to it (with a higher, separate quota).
+
+---
+
+## 8. Reuse from this repo
+
+| Kit / project | How it is reused | Change needed in that project |
+|---|---|---|
+| `resilience-kit` (18-resilience) | `file:` dependency: timeouts, retry + budget, breaker, bulkhead around payments, notifications, internal HTTP | none |
+| `ratelimit-kit` (19-rate-limit) | `file:` dependency with its Redis store (ioredis 5.4.1): gateway limits, guest creation, WebSocket messages, drills | none |
+| `cache-kit` (20-cache) | `file:` dependency: menus, restaurant cards, surge cells; Redis L2 + pub/sub invalidation | none |
+| `notification-system` (21-notification) | `file:` dependency on its `dist/` (no `exports` field, so deep imports work): catalog, templates, preferences, queue, breaker, caps, inbox | none expected; persistence of the inbox / queue is UNCERTAIN (risk R4) |
+| 09-payments | Deployed as a separate service (its own image, own `payments` DB on our Postgres): authorise, capture, void, refund, idempotency keys, mock provider tokens (`tok_visa`, `tok_declined`, `tok_slow`, `tok_flaky`, `tok_capture_fails`), recovery, reconciliation | none (configuration only) |
+| 28-video-platform | Patterns: deploy shape (multi-stage arm64 image, `127.0.0.1` port, systemd Caddy), scrypt admin login with lockout, `scripts/mutate.mjs` | none (patterns copied, not imported) |
+| 27-ticket-booking / 17-parking-lot / 22-messaging | Patterns: claim before await, decline vs unknown vs reconcile, randomized invariant tests against a model, per-conversation sequence numbers | none |
+| `portfolio/` | Same React / Vite / Tailwind / Recharts versions; new entry in `portfolio/src/lib/projects.ts` in stage 6 | one entry added in stage 6 |
+| `interview/` | New bank `p29-ride-food`, validated by `interview/validate.py` | new folder in stage 6 |
+| `infra/docker-compose.yml` | Local Postgres 55432 / Redis 56379 for integration tests; a `ridefood` database line in `infra/postgres-init/01-databases.sql` | one line added in stage 1 |
+| Not reused for live traffic | 13-message-broker (NATS-style), 05-mini-kafka, 03-job-queue, 12-reverse-proxy, 14-auth-server, 07-object-storage | Repo rule: own builds where risk is low, battle-tested tools for real traffic; they are compared in the interview bank. 14-auth-server as an OIDC login for ops is a possible stretch, not planned |
+
+---
+
+## 9. Risks and open points
+
+| # | Risk / open point | Status | Plan |
+|---|---|---|---|
+| R1 | NeoCBS' current memory on A1 | MEASURED 2026-12-14: total 11925 MB, used 2223 MB, available 9701 MB, swap 4 GB unused; neocbs api 267 MB, clamav 970 MB, seaweedfs 33 MB, web 12 MB; disk 18 of 96 GB. Only 2 CPU cores (nproc) | RAM is not the limit (2.75 GB budget fits with room). CPU is: give every Mirvo container a cpus limit (sum <= 1.5 so NeoCBS keeps at least half a core), keep the simulator rate configurable with a low default, and run k6 load tests from OUTSIDE the box (the developer PC), recording that the numbers are for 2 shared ARM cores |
+| R2 | 09-payments on ARM64 (Python wheels, asyncpg) and its real RAM | UNKNOWN -- never deployed on ARM per the repo | Build its image on A1 during the stage 2 rehearsal; fallback: its recovery worker replaced by periodic admin calls (cut 6) |
+| R3 | 09-payments expects its own Postgres; sharing our instance with a separate database and role | UNCERTAIN | Its compose uses a URL env var, so a separate DB on our Postgres should work; verify migrations from scratch in stage 3 |
+| R4 | 21-notification keeps its queue, preferences and inbox in memory; a process restart loses queued notifications | UNCERTAIN whether its stores are pluggable without changing 21 | Durable side = our Redis stream (ack only after the notifier accepted it, so a crash re-delivers); persist the inbox on our side; if 21 needs a change, propose it separately (it is another project) |
+| R5 | OpenTelemetry SDK RAM per Node process | UNKNOWN on this box | Measure in stage 4; over about 30 MB per process -> cut 1 (trace ids in logs + our own span log) |
+| R6 | Prometheus and Jaeger arm64 images and RAM at our cardinality | UNCERTAIN (both publish multi-arch images as far as known) | Verify on A1 in stage 4 |
+| R7 | DuckDNS hostnames `mirvo-ride`, `mirvo-food`, `mirvo-ops` availability | UNKNOWN | Check when deploying; any free DuckDNS names work, the apps take their origin from config |
+| R8 | "Mirvo" trademark / existing company with this name | UNKNOWN (not checkable from disk) | Owner to search before going public; the name is one config constant + the logo SVG |
+| R9 | CPU contention with NeoCBS during load tests | Known risk | Tests paused simulator, quiet hour, short runs, NeoCBS health pre / post check, `cpus` limits on every container |
+| R10 | Visitors' experience depends on the simulator keeping supply near them (demo boost); a busy demo could still feel slow | Known | Global guest cap + "demo busy" page; boost tuned in stage 4 with real timings |
+| R11 | Real CDN: there is none (Caddy on one box); Vercel's free CDN would need cross-origin API + auth without third-party cookies | Decided: same origin on A1 | Hashed immutable URLs make a CDN a config change later; documented as a trade-off |
+| R12 | Scope is large (two full products + ops + simulator); risk of a half-finished stage 6 | Known | Stages are each shippable; stage 2 already gives two working products; the cut list cuts observability before product |
+| R13 | Postgres LIST partitioning + FKs across partitions (some FK shapes are not allowed on partitioned tables) | UNCERTAIN in detail | Designed in stage 5 with integration tests; trip / order ids are UUIDs, FKs only where Postgres 17 supports them |
+| R14 | A1 is shared with NeoCBS' Caddy config; a bad Caddy reload could take NeoCBS down | Known | Back up the Caddyfile, `caddy validate` before every reload, append blocks only (the NeoCBS log's own procedure) |
+| R15 | Whether the owner wants B7 / B9 (LLD rows) to carry this mostly-HLD project, or also an H-row | Open | Rows B7 and B9 point here (as asked); the LLD parts (state machines, strategy for matching / pricing, class design) are covered in stages 1-2 |
