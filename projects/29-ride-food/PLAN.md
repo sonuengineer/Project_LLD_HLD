@@ -1,6 +1,6 @@
 # B7 + B9 Ride-hailing and food delivery on one platform ("Mirvo"): plan
 
-Status (2026-12-14): stage 0 -- plan only. No application code yet.
+Status (2026-12-14): stage 1 built -- platform skeleton + Mirvo Food end to end in one process (see README for numbers). Stage 2 not started.
 
 Name: **Mirvo** (platform), **Mirvo Ride** (ride-hailing), **Mirvo Food** (food delivery), **Mirvo Ops** (operations
 console). The name, logo and look are original. Nothing in this project uses or imitates the name, logo, colours,
@@ -782,3 +782,36 @@ worth the risk); every drill auto-reverts through a Redis TTL even if the ops pr
 | R13 | Postgres LIST partitioning + FKs across partitions (some FK shapes are not allowed on partitioned tables) | UNCERTAIN in detail | Designed in stage 5 with integration tests; trip / order ids are UUIDs, FKs only where Postgres 17 supports them |
 | R14 | A1 is shared with NeoCBS' Caddy config; a bad Caddy reload could take NeoCBS down | Known | Back up the Caddyfile, `caddy validate` before every reload, append blocks only (the NeoCBS log's own procedure) |
 | R15 | Whether the owner wants B7 / B9 (LLD rows) to carry this mostly-HLD project, or also an H-row | Open | Rows B7 and B9 point here (as asked); the LLD parts (state machines, strategy for matching / pricing, class design) are covered in stages 1-2 |
+
+---
+
+## 10. Decisions log
+
+Decisions taken while building, where the plan left a choice open. Each one keeps the stage done-criteria.
+
+### Stage 1 (2026-12-14)
+
+| # | Decision | Why / trade-off |
+|---|---|---|
+| S1-1 | Every store is a port with two adapters, in-memory and Postgres; one HTTP contract suite (`server/test/api-contract.ts`) runs against both, and so does the randomized order invariant test | Fast tests and a zero-setup local run on the memory adapter; the Postgres adapter is proven by the same assertions in `npm run test:int` |
+| S1-2 | Integration tests create their own database `p29_ride_food_test` on the infra compose Postgres (55432) in a global setup, and refuse any database name not ending in `_test`; the planned `ridefood` line in `infra/postgres-init/01-databases.sql` is NOT added yet | Stage 1 was built under a "touch only files inside 29" rule; the init line is needed only for the deployed database (stage 6 / deploy rehearsal) and is a one-line owner change there |
+| S1-3 | Cities and delivery places are code data (`server/src/modules/geo/cities.ts`): two fictional cities, ten named places each; an address is picked from a list, never typed | No geocoding in stage 1; tables already carry `city_id` for stage 5 partitioning |
+| S1-4 | A kitchen guest runs one of the 20 seeded restaurants (no private sandbox copy); two guests on the same kitchen share its board and menu | Simplest way to meet "eater and kitchen in two tabs"; per-guest sandboxes belong with the public-demo abuse limits (7.3) |
+| S1-5 | No automatic kitchen in stage 1: an order nobody accepts is rejected after 90 s (`KITCHEN_TIMEOUT`, actor system) and its hold is voided | The simulator arrives in stage 4; the timeout keeps holds from hanging |
+| S1-6 | The order state machine has a `PREPARING` state between `ACCEPTED` and `READY` | Backs the board's four columns (new / accepted / preparing / ready) with real states, not a UI flag |
+| S1-7 | Payment state as seen by Mirvo: `NONE`, `AUTHORISED`, `DECLINED`, `CAPTURED`, `VOIDED`, `ATTENTION`. `ATTENTION` means the provider does not know the payment (the in-memory fake forgets on restart, or a hold id is missing); it is never retried automatically | No pending / lookup states until 09-payments arrives in stage 3; ops handles `ATTENTION` from stage 4 |
+| S1-8 | If an eater cancels while the authorisation is in flight, the late hold is recorded on the cancelled order and voided in the same tick | Closes the "hold leaks on a cancelled order" race without locking across the provider call |
+| S1-9 | Guest auth uses opaque bearer tokens (32 random bytes, stored as sha256, 2 h lifetime) kept in `localStorage` per role, not a cookie | A cookie would make an eater tab and a kitchen tab in one browser the same person; XSS exposure accepted for two-hour synthetic guest sessions, with a strict CSP on the static app |
+| S1-10 | Idempotency stores and replays only 2xx answers; a 4xx / 5xx releases the key. A claim older than 60 s can be retaken through a claim token. `UNIQUE (eater_id, idempotency_key)` on orders is the backstop | A refused order (price changed, card declined) can be fixed and retried; a crashed request does not block the key forever |
+| S1-11 | The web app makes one key per distinct order body (canonical JSON of cart, address, expected total, card): the same body reuses its key, a changed body gets a new one | Double taps and retries after a lost answer are safe; a deliberate change is a new request |
+| S1-12 | Carts live on the device and hold only ids; every price on the cart and checkout screens comes from `POST /carts/price`, and placing an order sends `expectedTotal` (409 `PRICE_CHANGED` with the new priced cart when it moved) | Server-side pricing as the plan requires, without server cart storage in stage 1 |
+| S1-13 | Polling: order status every 2 s until settled, order list every 5 s, kitchen board every 3 s | WebSocket arrives in stage 2 |
+| S1-14 | `Select` is the native element in design system v1 | Best accessibility on phones for no code; a custom listbox only if a screen needs one |
+| S1-15 | Redis, ratelimit-kit, cache-kit and resilience-kit are not used in stage 1 | One process, no live traffic yet; they arrive with stage 3 and the public demo |
+| S1-16 | Inter is self-hosted (`@fontsource/inter`, latin subset, weights 400-700); no font CDN | No third-party requests; smaller CSS |
+| S1-17 | Illustrations are generated SVG motifs per image key (no photos) | Synthetic, original, tiny |
+| S1-18 | Courier stub: a courier name is assigned at accept; pickup 20 s after ready, delivery 30 s after pickup (env-tunable; the Playwright server uses 1.5 s) | Real dispatch arrives in stage 2 |
+| S1-19 | Screen (component) tests render the whole app against the real in-memory API in process; a fetch wrapper can hold, fail, empty or lose an answer | Tests the screens' loading / empty / error / live states without mocks drifting from the API |
+| S1-20 | No lint step; strict TypeScript (`strict`, `noUncheckedIndexedAccess`) is the static gate | The neighbour projects have no ESLint config; adding one was out of scope |
+| S1-21 | Mutation check: core and server mutants run the `unit` project, app and ui mutants the `ui` project; Postgres adapter code is covered by `npm run test:int`, not by mutants | Keeps one mutant run at seconds, not minutes |
+| S1-22 | The ops admin login is not built in stage 1 | There is no ops console before stage 4 |

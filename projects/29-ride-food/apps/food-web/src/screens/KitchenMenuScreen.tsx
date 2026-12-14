@@ -1,0 +1,118 @@
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { formatMinor, type MenuItem, type RestaurantDetail } from "@mirvo/core";
+import { Badge, Button, Card, Dialog, EmptyState, ErrorState, Input, LoadingRegion, Skeleton, Switch, cn, useToast } from "@mirvo/ui";
+import { FoodArt } from "../components/FoodArt";
+import { KitchenShell } from "../components/Shells";
+import { api } from "../lib/api";
+import { errorMessage, isApiError } from "../lib/errors";
+import { parseRupees, rupeesText } from "../lib/hooks";
+
+export function KitchenMenuScreen() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const q = useQuery({ queryKey: ["kitchen-menu"], queryFn: () => api("restaurant").kitchenMenu() });
+  const [editing, setEditing] = useState<MenuItem | null>(null);
+  const [priceText, setPriceText] = useState("");
+
+  const update = useMutation({
+    mutationFn: (a: { item: MenuItem; price?: number; isAvailable?: boolean }) =>
+      api("restaurant").updateItem(a.item.id, { version: a.item.version, price: a.price, isAvailable: a.isAvailable }),
+    onSuccess: (item) => {
+      qc.setQueryData<RestaurantDetail>(["kitchen-menu"], (d) => (d ? { ...d, menu: { ...d.menu, items: d.menu.items.map((i) => (i.id === item.id ? item : i)) } } : d));
+      void qc.invalidateQueries({ queryKey: ["restaurant", item.restaurantId] });
+      setEditing(null);
+      toast.show({ title: `${item.name} updated`, body: item.isAvailable ? `Now ${formatMinor(item.price)}. Guests see it on their next load.` : "Marked sold out.", tone: "success" });
+    },
+    onError: (e) => {
+      toast.show({
+        title: isApiError(e, "VERSION_CONFLICT") ? "Someone else just changed this dish" : "Could not save",
+        body: isApiError(e, "VERSION_CONFLICT") ? "We reloaded the menu. Check it and try again." : errorMessage(e),
+        tone: "danger",
+      });
+      void q.refetch();
+    },
+  });
+
+  const parsed = parseRupees(priceText);
+  const priceError = priceText.length > 0 && (parsed === null || parsed <= 0) ? "Enter an amount like 249 or 249.50" : undefined;
+
+  return (
+    <KitchenShell title="Menu">
+      <h2 className="text-title text-ink">Menu</h2>
+      <p className="mt-1 text-body text-ink-muted">Mark dishes sold out or change prices. Guests who already have a dish in the cart see the new price before they pay.</p>
+      {q.isPending ? (
+        <LoadingRegion label="Loading menu" className="mt-5 space-y-3">
+          {Array.from({ length: 6 }, (_, i) => (
+            <Skeleton key={i} className="h-16 w-full rounded-xl" />
+          ))}
+        </LoadingRegion>
+      ) : q.isError ? (
+        <ErrorState title="Could not load the menu" message={errorMessage(q.error)} onRetry={() => void q.refetch()} retrying={q.isFetching} />
+      ) : q.data.menu.items.length === 0 ? (
+        <EmptyState title="No dishes yet" body="This kitchen's menu is empty." />
+      ) : (
+        <div className="mt-5 space-y-6">
+          {q.data.menu.sections.map((s) => (
+            <section key={s.id} aria-labelledby={`ks-${s.id}`}>
+              <h3 id={`ks-${s.id}`} className="text-heading text-ink">
+                {s.name}
+              </h3>
+              <Card className="mt-2 divide-y divide-line">
+                {q.data.menu.items
+                  .filter((i) => i.sectionId === s.id)
+                  .map((i) => (
+                    <div key={i.id} className="flex flex-wrap items-center gap-3 px-4 py-3">
+                      <FoodArt imageKey={i.imageKey} className={cn("h-12 w-12 shrink-0", !i.isAvailable && "grayscale")} />
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-body font-semibold text-ink">{i.name}</p>
+                        <p className="text-label text-ink">
+                          {formatMinor(i.price)} {!i.isAvailable && <Badge className="ml-1">Sold out</Badge>}
+                        </p>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          setPriceText(rupeesText(i.price));
+                          setEditing(i);
+                        }}
+                        aria-label={`Edit price of ${i.name}`}
+                      >
+                        Edit price
+                      </Button>
+                      <Switch
+                        checked={i.isAvailable}
+                        label={`${i.name} available`}
+                        disabled={update.isPending && update.variables?.item.id === i.id}
+                        onChange={(v) => update.mutate({ item: i, isAvailable: v })}
+                      />
+                    </div>
+                  ))}
+              </Card>
+            </section>
+          ))}
+        </div>
+      )}
+
+      <Dialog
+        open={editing !== null}
+        onOpenChange={(o) => !o && setEditing(null)}
+        title={editing ? `Price of ${editing.name}` : "Price"}
+        description="The new price applies to every order placed from now on."
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setEditing(null)}>
+              Cancel
+            </Button>
+            <Button loading={update.isPending} disabled={parsed === null || parsed <= 0 || parsed === editing?.price} onClick={() => update.mutate({ item: editing!, price: parsed! })}>
+              Save price
+            </Button>
+          </>
+        }
+      >
+        <Input label="Price in rupees" inputMode="decimal" value={priceText} onChange={(e) => setPriceText(e.target.value)} error={priceError} leading="Rs" autoFocus />
+      </Dialog>
+    </KitchenShell>
+  );
+}

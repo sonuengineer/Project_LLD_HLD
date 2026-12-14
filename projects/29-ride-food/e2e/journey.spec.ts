@@ -1,0 +1,60 @@
+// The stage-1 done criterion: an eater and a kitchen in two tabs complete an order, end to end, in a real browser.
+import { expect, test } from "@playwright/test";
+
+test("eater orders, kitchen accepts in another tab, the order is delivered", async ({ context }) => {
+  const kitchen = await context.newPage();
+  await kitchen.goto("/");
+  await kitchen.getByRole("link", { name: "Run a kitchen" }).click();
+  await kitchen.getByRole("button", { name: "Run Clay Pot Kitchen" }).click();
+  await expect(kitchen.getByRole("heading", { level: 2, name: "Clay Pot Kitchen" })).toBeVisible();
+
+  const eater = await context.newPage();
+  await eater.goto("/");
+  await eater.getByRole("button", { name: "Order as a guest" }).click();
+  await expect(eater.getByRole("heading", { name: "Where should we deliver?" })).toBeVisible();
+  await eater.getByText("14 Lantern Row").click();
+  await eater.getByRole("button", { name: "Deliver to 14 Lantern Row" }).click();
+
+  await eater.getByRole("link", { name: "Clay Pot Kitchen" }).click();
+  await eater.getByRole("button", { name: "Add Paneer tikka" }).click();
+  const sheet = eater.getByRole("dialog", { name: "Paneer tikka" });
+  await sheet.getByText("Medium", { exact: true }).click();
+  await sheet.getByRole("button", { name: "Add one Paneer tikka" }).click();
+  await sheet.getByRole("button", { name: /^Add 2 for Rs 578$/ }).click();
+  await eater.getByRole("link", { name: /View cart/ }).click();
+
+  await expect(eater.getByRole("heading", { level: 2, name: "Your cart" })).toBeVisible();
+  await eater.getByRole("button", { name: /Go to checkout/ }).click();
+  const place = eater.getByRole("button", { name: /Place order/ });
+  await expect(place).toBeEnabled();
+  // a double tap must not place two orders
+  await place.dblclick();
+  await expect(eater).toHaveURL(/\/eat\/orders\/[0-9a-f-]+$/);
+  const orderId = eater.url().split("/").pop()!;
+  await expect(eater.getByText("Waiting for kitchen").first()).toBeVisible();
+
+  // kitchen tab: the paid order arrives by itself (polling) and is highlighted as new
+  const card = kitchen.getByRole("article", { name: `Order #${orderId.replace(/-/g, "").slice(0, 6).toUpperCase()}` });
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  await expect(card.getByText("New", { exact: true })).toBeVisible();
+  await card.getByRole("button", { name: "Accept" }).click();
+  const dlg = kitchen.getByRole("dialog");
+  await dlg.getByRole("button", { name: "20 min", exact: true }).click();
+  await dlg.getByRole("button", { name: "Accept, ready in 20 min" }).click();
+
+  await expect(eater.getByRole("heading", { name: "Order accepted" })).toBeVisible({ timeout: 10_000 });
+
+  if (!(await kitchen.getByRole("button", { name: "Start cooking" }).isVisible())) await kitchen.getByRole("tab", { name: /^Accepted/ }).click();
+  await card.getByRole("button", { name: "Start cooking" }).click();
+  if (!(await card.getByRole("button", { name: "Mark ready" }).isVisible())) await kitchen.getByRole("tab", { name: /^Preparing/ }).click();
+  await card.getByRole("button", { name: "Mark ready" }).click();
+
+  // the stub courier picks up and delivers on its own (fast timings in the e2e server)
+  await expect(eater.getByRole("link", { name: "View receipt" })).toBeVisible({ timeout: 20_000 });
+  await eater.getByRole("link", { name: "View receipt" }).click();
+  await expect(eater.getByText("Delivered to")).toBeVisible();
+
+  // exactly one order for this guest despite the double tap
+  await eater.goto("/eat/orders");
+  await expect(eater.getByRole("link", { name: /Clay Pot Kitchen/ })).toHaveCount(1);
+});
