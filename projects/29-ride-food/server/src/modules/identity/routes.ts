@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { GUEST_ROLES_STAGE1 } from "@mirvo/core";
+import { GUEST_ROLES } from "@mirvo/core";
 import { accountOf, ah, requireRole } from "../../platform/gateway.js";
 import { badRequest } from "../../platform/errors.js";
 import { objectBody, oneOf, optStr } from "../../platform/validate.js";
@@ -13,7 +13,7 @@ export function identityRoutes(identity: IdentityService, restaurantExists: (id:
     "/guests",
     ah(async (req, res) => {
       const body = objectBody(req.body);
-      const role = oneOf(body, "role", GUEST_ROLES_STAGE1);
+      const role = oneOf(body, "role", GUEST_ROLES);
       const restaurantId = optStr(body, "restaurantId", 40) ?? null;
       if (role === "restaurant" && (restaurantId === null || !(await restaurantExists(restaurantId)))) {
         throw badRequest("BAD_RESTAURANT", "Pick a restaurant to run");
@@ -24,7 +24,7 @@ export function identityRoutes(identity: IdentityService, restaurantExists: (id:
 
   r.get(
     "/me",
-    requireRole("eater", "restaurant"),
+    requireRole(...GUEST_ROLES),
     ah(async (req, res) => {
       res.json(accountOf(req));
     }),

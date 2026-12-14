@@ -9,6 +9,7 @@ export interface OrderPatch {
   paymentState?: PaymentState;
   paymentId?: string | null;
   prepMinutes?: number | null;
+  courierId?: string | null;
   courierName?: string | null;
   closeReason?: Order["closeReason"];
   readyBy?: number | null;
@@ -49,8 +50,16 @@ export interface FoodStore {
   transition(input: TransitionInput): Promise<Order | null>;
   /** Conditional payment-only change (no state change, no event). Null when the version no longer matches. */
   updatePayment(id: string, expectedVersion: number, patch: Pick<OrderPatch, "paymentState" | "paymentId">, at: number): Promise<Order | null>;
+  /**
+   * Records the courier dispatch assigned: only while the order is accepted / preparing / ready and has no courier
+   * yet (or already has this one). No state change, no event; bumps the version.
+   */
+  assignCourier(id: string, courierId: string, courierName: string, at: number): Promise<Order | null>;
+  listOrdersByCourier(courierId: string, limit: number): Promise<Order[]>;
   /** Orders the workflow may owe work: moving states, and settled orders whose payment is still held. */
   listWorkCandidates(limit: number): Promise<Order[]>;
 }
 
-export const WORK_STATES: readonly OrderState[] = ["PLACED", "AUTHORISED", "READY", "PICKED_UP"];
+export const WORK_STATES: readonly OrderState[] = ["PLACED", "AUTHORISED", "ACCEPTED", "PREPARING", "READY", "PICKED_UP"];
+/** States in which an order needs (or has) a courier. */
+export const COURIER_STATES: readonly OrderState[] = ["ACCEPTED", "PREPARING", "READY"];

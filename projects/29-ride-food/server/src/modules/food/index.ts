@@ -6,3 +6,5 @@ export { PgFoodStore, seedFoodCatalogue } from "./store-pg.js";
 export { buildSeedCatalogue, type SeedCatalogue } from "./seed-data.js";
 export { foodRoutes } from "./routes.js";
 export type { FoodStore } from "./store.js";
+export { PublishingFoodStore } from "./publishing-store.js";
+export type { DeliveryJobs } from "./workflow.js";

@@ -1,15 +1,16 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { ReceiptText } from "lucide-react";
+import { Bike, ReceiptText } from "lucide-react";
 import { isTerminal, type OrderState, type OrderWithEvents } from "@mirvo/core";
-import { Avatar, Badge, Button, Card, Dialog, EmptyState, ErrorState, LoadingRegion, Skeleton, Timeline, buttonClasses, useToast, type TimelineStep } from "@mirvo/ui";
+import { Avatar, Badge, Button, CityMap, Card, Dialog, EmptyState, ErrorState, LoadingRegion, Skeleton, Timeline, buttonClasses, useToast, type MapMarker, type TimelineStep } from "@mirvo/ui";
 import { OrderLines } from "../components/OrderLines";
 import { EaterShell } from "../components/Shells";
 import { Totals } from "../components/Totals";
 import { api } from "../lib/api";
 import { cartActions } from "../lib/cart";
 import { errorMessage, isApiError } from "../lib/errors";
+import { pollMs, useConnection, useTopic } from "../lib/live";
 import { PAYMENT_LABEL, STATUS_LABEL, clockTime, shortId, statusHeadline } from "../lib/format";
 
 const HAPPY: { state: OrderState; title: string }[] = [
@@ -44,6 +45,23 @@ export function timelineFor(o: OrderWithEvents): TimelineStep[] {
 }
 
 const settled = (o: OrderWithEvents) => isTerminal(o.state) && o.paymentState !== "AUTHORISED";
+const WITH_COURIER: OrderState[] = ["ACCEPTED", "PREPARING", "READY", "PICKED_UP"];
+
+/** Where the courier is, live: the restaurant, the courier and the door on the city map. */
+function CourierMap({ o }: { o: OrderWithEvents }) {
+  const map = useQuery({ queryKey: ["city-map", o.cityId], queryFn: () => api().cityMap(o.cityId), staleTime: Infinity });
+  const kitchen = useQuery({ queryKey: ["restaurant", o.restaurantId, undefined], queryFn: () => api().restaurant(o.restaurantId), staleTime: 60_000 });
+  const r = kitchen.data?.restaurant;
+  const markers = useMemo<MapMarker[]>(() => {
+    const out: MapMarker[] = [{ id: "home", kind: "home", lat: o.dropoff.lat, lng: o.dropoff.lng, label: `Your address: ${o.dropoff.label}` }];
+    if (r) out.push({ id: "kitchen", kind: "restaurant", lat: r.lat, lng: r.lng, label: `Kitchen: ${r.name}` });
+    if (o.courierPosition) out.push({ id: "courier", kind: "courier", lat: o.courierPosition.lat, lng: o.courierPosition.lng, heading: o.courierPosition.heading, label: `Courier ${o.courierName ?? ""}` });
+    return out;
+  }, [o.dropoff, o.courierPosition, o.courierName, r]);
+  const focus = useMemo(() => (r ? [o.dropoff, r] : [o.dropoff]), [o.dropoff, r]);
+  if (!map.data) return map.isError ? null : <Skeleton className="mt-4 h-56 w-full rounded-xl" />;
+  return <CityMap data={map.data} markers={markers} focus={focus} label="Map of your delivery" className="mt-4 h-56 rounded-xl border border-line sm:h-72" />;
+}
 
 export function OrderStatusScreen() {
   const { id = "" } = useParams();
@@ -51,10 +69,19 @@ export function OrderStatusScreen() {
   const toast = useToast();
   const qc = useQueryClient();
   const [confirm, setConfirm] = useState(false);
+  const status = useConnection("eater");
   const q = useQuery({
     queryKey: ["order", id],
     queryFn: () => api("eater").order(id),
-    refetchInterval: (query) => (query.state.data && settled(query.state.data) ? false : 2000),
+    refetchInterval: (query) => (query.state.data && settled(query.state.data) ? false : pollMs(status)),
+  });
+  // live: a change notice re-reads the order; a courier position updates the map in place
+  useTopic("eater", id ? `order:${id}` : null, (e) => {
+    if (e.type === "pos") {
+      qc.setQueryData<OrderWithEvents>(["order", id], (cur) => (cur ? { ...cur, courierPosition: { lat: e.lat, lng: e.lng, heading: e.heading, at: e.at } } : cur));
+    } else if (e.type === "changed" || e.type === "resync") {
+      void qc.invalidateQueries({ queryKey: ["order", id] });
+    }
   });
   const cancel = useMutation({
     mutationFn: () => api("eater").cancelOrder(id),
@@ -136,17 +163,30 @@ export function OrderStatusScreen() {
             <Timeline label="Order progress" steps={timelineFor(o!)} />
           </Card>
 
-          {o!.courierName && ["ACCEPTED", "PREPARING", "READY", "PICKED_UP"].includes(o!.state) && (
-            <Card className="mt-4 flex items-center gap-3 p-4 animate-rise-in">
-              <Avatar name={o!.courierName} />
-              <div>
-                <p className="text-label font-semibold text-ink">{o!.courierName} is your courier</p>
-                <p className="text-caption text-ink-muted">
-                  {o!.state === "PICKED_UP" ? "Heading to you now." : "Will pick up your order when it is ready."}
-                </p>
-              </div>
-            </Card>
-          )}
+          {WITH_COURIER.includes(o!.state) &&
+            (o!.courierName ? (
+              <Card className="mt-4 flex items-center gap-3 p-4 animate-rise-in">
+                <Avatar name={o!.courierName} />
+                <div>
+                  <p className="text-label font-semibold text-ink">{o!.courierName} is your courier</p>
+                  <p className="text-caption text-ink-muted">
+                    {o!.state === "PICKED_UP" ? "Heading to you now." : "Will pick up your order when it is ready."}
+                  </p>
+                </div>
+              </Card>
+            ) : (
+              <Card className="mt-4 flex items-center gap-3 p-4">
+                <span className="relative flex h-10 w-10 items-center justify-center rounded-full bg-accent-50 text-accent-700">
+                  <span className="absolute inset-0 rounded-full animate-pulse-ring" aria-hidden="true" />
+                  <Bike className="h-5 w-5" aria-hidden="true" />
+                </span>
+                <div>
+                  <p className="text-label font-semibold text-ink">Finding a courier</p>
+                  <p className="text-caption text-ink-muted">We assign one shortly before your food is ready.</p>
+                </div>
+              </Card>
+            ))}
+          {WITH_COURIER.includes(o!.state) && <CourierMap o={o!} />}
 
           <div className="mt-4 flex flex-col gap-2 sm:flex-row">
             {(o!.state === "PLACED" || o!.state === "AUTHORISED") && (

@@ -57,6 +57,64 @@ export async function asKitchen(page: Page, request: APIRequestContext, restaura
   return s;
 }
 
+export async function asCourier(page: Page, request: APIRequestContext): Promise<Session> {
+  const s = await guest(request, { role: "courier" });
+  await plant(page, { "mirvo.food.session.courier": s });
+  return s;
+}
+
+// ---- Mirvo Ride
+
+export async function asRider(page: Page, request: APIRequestContext): Promise<Session> {
+  const s = await guest(request, { role: "rider" });
+  await plant(page, { "mirvo.ride.session.rider": s });
+  return s;
+}
+
+export async function asDriver(page: Page, request: APIRequestContext): Promise<Session> {
+  const s = await guest(request, { role: "driver" });
+  await plant(page, { "mirvo.ride.session.driver": s });
+  return s;
+}
+
+const idem = () => `e2e-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+interface Place {
+  id: string;
+  label: string;
+  lat: number;
+  lng: number;
+}
+
+/** Two places 1.5 - 6 km apart in the city (a normal city ride). */
+export async function ridePair(request: APIRequestContext, cityId = "harbourline"): Promise<[Place, Place]> {
+  const places = ((await (await request.get(`/api/v1/cities/${cityId}/map`)).json()) as { places: Place[] }).places;
+  for (const a of places) {
+    for (const b of places) {
+      const d = Math.hypot((a.lat - b.lat) * 111_000, (a.lng - b.lng) * 111_000 * Math.cos((a.lat * Math.PI) / 180));
+      if (d > 1500 && d < 6000) return [a, b];
+    }
+  }
+  throw new Error("no suitable pair of places");
+}
+
+/** Books a Go ride as this rider through the API and waits until it is searching for a driver. */
+export async function bookRide(request: APIRequestContext, rider: Session, cityId = "harbourline"): Promise<{ id: string; pickup: Place }> {
+  const headers = { Authorization: `Bearer ${rider.token}` };
+  const [a, b] = await ridePair(request, cityId);
+  const pt = (p: Place) => ({ lat: p.lat, lng: p.lng, label: p.label, placeId: p.id });
+  const q = await (await request.post("/api/v1/rides/quotes", { data: { cityId, pickup: pt(a), dropoff: pt(b) }, headers })).json();
+  const go = q.options.find((o: { product: string }) => o.product === "go");
+  const r = await request.post("/api/v1/rides", { data: { quoteToken: go.token, paymentMethod: "demo_card" }, headers: { ...headers, "Idempotency-Key": idem() } });
+  expect(r.status()).toBe(202);
+  const trip = await r.json();
+  await expect.poll(async () => (await (await request.get(`/api/v1/rides/${trip.id}`, { headers })).json()).state, { timeout: 10_000 }).toBe("SEARCHING");
+  return { id: trip.id, pickup: a };
+}
+
+/** Calls the API as this guest. */
+export const as = (s: Session) => ({ Authorization: `Bearer ${s.token}` });
+
 /** Places a small order from `restaurantId` as this eater and waits for the payment hold. */
 export async function placeOrder(request: APIRequestContext, eater: Session, restaurantId: string): Promise<{ id: string; total: number }> {
   const headers = { Authorization: `Bearer ${eater.token}` };
@@ -78,6 +136,15 @@ export async function placeOrder(request: APIRequestContext, eater: Session, res
   return { id: order.id, total: order.total };
 }
 
+/** The kitchen accepts, cooks and marks the order ready through the API (a courier offer follows at once). */
+export async function kitchenReady(request: APIRequestContext, restaurantId: string, orderId: string): Promise<void> {
+  const k = await guest(request, { role: "restaurant", restaurantId });
+  const headers = { Authorization: `Bearer ${k.token}` };
+  expect((await request.post(`/api/v1/kitchen/orders/${orderId}/accept`, { data: { prepMinutes: 10 }, headers })).status()).toBe(200);
+  expect((await request.post(`/api/v1/kitchen/orders/${orderId}/start`, { data: {}, headers })).status()).toBe(200);
+  expect((await request.post(`/api/v1/kitchen/orders/${orderId}/ready`, { data: {}, headers })).status()).toBe(200);
+}
+
 export const shortId = (id: string) => `#${id.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
 
 /** WCAG 2.1 A + AA rules from axe; prints each violation with its first offending nodes. */
@@ -92,6 +159,9 @@ export async function expectAccessible(page: Page, what: string): Promise<void> 
         .map((a) => a.finished.catch(() => undefined)),
     ),
   );
+  // a toast is transient: wait for it to close first (Radix's toast viewport adds focus-proxy spans while one is
+  // open that axe reports as aria-hidden-focus / list; see PLAN decision S2-19)
+  await expect(page.locator("ol > li[data-state]")).toHaveCount(0, { timeout: 10_000 });
   const res = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
   const summary = res.violations.map((v) => `${v.id} (${v.impact}): ${v.help}\n    ${v.nodes.slice(0, 3).map((n) => n.target.join(" ")).join("\n    ")}`);
   expect(summary, `axe violations on ${what}`).toEqual([]);

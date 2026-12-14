@@ -1,0 +1,353 @@
+// The rider's trip: live status over the WebSocket ("changed" -> re-read over HTTP; "pos" -> move the car), the
+// driver and car, the price hold, cancel (with the fee rule spelled out), the receipt and a rating once it ends.
+import { useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, useParams } from "react-router-dom";
+import { Car, CircleUserRound, Star, WifiOff } from "lucide-react";
+import { DRIVER_TRIP_STATES, FARE_RULES, FEE_CANCEL_STATES, isTripTerminal, type TripState, type TripView } from "@mirvo/core";
+import {
+  Badge,
+  Button,
+  Card,
+  CityMap,
+  Dialog,
+  ErrorState,
+  LoadingRegion,
+  Price,
+  Skeleton,
+  Timeline,
+  buttonClasses,
+  cn,
+  useToast,
+  type MapMarker,
+  type TimelineStep,
+} from "@mirvo/ui";
+import { RiderShell } from "../../components/Shells";
+import { api } from "../../lib/api";
+import { errorMessage, isApiError } from "../../lib/errors";
+import { PAYMENT_LABEL, PRODUCT_LABEL, TRIP_LABEL, clockTime, km, shortId, tripHeadline } from "../../lib/format";
+import { pollMs, useConnection, useTopic } from "../../lib/live";
+
+const HAPPY: { state: TripState; title: string; at: (t: TripView) => number | null }[] = [
+  { state: "SEARCHING", title: "Ride requested", at: (t) => t.requestedAt },
+  { state: "MATCHED", title: "Driver assigned", at: (t) => t.matchedAt },
+  { state: "ARRIVED", title: "Driver at pickup", at: (t) => t.arrivedAt },
+  { state: "ON_TRIP", title: "On the way", at: (t) => t.startedAt },
+  { state: "COMPLETED", title: "Arrived", at: (t) => t.endedAt },
+];
+const ORDER: TripState[] = ["REQUESTED", "SEARCHING", "MATCHED", "ARRIVED", "ON_TRIP", "COMPLETED"];
+
+function steps(t: TripView): TimelineStep[] {
+  const idx = ORDER.indexOf(t.state);
+  return HAPPY.map((s) => {
+    const si = ORDER.indexOf(s.state);
+    const at = s.at(t);
+    const status = isTripTerminal(t.state) && t.state !== "COMPLETED" ? (at ? "done" : "upcoming") : si < idx || t.state === "COMPLETED" ? "done" : si === idx ? "current" : "upcoming";
+    return { id: s.state, title: s.title, detail: at ? clockTime(at) : undefined, status };
+  });
+}
+
+function RatingPicker({ trip }: { trip: TripView }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [hover, setHover] = useState(0);
+  const rate = useMutation({
+    mutationFn: (stars: number) => api("rider").rateRide(trip.id, stars),
+    onSuccess: () => {
+      toast.show({ title: "Thanks for rating", tone: "success" });
+      void qc.invalidateQueries({ queryKey: ["ride", trip.id] });
+    },
+    onError: (e) => toast.show({ title: "Could not save the rating", body: errorMessage(e), tone: "danger" }),
+  });
+  if (trip.rating !== null) {
+    return (
+      <p className="flex items-center gap-1 text-label text-ink">
+        You rated this ride {trip.rating} of 5 <Star className="h-4 w-4 fill-amber-400 text-amber-500" aria-hidden="true" />
+      </p>
+    );
+  }
+  return (
+    <div>
+      <p className="text-label font-semibold text-ink">How was your ride with {trip.driverName ?? "your driver"}?</p>
+      <div className="mt-2 flex gap-1" role="group" aria-label="Rate your ride" onMouseLeave={() => setHover(0)}>
+        {[1, 2, 3, 4, 5].map((n) => (
+          <button
+            key={n}
+            type="button"
+            aria-label={`${n} ${n === 1 ? "star" : "stars"}`}
+            disabled={rate.isPending}
+            onMouseEnter={() => setHover(n)}
+            onClick={() => rate.mutate(n)}
+            className="rounded-md p-1 disabled:opacity-50"
+          >
+            <Star className={cn("h-8 w-8", n <= hover ? "fill-amber-400 text-amber-500" : "text-slate-300")} aria-hidden="true" />
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Receipt({ t }: { t: TripView }) {
+  const charged = t.state === "COMPLETED" ? (t.fareFinal ?? 0) : t.cancelFee;
+  return (
+    <Card className="p-4" role="region" aria-label="Receipt">
+      <h2 className="text-heading text-ink">Receipt</h2>
+      <dl className="mt-3 space-y-2 text-label">
+        {t.state === "COMPLETED" && (
+          <>
+            <div className="flex justify-between">
+              <dt className="text-ink-muted">Quoted fare</dt>
+              <dd>
+                <Price value={t.quotedFare} />
+              </dd>
+            </div>
+            <div className="flex justify-between">
+              <dt className="text-ink-muted">Distance driven</dt>
+              <dd>{km(t.drivenM)}</dd>
+            </div>
+          </>
+        )}
+        {t.state === "CANCELLED" && t.cancelFee > 0 && (
+          <div className="flex justify-between">
+            <dt className="text-ink-muted">Cancellation fee</dt>
+            <dd>
+              <Price value={t.cancelFee} />
+            </dd>
+          </div>
+        )}
+        <div className="flex justify-between">
+          <dt className="text-ink-muted">Held on your card</dt>
+          <dd>
+            <Price value={t.quotedUpper} />
+          </dd>
+        </div>
+        <div className="flex justify-between border-t border-line pt-2 text-body font-semibold text-ink">
+          <dt>Charged</dt>
+          <dd>
+            <Price value={charged} strong />
+          </dd>
+        </div>
+        <div className="flex justify-between text-caption">
+          <dt className="text-ink-muted">Payment</dt>
+          <dd>{PAYMENT_LABEL[t.paymentState]}</dd>
+        </div>
+      </dl>
+    </Card>
+  );
+}
+
+function TripMap({ t }: { t: TripView }) {
+  const map = useQuery({ queryKey: ["city-map", t.cityId], queryFn: () => api().cityMap(t.cityId), staleTime: Infinity });
+  const leg = t.state === "MATCHED" ? "to-pickup" : "to-drop";
+  const route = useQuery({
+    queryKey: ["ride-route", t.id, leg],
+    queryFn: () => api("rider").rideRoute(t.id),
+    enabled: !isTripTerminal(t.state),
+    staleTime: Infinity,
+  });
+  const p = t.driverPosition;
+  const markers = useMemo<MapMarker[]>(() => {
+    const out: MapMarker[] = [
+      { id: "pickup", kind: "pickup", lat: t.pickup.lat, lng: t.pickup.lng, label: `Pickup: ${t.pickup.label}` },
+      { id: "dropoff", kind: "dropoff", lat: t.dropoff.lat, lng: t.dropoff.lng, label: `Drop-off: ${t.dropoff.label}` },
+    ];
+    if (p && DRIVER_TRIP_STATES.has(t.state)) out.push({ id: "car", kind: "car", lat: p.lat, lng: p.lng, heading: p.heading, label: `${t.driverName ?? "Driver"}'s car` });
+    return out;
+  }, [t.pickup, t.dropoff, t.state, t.driverName, p]);
+  const focus = useMemo(() => [t.pickup, t.dropoff], [t.pickup, t.dropoff]);
+  if (map.isError) return <ErrorState compact title="Could not load the map" message={errorMessage(map.error)} onRetry={() => void map.refetch()} />;
+  if (!map.data) return <Skeleton className="h-[38dvh] w-full rounded-xl lg:h-[70dvh]" />;
+  return <CityMap data={map.data} label="Map of your ride" markers={markers} route={route.data?.coords} focus={focus} className="h-[38dvh] rounded-xl border border-line lg:h-[70dvh]" />;
+}
+
+export function TripScreen() {
+  const { id } = useParams<{ id: string }>();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const status = useConnection("rider");
+  const [confirm, setConfirm] = useState(false);
+  const q = useQuery({
+    queryKey: ["ride", id],
+    queryFn: () => api("rider").ride(id!),
+    refetchInterval: (query) => (query.state.data && isTripTerminal(query.state.data.state) ? false : pollMs(status, 2_000)),
+  });
+  useTopic("rider", id ? `trip:${id}` : null, (e) => {
+    if (e.type === "pos") {
+      qc.setQueryData<TripView>(["ride", id], (cur) => (cur ? { ...cur, driverPosition: { lat: e.lat, lng: e.lng, heading: e.heading, at: e.at } } : cur));
+    } else if (e.type === "presence") {
+      qc.setQueryData<TripView>(["ride", id], (cur) => (cur ? { ...cur, driverOnline: e.online } : cur));
+    } else if (e.type === "changed" || e.type === "resync") {
+      void qc.invalidateQueries({ queryKey: ["ride", id] });
+    }
+  });
+  const cancel = useMutation({
+    mutationFn: () => api("rider").cancelRide(id!),
+    onSuccess: () => {
+      setConfirm(false);
+      void qc.invalidateQueries({ queryKey: ["ride", id] });
+      void qc.invalidateQueries({ queryKey: ["rides"] });
+    },
+    onError: (e) => {
+      setConfirm(false);
+      toast.show({ title: "Could not cancel", body: isApiError(e, "ILLEGAL_TRANSITION") ? "The trip has already started or ended." : errorMessage(e), tone: "danger" });
+      void qc.invalidateQueries({ queryKey: ["ride", id] });
+    },
+  });
+
+  if (q.isPending) {
+    return (
+      <RiderShell title="Your ride" back="/ride/trips">
+        <LoadingRegion label="Loading your ride" className="space-y-3">
+          <Skeleton className="h-24 w-full rounded-xl" />
+          <Skeleton className="h-64 w-full rounded-xl" />
+        </LoadingRegion>
+      </RiderShell>
+    );
+  }
+  if (q.isError) {
+    return (
+      <RiderShell title="Your ride" back="/ride/trips">
+        <ErrorState
+          title={isApiError(q.error, "NOT_FOUND") ? "Ride not found" : "Could not load your ride"}
+          message={errorMessage(q.error)}
+          onRetry={isApiError(q.error, "NOT_FOUND") ? undefined : () => void q.refetch()}
+          retrying={q.isFetching}
+        />
+      </RiderShell>
+    );
+  }
+  const t = q.data;
+  const head = tripHeadline(t);
+  const label = TRIP_LABEL[t.state];
+  const feeApplies = FEE_CANCEL_STATES.has(t.state);
+  const canCancel = ["REQUESTED", "SEARCHING", "MATCHED", "ARRIVED"].includes(t.state);
+  const done = isTripTerminal(t.state);
+
+  return (
+    <RiderShell title="Your ride" back="/ride/trips" wide>
+      <div className="grid gap-4 lg:grid-cols-[1fr_24rem]">
+        <div className="order-2 lg:order-1">
+          <TripMap t={t} />
+        </div>
+        <div className="order-1 space-y-3 lg:order-2">
+          <Card className="p-4" aria-live="polite">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <p className="text-caption text-ink-muted">
+                  {PRODUCT_LABEL[t.product]} . {shortId(t.id)}
+                </p>
+                <h1 className="text-title text-ink">{head.title}</h1>
+              </div>
+              <Badge tone={label.tone} dot>
+                {label.label}
+              </Badge>
+            </div>
+            <p className="mt-1 text-body text-ink-muted">{head.body}</p>
+            {t.state === "SEARCHING" && (
+              <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-accent-100" aria-hidden="true">
+                <div className="h-full w-full animate-pulse rounded-full bg-accent-500" />
+              </div>
+            )}
+          </Card>
+
+          {t.driverName && DRIVER_TRIP_STATES.has(t.state) && (
+            <Card className="flex items-center gap-3 p-4" role="region" aria-label="Your driver">
+              <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-accent-50 text-accent-700">
+                <CircleUserRound className="h-6 w-6" aria-hidden="true" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="text-label font-semibold text-ink">{t.driverName}</p>
+                {t.vehicle && (
+                  <p className="truncate text-caption text-ink-muted">
+                    <Car className="mr-1 inline h-3.5 w-3.5" aria-hidden="true" />
+                    {t.vehicle.colour} {t.vehicle.model}
+                  </p>
+                )}
+                {t.driverOnline === false && (
+                  <p className="mt-1 flex items-center gap-1 text-caption text-amber-900">
+                    <WifiOff className="h-3.5 w-3.5" aria-hidden="true" /> Driver's connection dropped. Their position will update when they are back.
+                  </p>
+                )}
+              </div>
+              {t.vehicle && <span className="rounded-md border-2 border-ink px-2 py-1 font-mono text-label font-bold tracking-wider text-ink">{t.vehicle.plate}</span>}
+            </Card>
+          )}
+
+          <Card className="p-4">
+            <ol className="space-y-2 text-label">
+              <li className="flex gap-2">
+                <span className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full bg-green-600" aria-hidden="true" />
+                <span>
+                  <span className="text-ink-muted">Pickup: </span>
+                  {t.pickup.label}
+                </span>
+              </li>
+              <li className="flex gap-2">
+                <span className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full bg-accent-700" aria-hidden="true" />
+                <span>
+                  <span className="text-ink-muted">Drop-off: </span>
+                  {t.dropoff.label}
+                </span>
+              </li>
+            </ol>
+            {!done && (
+              <p className="mt-3 text-caption text-ink-muted">
+                Estimated <Price value={t.quotedFare} />, at most <Price value={t.quotedUpper} /> (held on your card, not charged yet).
+              </p>
+            )}
+          </Card>
+
+          {(t.state === "COMPLETED" || (t.state === "CANCELLED" && t.cancelFee > 0)) && <Receipt t={t} />}
+          {t.state === "COMPLETED" && (
+            <Card className="p-4">
+              <RatingPicker trip={t} />
+            </Card>
+          )}
+
+          <Card className="p-4">
+            <Timeline steps={steps(t)} label="Ride progress" />
+          </Card>
+
+          <div className="flex flex-col gap-2">
+            {canCancel && (
+              <Button variant="outline" onClick={() => setConfirm(true)}>
+                Cancel ride
+              </Button>
+            )}
+            {done && (
+              <Link to="/ride" className={buttonClasses("primary", "lg")}>
+                Book another ride
+              </Link>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <Dialog
+        open={confirm}
+        onOpenChange={setConfirm}
+        title="Cancel this ride?"
+        description={
+          feeApplies ? (
+            <>
+              Your driver is already on the way, so a cancellation fee of <Price value={FARE_RULES[t.product].cancelFee} /> applies.
+            </>
+          ) : (
+            "No driver has been assigned yet, so nothing is charged."
+          )
+        }
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setConfirm(false)}>
+              Keep the ride
+            </Button>
+            <Button variant="danger" loading={cancel.isPending} onClick={() => cancel.mutate()}>
+              Cancel ride
+            </Button>
+          </>
+        }
+      />
+    </RiderShell>
+  );
+}

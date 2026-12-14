@@ -86,6 +86,7 @@ interface OrderRow {
   currency: "INR";
   dropoff: Order["dropoff"];
   prep_minutes: number | null;
+  courier_id: string | null;
   courier_name: string | null;
   close_reason: Order["closeReason"];
   idempotency_key: string;
@@ -117,6 +118,7 @@ const toOrder = (r: OrderRow): Order => ({
   currency: r.currency,
   dropoff: r.dropoff,
   prepMinutes: r.prep_minutes,
+  courierId: r.courier_id,
   courierName: r.courier_name,
   closeReason: r.close_reason,
   idempotencyKey: r.idempotency_key,
@@ -131,6 +133,7 @@ const PATCH_COLUMNS: Record<keyof OrderPatch, [string, (v: unknown) => unknown]>
   paymentState: ["payment_state", (v) => v],
   paymentId: ["payment_id", (v) => v],
   prepMinutes: ["prep_minutes", (v) => v],
+  courierId: ["courier_id", (v) => v],
   courierName: ["courier_name", (v) => v],
   closeReason: ["close_reason", (v) => v],
   readyBy: ["ready_by", (v) => date(v as number | null)],
@@ -218,14 +221,14 @@ export class PgFoodStore implements FoodStore {
       const ins = await c.query<OrderRow>(
         `INSERT INTO food.orders (id, city_id, eater_id, restaurant_id, restaurant_name, state, version, payment_state, payment_id,
            payment_method, items_json, subtotal, delivery_fee, busy_fee, total, currency, dropoff, prep_minutes, courier_name,
-           close_reason, idempotency_key, placed_at, updated_at, ready_by, delivered_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+           close_reason, idempotency_key, placed_at, updated_at, ready_by, delivered_at, courier_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
          ON CONFLICT (eater_id, idempotency_key) DO NOTHING RETURNING *`,
         [
           o.id, o.cityId, o.eaterId, o.restaurantId, o.restaurantName, o.state, o.version, o.paymentState, o.paymentId,
           o.paymentMethod, JSON.stringify(o.lines), o.subtotal, o.deliveryFee, o.busyFee, o.total, o.currency,
           JSON.stringify(o.dropoff), o.prepMinutes, o.courierName, o.closeReason, o.idempotencyKey, new Date(o.placedAt),
-          new Date(o.updatedAt), date(o.readyBy), date(o.deliveredAt),
+          new Date(o.updatedAt), date(o.readyBy), date(o.deliveredAt), o.courierId,
         ],
       );
       if (ins.rows[0]) {
@@ -294,10 +297,26 @@ export class PgFoodStore implements FoodStore {
     return r.rows[0] ? toOrder(r.rows[0]) : null;
   }
 
+  async assignCourier(id: string, courierId: string, courierName: string, at: number) {
+    const r = await this.pool.query<OrderRow>(
+      `UPDATE food.orders SET courier_id = $2, courier_name = $3, version = version + 1, updated_at = $4
+       WHERE id = $1 AND courier_id IS NULL AND state IN ('ACCEPTED', 'PREPARING', 'READY') RETURNING *`,
+      [id, courierId, courierName, new Date(at)],
+    );
+    if (r.rows[0]) return toOrder(r.rows[0]);
+    const cur = await this.getOrder(id);
+    return cur && cur.courierId === courierId ? cur : null;
+  }
+
+  async listOrdersByCourier(courierId: string, limit: number) {
+    const r = await this.pool.query<OrderRow>("SELECT * FROM food.orders WHERE courier_id = $1 ORDER BY placed_at DESC, id DESC LIMIT $2", [courierId, limit]);
+    return r.rows.map(toOrder);
+  }
+
   async listWorkCandidates(limit: number) {
     const r = await this.pool.query<OrderRow>(
       `SELECT * FROM food.orders
-       WHERE state IN ('PLACED', 'AUTHORISED', 'READY', 'PICKED_UP') OR payment_state = 'AUTHORISED'
+       WHERE state IN ('PLACED', 'AUTHORISED', 'ACCEPTED', 'PREPARING', 'READY', 'PICKED_UP') OR payment_state = 'AUTHORISED'
        ORDER BY updated_at LIMIT $1`,
       [limit],
     );

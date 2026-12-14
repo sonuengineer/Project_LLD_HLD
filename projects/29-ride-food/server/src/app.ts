@@ -11,14 +11,21 @@ import { requestId } from "./platform/request-id.js";
 import "./platform/express-types.js";
 import { identityRoutes, type IdentityService } from "./modules/identity/index.js";
 import { foodRoutes, type FoodService } from "./modules/food/index.js";
+import { geoRoutes } from "./modules/geo/index.js";
+import { pricingRoutes, type PricingService } from "./modules/pricing/index.js";
+import { dispatchRoutes, type DispatchService } from "./modules/dispatch/index.js";
+import { rideRoutes, type RideService } from "./modules/rides/index.js";
 
 export interface AppDeps {
   identity: IdentityService;
   food: FoodService;
+  pricing: PricingService;
+  dispatch: DispatchService;
+  rides: RideService;
   idempotency: IdempotencyStore;
   clock: Clock;
   log: Logger;
-  /** Built apps/food-web to serve (local run and the Playwright run). In production Caddy serves it. */
+  /** A built web app (apps/food-web or apps/ride-web) to serve: local run and the Playwright run. In production Caddy serves them. */
   staticDir?: string;
 }
 
@@ -26,7 +33,10 @@ const CSP = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data:",
+  "img-src 'self' data: blob:",
+  // MapLibre runs its tile worker from a blob URL
+  "worker-src 'self' blob:",
+  "child-src 'self' blob:",
   "font-src 'self'",
   "connect-src 'self'",
   "frame-ancestors 'none'",
@@ -47,7 +57,12 @@ export function createApp(deps: AppDeps): Express {
     res.json({ ok: true });
   });
   api.use(identityRoutes(deps.identity, (id) => deps.food.restaurantExists(id)));
-  api.use(foodRoutes(deps.food, idempotent(deps.idempotency, deps.clock, deps.log)));
+  const guard = idempotent(deps.idempotency, deps.clock, deps.log);
+  api.use(geoRoutes());
+  api.use(pricingRoutes(deps.pricing));
+  api.use(foodRoutes(deps.food, guard));
+  api.use(dispatchRoutes(deps.dispatch, guard));
+  api.use(rideRoutes(deps.rides, guard));
   api.use((_req, _res, next) => next(new ApiError(404, "NOT_FOUND", "No such endpoint")));
   api.use(errorHandler(deps.log));
   app.use("/api/v1", (_req, res, next) => {

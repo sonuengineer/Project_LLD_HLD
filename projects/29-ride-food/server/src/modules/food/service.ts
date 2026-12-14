@@ -3,14 +3,17 @@
 // caller gets always reflects the state that actually won.
 import { randomUUID } from "node:crypto";
 import {
+  DISPATCH,
   KITCHEN_VISIBLE_STATES,
   applyOrderEvent,
   deliveryEta,
   deliveryFeeFor,
   distanceMetres,
-  pick,
   priceCart,
   type AccountView,
+  type CourierHome,
+  type CourierJobView,
+  type RouteView,
   type CartError,
   type City,
   type Clock,
@@ -32,12 +35,14 @@ import {
   type RestaurantCard,
   type RestaurantDetail,
 } from "@mirvo/core";
-import { getCity, getPlace, listCities } from "../geo/index.js";
+import { getCity, getPlace, listCities, routeBetween } from "../geo/index.js";
+import type { DispatchService, Job, JobOwner, Worker } from "../dispatch/index.js";
+import type { PricingService } from "../pricing/index.js";
+import { topics } from "../../platform/bus.js";
 import { ApiError, badRequest, conflict, notFound } from "../../platform/errors.js";
-import type { FoodStore, OrderPatch } from "./store.js";
+import { COURIER_STATES, type FoodStore, type OrderPatch } from "./store.js";
 
-const COURIER_FIRST = ["Asha", "Ravi", "Meera", "Kabir", "Nisha", "Arjun", "Tara", "Dev", "Isha", "Rohan", "Lina", "Omar"];
-const COURIER_INITIAL = ["A", "B", "D", "K", "M", "N", "P", "R", "S", "T"];
+const COURIER_ACTIVE: readonly Order["state"][] = ["ACCEPTED", "PREPARING", "READY", "PICKED_UP"];
 
 const KITCHEN_WINDOW_MS = 24 * 60 * 60 * 1000;
 
@@ -58,14 +63,21 @@ function cartErrorToApi(e: CartError): ApiError {
   }
 }
 
-export class FoodService {
+export class FoodService implements JobOwner {
+  /** Orders whose delivery job this process already created (saves the workflow a store round trip per tick). */
+  private readonly jobsEnsured = new Set<string>();
+
   constructor(
     private readonly store: FoodStore,
     private readonly clock: Clock,
     private readonly rand: Rand,
     private readonly acceptTimeoutMs: number,
+    private readonly dispatch: DispatchService,
+    private readonly pricing: PricingService,
     private readonly newId: () => string = randomUUID,
-  ) {}
+  ) {
+    void this.rand;
+  }
 
   // ---- catalogue -------------------------------------------------------------------------------------------
 
@@ -123,7 +135,9 @@ export class FoodService {
     if (!restaurant || !menu) throw notFound("Restaurant");
     const place = this.place(body.placeId, restaurant.cityId);
     const q = this.quote(restaurant, place);
-    const result = priceCart(menu, { items: body.items }, { deliveryFee: q.fee, busyFee: 0 });
+    // busy fee: the courier market's surge at the restaurant (0 at 1.0x)
+    const busyFee = this.pricing.busyFee(restaurant.cityId, restaurant.lat, restaurant.lng);
+    const result = priceCart(menu, { items: body.items }, { deliveryFee: q.fee, busyFee });
     if (!result.ok) throw cartErrorToApi(result.error);
     return { cart: result.cart, restaurant, place };
   }
@@ -156,6 +170,7 @@ export class FoodService {
       currency: "INR",
       dropoff: { placeId: place.id, label: place.label, district: place.district, lat: place.lat, lng: place.lng },
       prepMinutes: null,
+      courierId: null,
       courierName: null,
       closeReason: null,
       idempotencyKey,
@@ -164,13 +179,19 @@ export class FoodService {
       readyBy: null,
       deliveredAt: null,
     };
-    return this.store.insertOrder(order);
+    const res = await this.store.insertOrder(order);
+    if (res.created) this.pricing.recordDemand("delivery", restaurant.cityId, restaurant.lat, restaurant.lng);
+    return res;
   }
 
   async eaterOrder(eater: AccountView, id: string): Promise<OrderWithEvents> {
     const o = await this.store.getOrder(id);
     if (!o || o.eaterId !== eater.id) throw notFound("Order");
-    return { ...o, events: await this.store.listOrderEvents(id) };
+    return { ...o, events: await this.store.listOrderEvents(id), courierPosition: this.courierPosition(o) };
+  }
+
+  private courierPosition(o: Order) {
+    return o.courierId && COURIER_ACTIVE.includes(o.state) ? this.dispatch.fleet.position(o.courierId) : null;
   }
 
   async eaterOrders(eater: AccountView): Promise<Order[]> {
@@ -201,11 +222,12 @@ export class FoodService {
   }
 
   async kitchenAccept(account: AccountView, id: string, prepMinutes: number): Promise<Order> {
-    return this.act(id, "KITCHEN_ACCEPT", "kitchen", this.ownsKitchenOrder(account), () => ({
+    const o = await this.act(id, "KITCHEN_ACCEPT", "kitchen", this.ownsKitchenOrder(account), () => ({
       prepMinutes,
       readyBy: this.clock.now() + prepMinutes * 60_000,
-      courierName: `${pick(this.rand, COURIER_FIRST)} ${pick(this.rand, COURIER_INITIAL)}.`,
     }));
+    await this.ensureDeliveryJob(o);
+    return o;
   }
 
   async kitchenReject(account: AccountView, id: string, reason: RejectReason): Promise<Order> {
@@ -217,7 +239,10 @@ export class FoodService {
   }
 
   async kitchenMarkReady(account: AccountView, id: string): Promise<Order> {
-    return this.act(id, "MARK_READY", "kitchen", this.ownsKitchenOrder(account));
+    const o = await this.act(id, "MARK_READY", "kitchen", this.ownsKitchenOrder(account));
+    // food ready earlier than promised: look for a courier now instead of at readyBy - lead time
+    if (o.courierId === null) await this.dispatch.releaseJob(o.id);
+    return o;
   }
 
   async kitchenMenu(account: AccountView): Promise<RestaurantDetail> {
@@ -238,6 +263,118 @@ export class FoodService {
     const updated = await this.store.setRestaurantOpen(r.id, isOpen);
     if (!updated) throw notFound("Restaurant");
     return updated;
+  }
+
+  // ---- realtime access ---------------------------------------------------------------------------------------
+
+  /** May this account follow the order's live updates (its eater, its courier, its kitchen)? */
+  async canFollow(account: AccountView, id: string): Promise<boolean> {
+    const o = await this.store.getOrder(id);
+    if (!o) return false;
+    if (account.role === "eater") return o.eaterId === account.id;
+    if (account.role === "courier") return o.courierId === account.id;
+    if (account.role === "restaurant") return account.restaurantId === o.restaurantId;
+    return false;
+  }
+
+  // ---- courier ----------------------------------------------------------------------------------------------
+
+  private async courierView(o: Order): Promise<CourierJobView> {
+    const r = await this.store.getRestaurant(o.restaurantId);
+    return { order: o, restaurant: { id: o.restaurantId, name: o.restaurantName, lat: r?.lat ?? 0, lng: r?.lng ?? 0 } };
+  }
+
+  async courierHome(courier: AccountView): Promise<CourierHome> {
+    const { worker, offer } = await this.dispatch.home(courier);
+    const current = (await this.store.listOrdersByCourier(courier.id, 20)).find((o) => COURIER_ACTIVE.includes(o.state));
+    const earnings = await this.dispatch.earnings(courier);
+    return { worker, offer, job: current ? await this.courierView(current) : null, earnings: { today: earnings.today, count: earnings.count } };
+  }
+
+  async courierOrders(courier: AccountView): Promise<Order[]> {
+    return this.store.listOrdersByCourier(courier.id, 50);
+  }
+
+  async courierOrder(courier: AccountView, id: string): Promise<CourierJobView> {
+    const o = await this.store.getOrder(id);
+    if (!o || o.courierId !== courier.id) throw notFound("Delivery");
+    return this.courierView(o);
+  }
+
+  /** The road route for the courier's current leg: to the restaurant until picked up, then to the customer. */
+  async courierRoute(courier: AccountView, id: string): Promise<RouteView> {
+    const { order: o, restaurant } = await this.courierOrder(courier, id);
+    const pos = this.dispatch.fleet.position(courier.id);
+    const to = o.state === "PICKED_UP" ? o.dropoff : restaurant;
+    const from = pos ?? restaurant;
+    const r = routeBetween(o.cityId, from, to);
+    if (!r) throw notFound("Route");
+    return r;
+  }
+
+  async courierPickUp(courier: AccountView, id: string): Promise<Order> {
+    const o = await this.store.getOrder(id);
+    if (o && o.courierId === courier.id && (o.state === "ACCEPTED" || o.state === "PREPARING")) {
+      throw conflict("NOT_READY", "The kitchen has not marked this order ready yet", { state: o.state });
+    }
+    return this.act(id, "PICK_UP", "courier", (x) => x.courierId === courier.id);
+  }
+
+  async courierDeliver(courier: AccountView, id: string): Promise<Order> {
+    const cur = await this.store.getOrder(id);
+    // A repeat (the first call's job / earning step failed after the order moved) finishes the side effects only.
+    const o =
+      cur && cur.courierId === courier.id && cur.state === "DELIVERED"
+        ? cur
+        : await this.act(id, "DELIVER", "courier", (x) => x.courierId === courier.id, () => ({ deliveredAt: this.clock.now() }));
+    await this.dispatch.completeJob(o.id, courier.id);
+    await this.dispatch.recordEarning(courier.id, o.cityId, {
+      ownerKind: "order",
+      ownerId: o.id,
+      title: `Delivery from ${o.restaurantName}`,
+      amount: o.deliveryFee + o.busyFee,
+      createdAt: this.clock.now(),
+    });
+    return o;
+  }
+
+  /** The dispatch job for an accepted order without a courier (idempotent: the job id is the order id). */
+  async ensureDeliveryJob(o: Order): Promise<void> {
+    if (!COURIER_STATES.includes(o.state) || o.courierId !== null || this.jobsEnsured.has(o.id)) return;
+    const r = await this.store.getRestaurant(o.restaurantId);
+    if (!r) return;
+    await this.dispatch.createJob({
+      id: o.id,
+      kind: "delivery",
+      cityId: o.cityId,
+      pickup: { lat: r.lat, lng: r.lng, label: r.name, placeId: null },
+      dropoff: { lat: o.dropoff.lat, lng: o.dropoff.lng, label: o.dropoff.label, placeId: o.dropoff.placeId },
+      payout: o.deliveryFee + o.busyFee,
+      title: `Delivery from ${o.restaurantName}`,
+      // assignment timed to the kitchen: start looking a little before the food is ready
+      notBefore: o.readyBy === null ? this.clock.now() : o.readyBy - DISPATCH.courierLeadMs,
+      giveUpAfterMs: null,
+    });
+    this.jobsEnsured.add(o.id);
+  }
+
+  // ---- JobOwner (called by dispatch) -------------------------------------------------------------------------
+
+  topic(job: Job): string {
+    return topics.order(job.id);
+  }
+
+  async onAssigned(job: Job, worker: Worker): Promise<"ok" | "gone"> {
+    const o = await this.store.assignCourier(job.id, worker.accountId, worker.displayName, this.clock.now());
+    this.jobsEnsured.delete(job.id);
+    if (o) return "ok";
+    // A replay of the same assignment (reconcile after a crash) is still "ok".
+    const cur = await this.store.getOrder(job.id);
+    return cur && cur.courierId === worker.accountId ? "ok" : "gone";
+  }
+
+  async onNoWorkers(): Promise<void> {
+    // deliveries keep looking in stage 2 (the "delayed, then cancel and refund" path arrives with the sagas in stage 3)
   }
 
   // ---- the one way to move an order --------------------------------------------------------------------------

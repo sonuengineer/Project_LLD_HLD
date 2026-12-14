@@ -7,9 +7,9 @@ import type { Order, PaymentMethod, RejectReason } from "./order.js";
 
 export const ROLES = ["eater", "restaurant", "rider", "driver", "courier", "ops"] as const;
 export type Role = (typeof ROLES)[number];
-/** Roles a guest can become in stage 1 (rider / driver / courier arrive in stage 2, ops in stage 4). */
-export const GUEST_ROLES_STAGE1 = ["eater", "restaurant"] as const;
-export type GuestRole = (typeof GUEST_ROLES_STAGE1)[number];
+/** Roles a guest can become (ops arrives with the ops console in stage 4). */
+export const GUEST_ROLES = ["eater", "restaurant", "rider", "driver", "courier"] as const;
+export type GuestRole = (typeof GUEST_ROLES)[number];
 
 export interface AccountView {
   id: string;

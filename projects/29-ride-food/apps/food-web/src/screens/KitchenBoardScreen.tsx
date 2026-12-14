@@ -9,6 +9,8 @@ import { api } from "../lib/api";
 import { errorMessage, isApiError } from "../lib/errors";
 import { countdown, minutesAgo, shortId, STATUS_LABEL } from "../lib/format";
 import { useMediaQuery, useNow } from "../lib/hooks";
+import { pollMs, useConnection, useTopic } from "../lib/live";
+import { getSession } from "../lib/session";
 
 const COLUMNS = [
   { key: "new", title: "New", states: ["AUTHORISED"], empty: "No new orders" },
@@ -96,7 +98,10 @@ function OrderCard({
           </Button>
         </>
       )}
-      {o.state === "READY" && <p className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-caption text-ink">Waiting for courier {o.courierName ?? ""}</p>}
+      {o.state === "READY" && (
+        <p className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-caption text-ink">{o.courierName ? `Waiting for courier ${o.courierName}` : "Finding a courier"}</p>
+      )}
+      {(o.state === "ACCEPTED" || o.state === "PREPARING") && o.courierName && <p className="mt-2 text-caption text-ink-muted">Courier: {o.courierName}</p>}
     </Card>
   );
 }
@@ -114,7 +119,10 @@ export function KitchenBoardScreen() {
   const [announce, setAnnounce] = useState("");
   const firstSeen = useRef<Map<string, number> | null>(null);
 
-  const q = useQuery({ queryKey: ["kitchen-board"], queryFn: () => api("restaurant").kitchenBoard(), refetchInterval: 3000 });
+  const status = useConnection("restaurant");
+  const q = useQuery({ queryKey: ["kitchen-board"], queryFn: () => api("restaurant").kitchenBoard(), refetchInterval: pollMs(status, 3000) });
+  const rid = getSession("restaurant")?.account.restaurantId ?? null;
+  useTopic("restaurant", rid ? `kitchen:${rid}` : null, () => void qc.invalidateQueries({ queryKey: ["kitchen-board"] }));
 
   // New-order highlight: ids that appear after the first load are highlighted for a while and announced.
   useEffect(() => {

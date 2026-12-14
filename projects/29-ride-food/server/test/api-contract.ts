@@ -1,4 +1,4 @@
-// The HTTP contract of the stage-1 API, written once and run against BOTH adapters: in memory (unit suite) and
+// The HTTP contract of the food API (stage 1, with stage 2's real couriers), written once and run against BOTH adapters: in memory (unit suite) and
 // Postgres (integration suite). If the two adapters ever disagree on semantics, one of the two runs fails.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ManualClock } from "@mirvo/core";
@@ -7,7 +7,7 @@ import type { FakePayments } from "../src/modules/payments/index.js";
 import { CART, CART_SUBTOTAL, PLACE, R1, R2, guest, key, startHttp, type Http } from "./helpers.js";
 
 export const T0 = Date.UTC(2026, 11, 14, 12, 0, 0);
-export const TIMINGS = { kitchenTimeoutMs: 90_000, pickupDelayMs: 20_000, deliveryDelayMs: 30_000 };
+export const TIMINGS = { kitchenTimeoutMs: 90_000 };
 
 export interface ContractEnv {
   system: System;
@@ -252,9 +252,32 @@ export function defineApiContract(label: string, setup: () => Promise<ContractEn
 
     // ---- the full life cycle ------------------------------------------------------------------------------
 
-    it("eater -> payment -> kitchen -> courier stub -> delivered and captured", async () => {
+    it("food marked ready before its time is offered to a courier at once", async () => {
       const eater = await guest(h, "eater");
       const kitchen = await guest(h, "restaurant", R1);
+      const courier = await guest(h, "courier");
+      const restaurant = (await env.system.foodStore.getRestaurant(R1))!;
+      await h.req("POST", "/work/online", { token: courier.token, body: { cityId: "harbourline", position: { lat: restaurant.lat, lng: restaurant.lng } } });
+      const id = (await place(eater.token)).json.id as string;
+      await tick();
+      await h.req("POST", `/kitchen/orders/${id}/accept`, { token: kitchen.token, body: { prepMinutes: 30 } });
+      await env.system.dispatcher.tick();
+      expect((await h.req("GET", "/courier/home", { token: courier.token })).json.offer).toBeNull();
+      await h.req("POST", `/kitchen/orders/${id}/start`, { token: kitchen.token, body: {} });
+      await h.req("POST", `/kitchen/orders/${id}/ready`, { token: kitchen.token, body: {} });
+      await env.system.dispatcher.tick();
+      expect((await h.req("GET", "/courier/home", { token: courier.token })).json.offer).toMatchObject({ jobKind: "delivery", jobId: id });
+    });
+
+
+    it("eater -> payment -> kitchen -> dispatched courier -> delivered and captured", async () => {
+      const eater = await guest(h, "eater");
+      const kitchen = await guest(h, "restaurant", R1);
+      const courier = await guest(h, "courier");
+      const restaurant = (await env.system.foodStore.getRestaurant(R1))!;
+      const online = await h.req("POST", "/work/online", { token: courier.token, body: { cityId: "harbourline", position: { lat: restaurant.lat, lng: restaurant.lng } } });
+      expect(online.status).toBe(200);
+      expect(online.json).toMatchObject({ kind: "courier", state: "IDLE", online: true });
       const placed = await place(eater.token);
       const id = placed.json.id as string;
 
@@ -264,7 +287,7 @@ export function defineApiContract(label: string, setup: () => Promise<ContractEn
 
       await tick();
       let o = (await h.req("GET", `/orders/${id}`, { token: eater.token })).json;
-      expect(o).toMatchObject({ state: "AUTHORISED", paymentState: "AUTHORISED" });
+      expect(o).toMatchObject({ state: "AUTHORISED", paymentState: "AUTHORISED", courierId: null, courierPosition: null });
       expect(o.paymentId).toMatch(/^pay_/);
 
       const board = (await h.req("GET", "/kitchen/board", { token: kitchen.token })).json;
@@ -275,21 +298,47 @@ export function defineApiContract(label: string, setup: () => Promise<ContractEn
       expect((await h.req("POST", `/kitchen/orders/${id}/ready`, { token: kitchen.token, body: {} })).json.error.code).toBe("ILLEGAL_TRANSITION");
       expect((await h.req("POST", `/kitchen/orders/${id}/accept`, { token: kitchen.token, body: { prepMinutes: 2 } })).status).toBe(400);
       const accepted = await h.req("POST", `/kitchen/orders/${id}/accept`, { token: kitchen.token, body: { prepMinutes: 15 } });
-      expect(accepted.json).toMatchObject({ state: "ACCEPTED", prepMinutes: 15, readyBy: env.clock.now() + 15 * 60_000 });
-      expect(accepted.json.courierName).toMatch(/^[A-Z][a-z]+ [A-Z]\.$/);
+      expect(accepted.json).toMatchObject({ state: "ACCEPTED", prepMinutes: 15, readyBy: env.clock.now() + 15 * 60_000, courierId: null, courierName: null });
+
+      // dispatch waits until 5 minutes before the food is ready
+      await env.system.dispatcher.tick();
+      expect((await h.req("GET", "/courier/home", { token: courier.token })).json.offer).toBeNull();
+      env.clock.advance(10 * 60_000);
+      env.system.fleet.touch(courier.id, env.clock.now()); // the courier's app is still connected
+      await env.system.dispatcher.tick();
+      const home = (await h.req("GET", "/courier/home", { token: courier.token })).json;
+      expect(home.offer).toMatchObject({ jobKind: "delivery", jobId: id, state: "OFFERED", payout: o.deliveryFee + o.busyFee });
+      // another courier cannot take someone else's offer
+      const other = await guest(h, "courier");
+      expect((await h.req("POST", `/offers/${home.offer.id}/accept`, { token: other.token, headers: { "Idempotency-Key": key() } })).status).toBe(404);
+      const acc = await h.req("POST", `/offers/${home.offer.id}/accept`, { token: courier.token, headers: { "Idempotency-Key": key() } });
+      expect(acc.status).toBe(200);
+      o = (await h.req("GET", `/orders/${id}`, { token: eater.token })).json;
+      expect(o.courierId).toBe(courier.id);
+      expect(o.courierName).toBe(home.worker.displayName);
+      expect(o.courierPosition).toMatchObject({ lat: restaurant.lat, lng: restaurant.lng });
+
+      const toKitchen = (await h.req("GET", `/courier/orders/${id}/route`, { token: courier.token })).json;
+      expect(toKitchen.coords.at(-1)).toEqual([restaurant.lng, restaurant.lat]);
+      expect((await h.req("GET", `/courier/orders/${id}/route`, { token: other.token })).status).toBe(404);
+      // the courier cannot collect food that is not ready
+      const early = await h.req("POST", `/courier/orders/${id}/pickup`, { token: courier.token, body: {} });
+      expect(early.status).toBe(409);
+      expect(early.json.error.code).toBe("NOT_READY");
       expect((await h.req("POST", `/kitchen/orders/${id}/start`, { token: kitchen.token, body: {} })).json.state).toBe("PREPARING");
       expect((await h.req("POST", `/kitchen/orders/${id}/ready`, { token: kitchen.token, body: {} })).json.state).toBe("READY");
-
-      env.clock.advance(TIMINGS.pickupDelayMs - 1);
-      await tick();
-      expect((await h.req("GET", `/orders/${id}`, { token: eater.token })).json.state).toBe("READY");
-      env.clock.advance(1);
-      await tick();
-      expect((await h.req("GET", `/orders/${id}`, { token: eater.token })).json.state).toBe("PICKED_UP");
-      env.clock.advance(TIMINGS.deliveryDelayMs);
+      expect((await h.req("POST", `/courier/orders/${id}/pickup`, { token: other.token, body: {} })).status).toBe(404);
+      expect((await h.req("POST", `/courier/orders/${id}/pickup`, { token: courier.token, body: {} })).json.state).toBe("PICKED_UP");
+      expect((await h.req("GET", `/courier/orders/${id}`, { token: courier.token })).json.restaurant).toMatchObject({ id: R1, lat: restaurant.lat });
+      const toEater = (await h.req("GET", `/courier/orders/${id}/route`, { token: courier.token })).json;
+      expect(toEater.coords.at(-1)).toEqual([o.dropoff.lng, o.dropoff.lat]);
+      const delivered = await h.req("POST", `/courier/orders/${id}/deliver`, { token: courier.token, body: {} });
+      expect(delivered.json).toMatchObject({ state: "DELIVERED", deliveredAt: env.clock.now() });
+      // a repeat finishes nothing twice
+      expect((await h.req("POST", `/courier/orders/${id}/deliver`, { token: courier.token, body: {} })).json.state).toBe("DELIVERED");
       await tick();
       o = (await h.req("GET", `/orders/${id}`, { token: eater.token })).json;
-      expect(o).toMatchObject({ state: "DELIVERED", paymentState: "CAPTURED", deliveredAt: env.clock.now() });
+      expect(o).toMatchObject({ state: "DELIVERED", paymentState: "CAPTURED", courierPosition: null });
       expect(o.events.map((e: { to: string; actor: string }) => `${e.to}:${e.actor}`)).toEqual([
         "PLACED:eater",
         "AUTHORISED:system",
@@ -299,8 +348,14 @@ export function defineApiContract(label: string, setup: () => Promise<ContractEn
         "PICKED_UP:courier",
         "DELIVERED:courier",
       ]);
-      expect(env.payments.byReference(id)).toMatchObject({ state: "CAPTURED", amount: o.total, captures: 1 });
+      expect(env.payments.byReference(id)).toMatchObject({ state: "CAPTURED", amount: o.total, capturedAmount: o.total, captures: 1 });
       expect((await h.req("GET", "/orders", { token: eater.token })).json.items[0].state).toBe("DELIVERED");
+
+      // the courier is free again and was paid once
+      const after = (await h.req("GET", "/courier/home", { token: courier.token })).json;
+      expect(after).toMatchObject({ job: null, offer: null, worker: { state: "IDLE" }, earnings: { count: 1, today: o.deliveryFee + o.busyFee } });
+      expect((await h.req("GET", "/courier/orders", { token: courier.token })).json.items.map((x: { id: string }) => x.id)).toEqual([id]);
+      expect((await h.req("GET", "/work/earnings", { token: courier.token })).json).toMatchObject({ count: 1, total: o.deliveryFee + o.busyFee });
     });
 
     it("orders are private: another eater or another kitchen gets 404", async () => {

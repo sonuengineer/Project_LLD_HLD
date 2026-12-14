@@ -20,7 +20,7 @@ describe("module boundaries", () => {
   const all = files(SRC);
 
   it("finds the modules", () => {
-    expect(new Set(all.map(moduleOf).filter(Boolean))).toEqual(new Set(["food", "geo", "identity", "payments"]));
+    expect(new Set(all.map(moduleOf).filter(Boolean))).toEqual(new Set(["dispatch", "food", "geo", "identity", "payments", "pricing", "realtime", "rides"]));
   });
 
   it("cross-module imports go through the target module's index.ts only", () => {

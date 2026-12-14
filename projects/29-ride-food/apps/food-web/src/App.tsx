@@ -1,5 +1,6 @@
 import { Route, Routes } from "react-router-dom";
-import { RequireEater, RequireKitchen } from "./components/RequireSession";
+import { RequireCourier, RequireEater, RequireKitchen } from "./components/RequireSession";
+import { CourierEarningsScreen, CourierHistoryScreen, CourierHomeScreen, CourierStartScreen } from "./screens/courier/CourierScreens";
 import { AddressScreen } from "./screens/AddressScreen";
 import { CartScreen } from "./screens/CartScreen";
 import { CheckoutScreen } from "./screens/CheckoutScreen";
@@ -16,6 +17,7 @@ import { RestaurantScreen } from "./screens/RestaurantScreen";
 
 const eater = (el: JSX.Element) => <RequireEater>{el}</RequireEater>;
 const kitchen = (el: JSX.Element) => <RequireKitchen>{el}</RequireKitchen>;
+const courier = (el: JSX.Element) => <RequireCourier>{el}</RequireCourier>;
 
 export function App() {
   return (
@@ -32,6 +34,10 @@ export function App() {
       <Route path="/kitchen/start" element={<KitchenStartScreen />} />
       <Route path="/kitchen" element={kitchen(<KitchenBoardScreen />)} />
       <Route path="/kitchen/menu" element={kitchen(<KitchenMenuScreen />)} />
+      <Route path="/courier/start" element={<CourierStartScreen />} />
+      <Route path="/courier" element={courier(<CourierHomeScreen />)} />
+      <Route path="/courier/history" element={courier(<CourierHistoryScreen />)} />
+      <Route path="/courier/earnings" element={courier(<CourierEarningsScreen />)} />
       <Route path="*" element={<NotFound />} />
     </Routes>
   );

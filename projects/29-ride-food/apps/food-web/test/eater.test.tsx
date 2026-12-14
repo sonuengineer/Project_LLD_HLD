@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { formatMinor } from "@mirvo/core";
 import { api } from "../src/lib/api";
 import { getSession } from "../src/lib/session";
-import { asEater, asKitchen, currentPath, placeOrder, renderApp, startServer, storeCart, type TestServer } from "./harness";
+import { asEater, asKitchen, currentPath, deliverViaCourier, placeOrder, renderApp, startServer, storeCart, type TestServer } from "./harness";
 
 let t: TestServer;
 beforeEach(async () => {
@@ -364,11 +364,7 @@ describe("receipt", () => {
     expect(await screen.findByRole("heading", { name: "No receipt yet" })).toBeInTheDocument();
     unmount();
 
-    await asKitchen("hb-01");
-    await api("restaurant").kitchenAccept(o.id, 15);
-    await api("restaurant").kitchenStart(o.id);
-    await api("restaurant").kitchenReady(o.id);
-    for (let i = 0; i < 4; i++) await t.sys.workflow.tick();
+    await deliverViaCourier(t, o.id);
     expect((await api("eater").order(o.id)).state).toBe("DELIVERED");
 
     renderApp(`/eat/orders/${o.id}/receipt`);

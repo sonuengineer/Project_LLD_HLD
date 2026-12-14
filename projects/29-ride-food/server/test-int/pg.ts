@@ -11,6 +11,6 @@ export function testPool(max = 20): Pool {
 
 /** Empties every table that tests write and restores the seed catalogue (prices, availability, opening state). */
 export async function resetData(pool: Pool): Promise<void> {
-  await pool.query("TRUNCATE food.order_events, food.orders, identity.sessions, identity.accounts, platform.idempotency_keys");
+  await pool.query("TRUNCATE food.order_events, food.orders, identity.sessions, identity.accounts, platform.idempotency_keys, dispatch.offers, dispatch.jobs, dispatch.workers, dispatch.earnings, rides.trip_events, rides.trips");
   await seedFoodCatalogue(pool, buildSeedCatalogue());
 }

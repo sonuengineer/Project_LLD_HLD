@@ -2,6 +2,22 @@
 // state (sold out, price changed, session expired) without parsing messages.
 import type {
   AccountView,
+  CityMapResponse,
+  CourierHome,
+  CourierJobView,
+  DriverHome,
+  EarningsSummary,
+  GazetteerPlace,
+  GoOnlineBody,
+  OfferView,
+  QuoteBody,
+  QuoteResponse,
+  RequestRideBody,
+  RouteView,
+  SurgeResponse,
+  Trip,
+  TripView,
+  WorkerView,
   City,
   CreateGuestBody,
   GuestSession,
@@ -84,6 +100,22 @@ export function createApiClient(opts: ClientOptions = {}) {
     return json as T;
   }
 
+  /** POST with an Idempotency-Key; a 409 "still processing" is retried with the same key. */
+  async function idempotentPost<T>(path: string, body: unknown, idempotencyKey: string): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await call<T>("POST", path, body, { "Idempotency-Key": idempotencyKey });
+      } catch (e) {
+        if (e instanceof ApiError && e.code === "IDEMPOTENCY_IN_PROGRESS" && attempt < 5) {
+          await sleep(500 * (attempt + 1));
+          continue;
+        }
+        throw e;
+      }
+    }
+  }
+  const enc = encodeURIComponent;
+
   return {
     createGuest: (body: CreateGuestBody) => call<GuestSession>("POST", "/guests", body),
     me: () => call<AccountView>("GET", "/me"),
@@ -118,7 +150,46 @@ export function createApiClient(opts: ClientOptions = {}) {
     kitchenMenu: () => call<RestaurantDetail>("GET", "/kitchen/menu"),
     updateItem: (id: string, patch: ItemPatchBody) => call<MenuItem>("PATCH", `/kitchen/items/${encodeURIComponent(id)}`, patch),
     setOpen: (isOpen: boolean) => call<Restaurant>("PATCH", "/kitchen/restaurant", { isOpen }),
+
+    // ---- maps and pricing (stage 2)
+    cityMap: (cityId: string) => call<CityMapResponse>("GET", `/cities/${enc(cityId)}/map`),
+    places: async (cityId: string, q: string) => (await call<{ items: GazetteerPlace[] }>("GET", `/cities/${enc(cityId)}/places?q=${enc(q)}`)).items,
+    surge: (cityId: string, market: "ride" | "delivery" = "ride") => call<SurgeResponse>("GET", `/cities/${enc(cityId)}/surge?market=${market}`),
+
+    // ---- rider
+    quote: (body: QuoteBody) => call<QuoteResponse>("POST", "/rides/quotes", body),
+    requestRide: (body: RequestRideBody, idempotencyKey: string) => idempotentPost<Trip>("/rides", body, idempotencyKey),
+    rides: async () => (await call<{ items: Trip[] }>("GET", "/rides")).items,
+    ride: (id: string) => call<TripView>("GET", `/rides/${enc(id)}`),
+    rideRoute: (id: string) => call<RouteView>("GET", `/rides/${enc(id)}/route`),
+    cancelRide: (id: string) => call<Trip>("POST", `/rides/${enc(id)}/cancel`, {}),
+    rateRide: (id: string, stars: number) => call<Trip>("POST", `/rides/${enc(id)}/rating`, { stars }),
+
+    // ---- drivers and couriers (dispatch)
+    work: () => call<{ worker: WorkerView | null; offer: OfferView | null }>("GET", "/work/me"),
+    goOnline: (body: GoOnlineBody) => call<WorkerView>("POST", "/work/online", body),
+    goOffline: () => call<WorkerView>("POST", "/work/offline", {}),
+    earnings: () => call<EarningsSummary>("GET", "/work/earnings"),
+    acceptOffer: (id: string, idempotencyKey: string) => idempotentPost<{ offer: OfferView; jobId: string; jobKind: string }>(`/offers/${enc(id)}/accept`, {}, idempotencyKey),
+    declineOffer: (id: string) => call<{ ok: true }>("POST", `/offers/${enc(id)}/decline`, {}),
+
+    // ---- driver
+    driverHome: () => call<DriverHome>("GET", "/driver/home"),
+    driverTrips: async () => (await call<{ items: Trip[] }>("GET", "/driver/trips")).items,
+    arrive: (id: string) => call<Trip>("POST", `/driver/trips/${enc(id)}/arrive`, {}),
+    startTrip: (id: string) => call<Trip>("POST", `/driver/trips/${enc(id)}/start`, {}),
+    endTrip: (id: string) => call<Trip>("POST", `/driver/trips/${enc(id)}/end`, {}),
+
+    // ---- courier
+    courierHome: () => call<CourierHome>("GET", "/courier/home"),
+    courierOrders: async () => (await call<{ items: Order[] }>("GET", "/courier/orders")).items,
+    courierOrder: (id: string) => call<CourierJobView>("GET", `/courier/orders/${enc(id)}`),
+    courierRoute: (id: string) => call<RouteView>("GET", `/courier/orders/${enc(id)}/route`),
+    pickUp: (id: string) => call<Order>("POST", `/courier/orders/${enc(id)}/pickup`, {}),
+    deliver: (id: string) => call<Order>("POST", `/courier/orders/${enc(id)}/deliver`, {}),
   };
 }
 
 export type ApiClient = ReturnType<typeof createApiClient>;
+
+export { createRealtime, type Realtime, type RealtimeOptions, type RealtimeStatus, type SocketLike, type TopicEvent } from "./realtime.js";

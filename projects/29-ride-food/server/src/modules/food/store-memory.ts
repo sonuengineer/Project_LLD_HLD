@@ -3,7 +3,7 @@
 // mutate stored state by accident.
 import type { Menu, MenuItem, Order, OrderEventRecord, Restaurant } from "@mirvo/core";
 import type { SeedCatalogue } from "./seed-data.js";
-import { WORK_STATES, type FoodStore, type ItemPatch, type ItemUpdateResult, type OrderPatch, type TransitionInput } from "./store.js";
+import { COURIER_STATES, WORK_STATES, type FoodStore, type ItemPatch, type ItemUpdateResult, type OrderPatch, type TransitionInput } from "./store.js";
 
 const copy = <T>(v: T): T => structuredClone(v);
 
@@ -112,6 +112,26 @@ export class MemoryFoodStore implements FoodStore {
     o.updatedAt = at;
     applyPatch(o, patch);
     return copy(o);
+  }
+
+  async assignCourier(id: string, courierId: string, courierName: string, at: number): Promise<Order | null> {
+    const o = this.orders.get(id);
+    if (!o) return null;
+    if (o.courierId === courierId) return copy(o);
+    if (o.courierId !== null || !COURIER_STATES.includes(o.state)) return null;
+    o.courierId = courierId;
+    o.courierName = courierName;
+    o.version++;
+    o.updatedAt = at;
+    return copy(o);
+  }
+
+  async listOrdersByCourier(courierId: string, limit: number): Promise<Order[]> {
+    return [...this.orders.values()]
+      .filter((o) => o.courierId === courierId)
+      .sort((a, b) => b.placedAt - a.placedAt || (a.id < b.id ? 1 : -1))
+      .slice(0, limit)
+      .map(copy);
   }
 
   async listWorkCandidates(limit: number): Promise<Order[]> {

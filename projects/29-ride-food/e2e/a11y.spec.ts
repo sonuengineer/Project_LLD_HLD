@@ -1,6 +1,6 @@
-// axe (WCAG 2.1 A + AA) on the main eater and kitchen screens, including the open sheets and dialogs.
+// axe (WCAG 2.1 A + AA) on the main eater, kitchen and courier screens, including the open sheets and dialogs.
 import { expect, test } from "@playwright/test";
-import { asEater, asKitchen, expectAccessible, placeOrder } from "./support";
+import { asCourier, asEater, asKitchen, expectAccessible, kitchenReady, placeOrder } from "./support";
 
 test("eater screens are accessible", async ({ page, request }) => {
   await page.goto("/");
@@ -80,4 +80,35 @@ test("kitchen screens are accessible", async ({ page, request }) => {
   await page.getByRole("button", { name: /^Edit price of / }).first().click();
   await expect(page.getByRole("dialog")).toBeVisible();
   await expectAccessible(page, "price dialog");
+});
+
+test("courier screens are accessible", async ({ page, request }) => {
+  await page.goto("/courier/start");
+  await expect(page.getByRole("button", { name: /Start a courier shift/ })).toBeVisible();
+  await expectAccessible(page, "courier start");
+
+  await asCourier(page, request);
+  await page.goto("/courier");
+  await expect(page.getByRole("heading", { name: "You are offline" })).toBeVisible();
+  await expectAccessible(page, "courier offline");
+  await page.getByRole("button", { name: "Go online" }).click();
+  await expect(page.getByRole("heading", { name: "Looking for deliveries" })).toBeVisible();
+  await expectAccessible(page, "courier online");
+
+  const eater = await asEater(page, request);
+  const o = await placeOrder(request, eater, "hb-03");
+  await kitchenReady(request, "hb-03", o.id);
+  const offer = page.getByRole("region", { name: "New delivery offer" });
+  await expect(offer).toBeVisible({ timeout: 20_000 });
+  await expectAccessible(page, "delivery offer");
+  await offer.getByRole("button", { name: "Accept" }).click();
+  await expect(page.getByRole("region", { name: "Current delivery" })).toBeVisible();
+  await expectAccessible(page, "current delivery");
+
+  await page.goto("/courier/history");
+  await expect(page.getByText(/#[0-9A-F]{6} \. to /).first()).toBeVisible();
+  await expectAccessible(page, "courier history");
+  await page.goto("/courier/earnings");
+  await expect(page.getByRole("heading", { name: "No earnings yet" })).toBeVisible();
+  await expectAccessible(page, "courier earnings");
 });

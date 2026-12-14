@@ -1,5 +1,6 @@
 // Local development: builds the server once, then runs the API (in-memory adapters unless DATABASE_URL is set) on
-// 127.0.0.1:4290 and the Vite dev server for Mirvo Food on http://127.0.0.1:5290 (it proxies /api to the API).
+// 127.0.0.1:4290 and the Vite dev servers for Mirvo Food on http://127.0.0.1:5290 and Mirvo Ride on
+// http://127.0.0.1:5291 (both proxy /api, WebSocket included, to the API).
 // Ctrl+C stops both. Server changes need a restart; the web app hot-reloads.
 import { spawn, spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -18,8 +19,13 @@ const children = [
     cwd: join(root, "apps", "food-web"),
     stdio: "inherit",
   }),
+  spawn(process.execPath, [bin("vite", "bin/vite.js"), "--host", "127.0.0.1", "--port", "5291", "--strictPort"], {
+    cwd: join(root, "apps", "ride-web"),
+    stdio: "inherit",
+  }),
 ];
-console.log("\nMirvo Food: http://127.0.0.1:5290  (kitchen console: http://127.0.0.1:5290/kitchen/start)\n");
+console.log("\nMirvo Food: http://127.0.0.1:5290  (kitchen: /kitchen/start, courier: /courier/start)");
+console.log("Mirvo Ride: http://127.0.0.1:5291  (driver: /drive/start)\n");
 
 let stopping = false;
 const stop = (code = 0) => {

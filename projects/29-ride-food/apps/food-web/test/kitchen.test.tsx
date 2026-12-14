@@ -105,7 +105,7 @@ describe("kitchen board", () => {
     expect(await screen.findByText(/Promised ready in/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Mark ready" }));
     await userEvent.click(await screen.findByRole("tab", { name: "Ready (1)" }));
-    expect(await screen.findByText(/Waiting for courier/)).toBeInTheDocument();
+    expect(await screen.findByText(/Finding a courier/)).toBeInTheDocument();
     expect((await api("eater").order(o.id)).state).toBe("READY");
   });
 

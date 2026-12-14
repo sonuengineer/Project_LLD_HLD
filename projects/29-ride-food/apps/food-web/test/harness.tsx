@@ -11,6 +11,8 @@ import { newIdempotencyKey } from "@mirvo/sdk";
 import type { Order, PlaceOrderBody } from "@mirvo/core";
 import { createApp } from "../../../server/src/app.js";
 import { memorySystem, type System } from "../../../server/src/compose.js";
+import { RealtimeServer, topicAuthorizer } from "../../../server/src/modules/realtime/index.js";
+import { resetRealtime } from "../src/lib/live";
 import { App } from "../src/App";
 import { api } from "../src/lib/api";
 import { setSession } from "../src/lib/session";
@@ -43,10 +45,24 @@ export interface TestServer {
 const realFetch = globalThis.fetch;
 
 export async function startServer(): Promise<TestServer> {
-  const sys = memorySystem({ log: () => {}, timings: { kitchenTimeoutMs: 90_000, pickupDelayMs: 0, deliveryDelayMs: 0 } });
+  const sys = memorySystem({ log: () => {}, timings: { kitchenTimeoutMs: 90_000 } });
   const server: Server = createApp({ ...sys }).listen(0, "127.0.0.1");
   await new Promise<void>((r) => server.once("listening", () => r()));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  // the real WebSocket role on the same server, so screens get live notices exactly as in production
+  const rt = new RealtimeServer(
+    {
+      authenticate: sys.identity.authenticate,
+      authorize: topicAuthorizer({ canFollowTrip: (a, id) => sys.rides.canFollow(a, id), canFollowOrder: (a, id) => sys.food.canFollow(a, id) }),
+      bus: sys.bus,
+      locations: { ingestLocation: (id, p) => sys.dispatch.ingestLocation(id, p), touch: (id, now) => sys.fleet.touch(id, now) },
+      clock: sys.clock,
+      log: () => {},
+    },
+    { flushMs: 50 },
+  );
+  rt.attach(server);
+  (globalThis as { __mirvoWsUrl?: string }).__mirvoWsUrl = `${origin.replace("http", "ws")}/api/v1/ws`;
   const faults: Fault[] = [];
   const calls: string[] = [];
 
@@ -90,7 +106,9 @@ export async function startServer(): Promise<TestServer> {
       return release;
     },
     async close() {
+      resetRealtime();
       vi.unstubAllGlobals();
+      await rt.close();
       await new Promise<void>((r) => server.close(() => r()));
     },
   };
@@ -165,4 +183,28 @@ export async function placeOrder(t: TestServer, paymentMethod: PlaceOrderBody["p
   const o = await api("eater").placeOrder({ ...CART, expectedTotal: priced.total, paymentMethod }, newIdempotencyKey());
   await t.sys.workflow.tick();
   return o;
+}
+
+export async function asCourier() {
+  const s = await api().createGuest({ role: "courier" });
+  setSession("courier", s);
+  return s;
+}
+
+/** Kitchen accepts and readies the order, a courier takes it through dispatch, picks it up and delivers it. */
+export async function deliverViaCourier(t: TestServer, orderId: string): Promise<void> {
+  const o = await t.sys.foodStore.getOrder(orderId);
+  const r = (await t.sys.foodStore.getRestaurant(o!.restaurantId))!;
+  await asKitchen(o!.restaurantId);
+  if (o!.state === "AUTHORISED") await api("restaurant").kitchenAccept(orderId, 5);
+  if (o!.state === "AUTHORISED" || o!.state === "ACCEPTED") await api("restaurant").kitchenStart(orderId);
+  if (o!.state !== "READY") await api("restaurant").kitchenReady(orderId);
+  await asCourier();
+  await api("courier").goOnline({ cityId: o!.cityId, position: { lat: r.lat, lng: r.lng } });
+  await t.sys.dispatcher.tick();
+  const home = await api("courier").courierHome();
+  await api("courier").acceptOffer(home.offer!.id, newIdempotencyKey());
+  await api("courier").pickUp(orderId);
+  await api("courier").deliver(orderId);
+  await t.sys.workflow.tick();
 }

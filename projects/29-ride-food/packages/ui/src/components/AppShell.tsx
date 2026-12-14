@@ -25,9 +25,11 @@ export interface AppShellProps {
   wide?: boolean;
   children: ReactNode;
   footer?: ReactNode;
+  /** Under the header, sticky with it (the live-connection banner). */
+  banner?: ReactNode;
 }
 
-export function AppShell({ brand, title, onBack, actions, nav, renderLink, wide, children, footer }: AppShellProps) {
+export function AppShell({ brand, title, onBack, actions, nav, renderLink, wide, children, footer, banner }: AppShellProps) {
   const hasNav = nav !== undefined && nav.length > 0;
   return (
     <div className="min-h-dvh bg-surface-sunken">
@@ -48,6 +50,7 @@ export function AppShell({ brand, title, onBack, actions, nav, renderLink, wide,
           {!onBack && title && <div className="flex-1" />}
           {actions && <div className="flex shrink-0 items-center gap-1">{actions}</div>}
         </div>
+        {banner}
       </header>
       <div className={cn("mx-auto flex gap-6", wide ? "max-w-7xl" : "max-w-5xl")}>
         {hasNav && (

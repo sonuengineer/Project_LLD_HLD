@@ -42,6 +42,7 @@ function order(eaterId: string, key: string, over: Partial<Order> = {}): Order {
     currency: "INR",
     dropoff: { placeId: "harbourline-p01", label: "x", district: "y", lat: 0, lng: 0 },
     prepMinutes: null,
+    courierId: null,
     courierName: null,
     closeReason: null,
     idempotencyKey: key,

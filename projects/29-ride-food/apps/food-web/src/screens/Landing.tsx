@@ -7,7 +7,7 @@ import { useStartEater } from "../components/RequireSession";
 const STEPS = [
   { icon: ShoppingBag, title: "Pick a kitchen", body: "Twenty neighbourhood kitchens across two cities, with honest delivery fees and times." },
   { icon: ChefHat, title: "The kitchen accepts", body: "Your order reaches the kitchen only after the payment hold succeeds. They accept with a prep time." },
-  { icon: Truck, title: "Track it to your door", body: "Every step shows up as it happens. The card is charged only when the food is delivered." },
+  { icon: Truck, title: "Track it to your door", body: "A courier is matched as the food gets ready, and you watch them on the map. The card is charged only on delivery." },
 ];
 
 const PROMISES = [
@@ -22,9 +22,14 @@ export function Landing() {
     <div className="min-h-dvh bg-white">
       <header className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6">
         <Logo product="Food" />
-        <Link to="/kitchen/start" className="rounded-md px-2 py-1 text-label font-semibold text-accent-700 hover:underline">
-          For kitchens
-        </Link>
+        <nav aria-label="For partners" className="flex items-center gap-1">
+          <Link to="/courier/start" className="rounded-md px-2 py-1 text-label font-semibold text-accent-700 hover:underline">
+            Deliver
+          </Link>
+          <Link to="/kitchen/start" className="rounded-md px-2 py-1 text-label font-semibold text-accent-700 hover:underline">
+            For kitchens
+          </Link>
+        </nav>
       </header>
 
       <main>

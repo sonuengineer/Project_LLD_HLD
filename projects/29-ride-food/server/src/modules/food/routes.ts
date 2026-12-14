@@ -27,6 +27,7 @@ export function foodRoutes(food: FoodService, placeOrderGuard: RequestHandler): 
   const r = Router();
   const eater = requireRole("eater");
   const kitchen = requireRole("restaurant");
+  const courier = requireRole("courier");
 
   // ---- public catalogue
   r.get("/cities", (_req, res) => {
@@ -152,6 +153,50 @@ export function foodRoutes(food: FoodService, placeOrderGuard: RequestHandler): 
       const isOpen = optBool(objectBody(req.body), "isOpen");
       if (isOpen === undefined) throw badRequest("BAD_REQUEST", '"isOpen" is required');
       res.json(await food.kitchenSetOpen(accountOf(req), isOpen));
+    }),
+  );
+
+  // ---- courier (going online / offers live in the dispatch module: /work/*, /offers/*)
+  r.get(
+    "/courier/home",
+    courier,
+    ah(async (req, res) => {
+      res.json(await food.courierHome(accountOf(req)));
+    }),
+  );
+  r.get(
+    "/courier/orders",
+    courier,
+    ah(async (req, res) => {
+      res.json({ items: await food.courierOrders(accountOf(req)) });
+    }),
+  );
+  r.get(
+    "/courier/orders/:id",
+    courier,
+    ah(async (req, res) => {
+      res.json(await food.courierOrder(accountOf(req), req.params.id!));
+    }),
+  );
+  r.get(
+    "/courier/orders/:id/route",
+    courier,
+    ah(async (req, res) => {
+      res.json(await food.courierRoute(accountOf(req), req.params.id!));
+    }),
+  );
+  r.post(
+    "/courier/orders/:id/pickup",
+    courier,
+    ah(async (req, res) => {
+      res.json(await food.courierPickUp(accountOf(req), req.params.id!));
+    }),
+  );
+  r.post(
+    "/courier/orders/:id/deliver",
+    courier,
+    ah(async (req, res) => {
+      res.json(await food.courierDeliver(accountOf(req), req.params.id!));
     }),
   );
 

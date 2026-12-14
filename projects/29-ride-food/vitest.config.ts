@@ -29,7 +29,7 @@ export default defineConfig({
         test: {
           name: "ui",
           environment: "jsdom",
-          include: ["packages/ui/test/**/*.test.tsx", "apps/food-web/test/**/*.test.tsx"],
+          include: ["packages/ui/test/**/*.test.tsx", "apps/food-web/test/**/*.test.tsx", "apps/ride-web/test/**/*.test.tsx"],
           setupFiles: ["./test-setup/ui.ts"],
           testTimeout: 15_000,
         },

@@ -66,7 +66,10 @@ export function statusHeadline(o: Order): { title: string; body: string } {
     case "PREPARING":
       return { title: "Your food is being prepared", body: o.readyBy ? `Expected ready by ${clockTime(o.readyBy)}.` : "It will be ready soon." };
     case "READY":
-      return { title: "Ready for pickup", body: `${o.courierName ?? "Your courier"} is on the way to the restaurant.` };
+      return {
+        title: "Ready for pickup",
+        body: o.courierName ? `${o.courierName} is on the way to the restaurant.` : "Finding a courier near the restaurant. This usually takes a moment.",
+      };
     case "PICKED_UP":
       return { title: "On the way to you", body: `${o.courierName ?? "Your courier"} picked up your order.` };
     case "DELIVERED":

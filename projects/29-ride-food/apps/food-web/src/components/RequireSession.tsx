@@ -58,3 +58,7 @@ export function RequireEater({ children }: { children: ReactNode }) {
 export function RequireKitchen({ children }: { children: ReactNode }) {
   return useSession("restaurant") ? <>{children}</> : <Navigate to="/kitchen/start" replace />;
 }
+
+export function RequireCourier({ children }: { children: ReactNode }) {
+  return useSession("courier") ? <>{children}</> : <Navigate to="/courier/start" replace />;
+}

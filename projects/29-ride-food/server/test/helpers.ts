@@ -2,6 +2,7 @@
 import type { AddressInfo } from "node:net";
 import { createApp } from "../src/app.js";
 import type { System } from "../src/compose.js";
+import type { GuestRole } from "@mirvo/core";
 
 export interface Res {
   status: number;
@@ -41,7 +42,7 @@ export async function startHttp(system: System): Promise<Http> {
   };
 }
 
-export async function guest(h: Http, role: "eater" | "restaurant", restaurantId?: string): Promise<{ token: string; id: string }> {
+export async function guest(h: Http, role: GuestRole, restaurantId?: string): Promise<{ token: string; id: string }> {
   const r = await h.req("POST", "/guests", { body: { role, ...(restaurantId ? { restaurantId } : {}) } });
   if (r.status !== 201) throw new Error(`guest failed ${r.status} ${JSON.stringify(r.json)}`);
   return { token: r.json.token, id: r.json.account.id };

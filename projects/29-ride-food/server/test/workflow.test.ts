@@ -5,9 +5,10 @@ import { memorySystem } from "../src/compose.js";
 import { OrderWorkflow } from "../src/modules/food/index.js";
 import { FakePayments } from "../src/modules/payments/index.js";
 import { CART } from "./helpers.js";
+import { assignCourier, courierOnline } from "./couriers.js";
 
 const T0 = Date.UTC(2026, 11, 14, 12, 0, 0);
-const TIMINGS = { kitchenTimeoutMs: 90_000, pickupDelayMs: 20_000, deliveryDelayMs: 30_000 };
+const TIMINGS = { kitchenTimeoutMs: 90_000 };
 
 function gate() {
   let open!: () => void;
@@ -66,9 +67,11 @@ describe("order workflow", () => {
     await sys.food.kitchenAccept(kitchen, o.id, 10);
     await sys.food.kitchenStartPrep(kitchen, o.id);
     await sys.food.kitchenMarkReady(kitchen, o.id);
-    clock.advance(TIMINGS.pickupDelayMs);
-    await sys.workflow.tick();
-    clock.advance(TIMINGS.deliveryDelayMs);
+    const r = (await sys.foodStore.getRestaurant(o.restaurantId))!;
+    const courier = await courierOnline(sys, r);
+    await assignCourier(sys, clock, courier, o.id);
+    await sys.food.courierPickUp(courier, o.id);
+    await sys.food.courierDeliver(courier, o.id);
     const other = new OrderWorkflow(sys.foodStore, payments, clock, TIMINGS, () => undefined);
     const g = gate();
     payments.beforeCall = (op) => (op === "capture" ? g.p : undefined);
@@ -127,23 +130,66 @@ describe("order workflow", () => {
     expect(await first).toBe(1);
   });
 
-  it("timings: nothing happens one millisecond early", async () => {
-    const { sys, place, kitchen, clock } = await setup();
+  it("timings: the kitchen timeout fires exactly on time, not a millisecond early", async () => {
+    const { sys, place, payments, clock } = await setup();
     const o = await place("timing-1");
     await sys.workflow.tick();
     clock.advance(TIMINGS.kitchenTimeoutMs - 1);
     expect(await sys.workflow.tick()).toBe(0);
+    clock.advance(1);
+    expect(await sys.workflow.tick()).toBe(1);
+    expect((await sys.foodStore.getOrder(o.id))!).toMatchObject({ state: "REJECTED", closeReason: "KITCHEN_TIMEOUT", paymentState: "VOIDED" });
+    expect(payments.byReference(o.id)).toMatchObject({ state: "VOIDED" });
+  });
+
+  it("nothing moves an order past READY without a courier (the stage-1 stub is gone)", async () => {
+    const { sys, place, kitchen, clock } = await setup();
+    const o = await place("no-stub-1");
+    await sys.workflow.tick();
     await sys.food.kitchenAccept(kitchen, o.id, 10);
     await sys.food.kitchenStartPrep(kitchen, o.id);
     await sys.food.kitchenMarkReady(kitchen, o.id);
-    clock.advance(TIMINGS.pickupDelayMs - 1);
-    expect(await sys.workflow.tick()).toBe(0);
-    clock.advance(1);
-    expect(await sys.workflow.tick()).toBe(1);
-    clock.advance(TIMINGS.deliveryDelayMs - 1);
-    expect(await sys.workflow.tick()).toBe(0);
-    clock.advance(1);
-    expect(await sys.workflow.tick()).toBe(1);
-    expect((await sys.foodStore.getOrder(o.id))!).toMatchObject({ state: "DELIVERED", paymentState: "CAPTURED" });
+    clock.advance(3_600_000);
+    await sys.workflow.tick();
+    await sys.dispatcher.tick();
+    expect((await sys.foodStore.getOrder(o.id))!).toMatchObject({ state: "READY", courierId: null, paymentState: "AUTHORISED" });
+    // the delivery job is waiting for a courier
+    expect(await sys.dispatchStore.getJob(o.id)).toMatchObject({ kind: "delivery", state: "SEARCHING" });
+  });
+
+  it("food marked ready early releases the courier search at once, not at the planned time", async () => {
+    const { sys, place, kitchen, clock } = await setup();
+    const o = await place("ready-early-1");
+    await sys.workflow.tick();
+    await sys.food.kitchenAccept(kitchen, o.id, 30);
+    expect(await sys.dispatchStore.getJob(o.id)).toMatchObject({ notBefore: clock.now() + 25 * 60_000 });
+    const r = (await sys.foodStore.getRestaurant("hb-01"))!;
+    const courier = await courierOnline(sys, { lat: r.lat, lng: r.lng });
+    clock.advance(60_000);
+    sys.fleet.touch(courier.id, clock.now());
+    await sys.dispatcher.tick();
+    expect((await sys.dispatch.home(courier)).offer).toBeNull();
+    await sys.food.kitchenStartPrep(kitchen, o.id);
+    await sys.food.kitchenMarkReady(kitchen, o.id);
+    expect((await sys.dispatchStore.getJob(o.id))!.notBefore).toBe(clock.now());
+    await sys.dispatcher.tick();
+    expect((await sys.dispatch.home(courier)).offer?.jobId).toBe(o.id);
+    // a repeat (or a late call) never pushes the time back
+    await sys.dispatch.releaseJob(o.id);
+    expect((await sys.dispatchStore.getJob(o.id))!.notBefore).toBe(clock.now());
+  });
+
+  it("the workflow re-creates a delivery job lost between two writes", async () => {
+    const { sys, place, kitchen, clock, payments } = await setup();
+    const o = await place("lost-job-1");
+    await sys.workflow.tick();
+    // the kitchen accepted through a store write only (as if the process died before dispatch heard of it)
+    const cur = (await sys.foodStore.getOrder(o.id))!;
+    await sys.foodStore.transition({ id: o.id, expectedVersion: cur.version, from: "AUTHORISED", to: "ACCEPTED", actor: "kitchen", at: clock.now(), patch: { prepMinutes: 10, readyBy: clock.now() + 600_000 } });
+    expect(await sys.dispatchStore.getJob(o.id)).toBeNull();
+    await sys.workflow.tick();
+    expect(await sys.dispatchStore.getJob(o.id)).toMatchObject({ kind: "delivery", state: "SEARCHING", notBefore: clock.now() + 300_000 });
+    void kitchen;
+    void payments;
   });
 });

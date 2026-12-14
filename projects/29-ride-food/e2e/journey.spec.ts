@@ -1,7 +1,15 @@
-// The stage-1 done criterion: an eater and a kitchen in two tabs complete an order, end to end, in a real browser.
+// The stage-1 done criterion, with the stage-2 courier: an eater, a kitchen and a courier in three tabs complete an
+// order end to end in a real browser (the courier is dispatched for real and follows the WebSocket notices).
 import { expect, test } from "@playwright/test";
 
-test("eater orders, kitchen accepts in another tab, the order is delivered", async ({ context }) => {
+test("eater orders, kitchen accepts in another tab, a courier delivers it", async ({ context }) => {
+  const courier = await context.newPage();
+  await courier.goto("/");
+  await courier.getByRole("link", { name: "Deliver" }).click();
+  await courier.getByRole("button", { name: /Start a courier shift/ }).click();
+  await courier.getByRole("button", { name: "Go online" }).click();
+  await expect(courier.getByRole("heading", { name: "Looking for deliveries" })).toBeVisible();
+
   const kitchen = await context.newPage();
   await kitchen.goto("/");
   await kitchen.getByRole("link", { name: "Run a kitchen" }).click();
@@ -49,7 +57,21 @@ test("eater orders, kitchen accepts in another tab, the order is delivered", asy
   if (!(await card.getByRole("button", { name: "Mark ready" }).isVisible())) await kitchen.getByRole("tab", { name: /^Preparing/ }).click();
   await card.getByRole("button", { name: "Mark ready" }).click();
 
-  // the stub courier picks up and delivers on its own (fast timings in the e2e server)
+  // food ready: dispatch offers the delivery to the courier (it was waiting for readyBy - 5 min until now)
+  const offer = courier.getByRole("region", { name: "New delivery offer" });
+  await expect(offer).toBeVisible({ timeout: 20_000 });
+  await expect(offer.getByText("Collect from Clay Pot Kitchen")).toBeVisible();
+  await offer.getByRole("button", { name: "Accept" }).click();
+  const job = courier.getByRole("region", { name: "Current delivery" });
+  await expect(job).toBeVisible();
+  await expect(eater.getByText(/is on the way to the restaurant/)).toBeVisible({ timeout: 10_000 });
+  await job.getByRole("button", { name: "Picked up" }).click();
+  await expect(eater.getByRole("heading", { name: "On the way to you" })).toBeVisible({ timeout: 10_000 });
+  // the eater's map shows the courier (positions arrive over the WebSocket)
+  await expect(eater.getByRole("region", { name: "Map of your delivery" }).getByText(/^Courier/)).toBeAttached({ timeout: 10_000 });
+  await job.getByRole("button", { name: "Delivered" }).click();
+  await expect(courier.getByText(/You earned/).first()).toBeVisible();
+
   await expect(eater.getByRole("link", { name: "View receipt" })).toBeVisible({ timeout: 20_000 });
   await eater.getByRole("link", { name: "View receipt" }).click();
   await expect(eater.getByText("Delivered to")).toBeVisible();

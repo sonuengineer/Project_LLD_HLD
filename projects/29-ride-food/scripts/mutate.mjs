@@ -1,6 +1,6 @@
 // Mutation check: applies one deliberate bug at a time, runs the test suite that covers the file, and records whether
 // a test caught it. Same method as the other projects in this repo:
-//   1. sha256 every source file a mutant may touch (packages/*/src, server/src, apps/food-web/src) first;
+//   1. sha256 every source file a mutant may touch (packages/*/src, server/src, apps/*/src) first;
 //   2. run the UNMUTATED suites and stop if one fails (a broken baseline would make every mutant look "caught");
 //   3. for each mutant: the snippet must occur exactly once (else NOT_APPLIED), replace it, run the suite,
 //      restore the file byte for byte in a finally;
@@ -19,11 +19,12 @@ import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const vitest = join(root, "node_modules", "vitest", "vitest.mjs");
-const SRC_DIRS = ["packages/core/src", "packages/sdk/src", "packages/ui/src", "server/src", "apps/food-web/src"];
+const SRC_DIRS = ["packages/core/src", "packages/sdk/src", "packages/ui/src", "server/src", "apps/food-web/src", "apps/ride-web/src"];
 
 const CORE = "packages/core/src/";
 const SRV = "server/src/";
 const APP = "apps/food-web/src/";
+const RIDE = "apps/ride-web/src/";
 
 /** id, file (from the project root), find (exact, must occur once), replace, what it breaks. */
 const MUTANTS = [
@@ -76,11 +77,69 @@ const MUTANTS = [
   ["W2", SRV + "modules/food/workflow.ts", 'if (cur && cur.state !== "PLACED" && cur.paymentState === "NONE") {', "if (false) {", "a hold that lands after the eater cancelled is never released"],
   ["W3", SRV + "modules/food/workflow.ts", 'result === "NOT_FOUND" ? "ATTENTION" : op === "capture"', 'op === "capture"', "a payment the provider does not know is marked settled"],
   ["W4", SRV + "modules/food/workflow.ts", '{ paymentState: "DECLINED", closeReason: "PAYMENT_DECLINED" }', '{ closeReason: "PAYMENT_DECLINED" }', "declined order keeps payment state NONE"],
-  ["W5", SRV + "modules/food/workflow.ts", 'if (o.state === "READY" && now - o.updatedAt >= this.timings.pickupDelayMs) {', 'if (o.state === "READY") {', "courier picks up without the pickup delay"],
+  ["W5", SRV + "modules/food/workflow.ts", "if (this.deliveries && o.courierId === null && COURIER_STATES.includes(o.state)) {", "if (false) {", "a delivery job lost between two writes is never re-created (stage 2; the stage-1 stub mutant is gone with the stub)"],
   // ---- gateway, identity
   ["G1", SRV + "platform/gateway.ts", "if (!roles.includes(req.account.role)) return next(", "if (false) return next(", "role checks off (an eater can run the kitchen console)"],
   ["G2", SRV + "modules/identity/store.ts", "if (!s || now >= s.expiresAt) return null;", "if (!s) return null;", "guest sessions never expire"],
-  // ---- app (screens) and ui
+  // ==== stage 2 ======================================================================================================
+  // ---- geohash, geo index, routing
+  ["GH1", CORE + "geo.ts", "    if (++bit === 5) {\n      out += BASE32[ch];", "    if (++bit === 4) {\n      out += BASE32[ch];", "geohash characters built from 4 bits"],
+  ["GH2", CORE + "geo-index.ts", "if (found[q.k - 1]!.distanceM <= covered) break;", "break;", "nearest-k stops at the first ring with k hits (a closer one in the next ring is missed)"],
+  ["GH3", CORE + "geo-index.ts", "if (d <= q.maxRadiusM) found.push(", "found.push(", "search radius ignored"],
+  ["RO1", CORE + "routing.ts", "target.lat, target.lng) / mps);", "target.lat, target.lng) / mps * 3);", "A* heuristic overestimates (routes no longer shortest)"],
+  ["RO2", CORE + "routing.ts", "      if (cost < best[e.to]!) {", "      if (best[e.to] === Infinity) {", "first path found to a node is kept even when a faster one turns up"],
+  // ---- surge, fares, quote tokens
+  ["SU1", CORE + "surge.ts", "if (supply === 0) return SURGE.max10;", "if (supply === 0) return SURGE.min10;", "demand with no cars at all prices at 1.0x"],
+  ["SU2", CORE + "surge.ts", "Math.sign(gap) * Math.min(SURGE.maxStep10, half)", "Math.sign(gap) * half", "surge jumps more than 0.2x per recompute"],
+  ["SU3", CORE + "surge.ts", "(demand - supply), supply), SURGE.min10, SURGE.max10)", "(demand - supply), supply), SURGE.min10, 99)", "surge target not capped at 2.5x"],
+  ["SU4", SRV + "modules/pricing/surge-engine.ts", "Math.min(7500, ", "Math.min(750000, ", "busy delivery fee not capped"],
+  ["FA1", CORE + "fare.ts", "computeFare(rule, ceilDiv(distanceM * 6, 5), ceilDiv(durationS * 3, 2), surge10)", "computeFare(rule, distanceM, durationS, surge10)", "the payment hold equals the estimate (no room for a longer route)"],
+  ["FA2", CORE + "fare.ts", "return Math.min(upper, computeFare(rule, drivenM", "return Math.max(0, computeFare(rule, drivenM", "final fare not capped by the hold"],
+  ["FA3", CORE + "fare.ts", "const surged = ceilDiv(ride * surge10, 10);", "const surged = ride;", "surge never applied to the fare"],
+  ["FA4", CORE + "fare.ts", "return Math.floor((fare * 4) / 5);", "return Math.floor((fare * 9) / 10);", "driver share 90 percent instead of 80"],
+  ["Q1", SRV + "modules/pricing/quote-token.ts", "if (now >= quote.exp) return", "if (now > quote.exp) return", "a quote is still valid at its expiry instant"],
+  ["Q2", SRV + "modules/pricing/quote-token.ts", '    if (given.length !== expected.length || !timingSafeEqual(given, expected)) return { ok: false, reason: "INVALID" };\n', "", "quote signature not checked (an edited price is accepted)"],
+  // ---- trip state machine
+  ["T1", CORE + "trip-state.ts", 'RIDER_CANCEL: { from: ["REQUESTED", "SEARCHING", "MATCHED", "ARRIVED"]', 'RIDER_CANCEL: { from: ["REQUESTED", "SEARCHING", "MATCHED", "ARRIVED", "ON_TRIP"]', "rider can cancel mid-trip"],
+  ["T2", CORE + "trip-state.ts", 'END: { from: ["ON_TRIP"]', 'END: { from: ["ARRIVED", "ON_TRIP"]', "driver can end a trip that never started"],
+  ["T3", CORE + "trip-state.ts", 'FEE_CANCEL_STATES: ReadonlySet<TripState> = new Set(["MATCHED", "ARRIVED"])', 'FEE_CANCEL_STATES: ReadonlySet<TripState> = new Set(["ARRIVED"])', "no cancellation fee while the driver is on the way"],
+  ["T4", CORE + "trip-state.ts", 'if (rule.actor !== actor) return { ok: false, reason: "WRONG_ACTOR" };', "", "a rider can fire driver events"],
+  // ---- dispatch: offers, assignment, presence
+  ["DS1", SRV + "modules/dispatch/store-memory.ts", '    if (now >= o.expiresAt) return { ok: false, reason: "EXPIRED" };\n', "", "an expired offer can still be accepted"],
+  ["DS2", SRV + "modules/dispatch/store-memory.ts", '    if (o.state !== "OFFERED") return { ok: false, reason: "GONE" };\n    if (now >= o.expiresAt) return { ok: false, reason: "EXPIRED" };\n    if (j.state !== "OFFERING" || j.offerId !== o.id) return { ok: false, reason: "GONE" };\n    if (w.state !== "OFFERED" || w.currentOfferId !== o.id) return { ok: false, reason: "GONE" };\n', '    if (now >= o.expiresAt) return { ok: false, reason: "EXPIRED" };\n', "accept checks only the deadline: a declined / cancelled offer or a reassigned job can be taken (the offer, job and worker checks back each other up, so they are mutated together)"],
+  ["DS4", SRV + "modules/dispatch/store-memory.ts", "if (!w || w.state !== \"IDLE\" || w.version !== input.workerVersion || w.cooldownUntil > input.now) return null;", "if (!w || w.cooldownUntil > input.now) return null;", "an offer to a worker who is busy (double assignment)"],
+  ["DS5", SRV + "modules/dispatch/dispatcher.ts", "const excluded = new Set(job.kind === \"ride\" ? job.excluded : []);", "const excluded = new Set<string>();", "a driver who declined a ride is offered it again"],
+  ["DS6", SRV + "modules/dispatch/dispatcher.ts", "    if (job.notBefore > now) return;\n", "", "couriers offered a delivery long before the food is ready"],
+  ["DS7", SRV + "modules/dispatch/dispatcher.ts", "if (job.giveUpAt !== null && now >= job.giveUpAt) {", "if (false) {", "a ride with no drivers searches forever"],
+  ["DS8", SRV + "modules/dispatch/dispatcher.ts", "const done = await this.svc.store.expireOffer(o.id, now, now + DISPATCH.cooldownMs);", "const done = await this.svc.store.expireOffer(o.id, now, now);", "no cooldown after letting an offer expire"],
+  ["DS9", SRV + "modules/dispatch/fleet.ts", "if (l.lastSeen > 0 && now - l.lastSeen >= DISPATCH.presenceTtlMs) {", "if (false) {", "a silent worker never goes offline (presence TTL ignored)"],
+  ["DS10", SRV + "modules/dispatch/store-memory.ts", "if (j && j.notBefore > now) j.notBefore = now;", "", "food marked ready early still waits for the planned courier time"],
+  ["DS11", SRV + "modules/dispatch/dispatcher.ts", "if (!w || w.state !== \"IDLE\" || w.cooldownUntil > now) continue;", "if (!w) continue;", "dispatcher picks a worker who is cooling down or busy (store check only)"],
+  // ---- rides
+  ["RS1", SRV + "modules/rides/store-memory.ts", "    if (existing !== undefined) return { ok: true, trip: copy(this.trips.get(existing)!), created: false };\n", "", "no (rider, key) backstop: a retried request books a second ride"],
+  ["RS2", SRV + "modules/rides/store-memory.ts", '    if (active) return { ok: false, reason: "ACTIVE_TRIP", active: copy(active) };\n', "", "a rider can book a second ride while one is active"],
+  ["RS3", SRV + "modules/rides/store-memory.ts", "if (!t || t.version !== input.expectedVersion || t.state !== input.from) return null;", "if (!t || t.state !== input.from) return null;", "trip transition ignores the version (lost update)"],
+  ["RS4", SRV + "modules/rides/service.ts", 'if (!t || (t.riderId !== account.id && t.driverId !== account.id)) throw notFound("Trip");', 'if (!t) throw notFound("Trip");', "anyone can read any trip"],
+  ["RS5", SRV + "modules/rides/service.ts", "cancelFee: FEE_CANCEL_STATES.has(x.state) ? Math.min(FARE_RULES[x.product].cancelFee, x.quotedUpper) : 0,", "cancelFee: FEE_CANCEL_STATES.has(x.state) ? FARE_RULES[x.product].cancelFee * 2 : 0,", "cancellation fee not the flat product fee (and not bounded by the hold)"],
+  ["RS6", SRV + "modules/rides/service.ts", "const driven = start === undefined ? x.quotedDistanceM : Math.max(0, this.dispatch.fleet.odometer(driver.id) - start);", "const driven = x.quotedDistanceM;", "fare from the quoted distance, not the distance driven"],
+  ["RS7", SRV + "modules/rides/service.ts", "return (t: Trip) => t.driverId === driver.id;", "return (_t: Trip) => true;", "another driver can arrive / start / end someone else's trip"],
+  // ---- realtime
+  ["RT1", SRV + "modules/realtime/index.ts", 'return (account.role === "driver" || account.role === "courier") && account.id === id;', 'return account.role === "driver" || account.role === "courier";', "a driver can follow another driver's offers"],
+  ["RT2", SRV + "modules/realtime/index.ts", 'return account.role === "restaurant" && account.restaurantId === id;', 'return account.role === "restaurant";', "a kitchen can follow another kitchen's board"],
+  ["RT3", SRV + "modules/realtime/server.ts", 'if (!WORKER_ROLES.has(c.account!.role)) return this.fail(c, "FORBIDDEN"', 'if (false) return this.fail(c, "FORBIDDEN"', "a rider can push fake locations"],
+  ["RT4", "packages/sdk/src/realtime.ts", '        deliver(m.topic, { type: "resync", topic: m.topic });\n', "", "no resync once a topic is subscribed (a change before the subscription or while offline is missed)"],
+  // ---- food (stage 2)
+  ["F8", SRV + "modules/food/service.ts", "if (o && o.courierId === courier.id && (o.state === \"ACCEPTED\" || o.state === \"PREPARING\")) {", "if (false) {", "picking up food that is not ready gives no clear answer"],
+  ["F9", SRV + "modules/food/service.ts", "    if (o.courierId === null) await this.dispatch.releaseJob(o.id);\n", "", "marking food ready does not release the courier search"],
+  // ---- ride app
+  ["A7", RIDE + "screens/rider/RideHomeScreen.tsx", "if (keyFor.current?.token !== o.token) keyFor.current = { token: o.token, key: newIdempotencyKey() };", "keyFor.current = { token: o.token, key: newIdempotencyKey() };", "a retried ride request gets a new idempotency key (two rides)"],
+  ["A8", RIDE + "screens/rider/RideHomeScreen.tsx", 'if (isApiError(e, "QUOTE_EXPIRED") || isApiError(e, "QUOTE_INVALID")) {', "if (false) {", "an expired price is not re-quoted"],
+  ["A9", RIDE + "components/RequireSession.tsx", 'return useSession("driver") ? <>{children}</> : <Navigate', 'return useSession("driver") || true ? <>{children}</> : <Navigate', "driver app opens without a session"],
+  ["A10", RIDE + "screens/rider/TripScreen.tsx", 'const canCancel = ["REQUESTED", "SEARCHING", "MATCHED", "ARRIVED"].includes(t.state);', 'const canCancel = t.state !== "COMPLETED";', "cancel offered on a closed ride"],
+  ["A11", RIDE + "screens/rider/TripScreen.tsx", "          feeApplies ? (", "          false ? (", "the cancellation fee is not stated before cancelling"],
+  ["A12", APP + "screens/courier/CourierScreens.tsx", 'disabled={o.state !== "READY"}', "disabled={false}", "courier can tap Picked up before the food is ready"],
+
+
   ["A1", APP + "screens/CheckoutScreen.tsx", '[orderBody ? canonicalJson(orderBody) : ""]', "[orderBody]", "a new idempotency key on every render (a retry makes a second order)"],
   ["A2", APP + "components/RequireSession.tsx", 'return useSession("restaurant") ? <>{children}</> : <Navigate', 'return useSession("restaurant") || true ? <>{children}</> : <Navigate', "kitchen console opens without a session"],
   ["A3", APP + "lib/api.ts", "        if (res.status === 401 && role) clearSession(role);\n", "", "an expired session is never dropped"],
@@ -113,7 +172,7 @@ function count(haystack, needle) {
   return n;
 }
 
-const projectFor = (file) => (file.startsWith(APP) || file.startsWith("packages/ui/") ? "ui" : "unit");
+const projectFor = (file) => (file.startsWith(APP) || file.startsWith(RIDE) || file.startsWith("packages/ui/") ? "ui" : "unit");
 
 function runSuite(project) {
   const t0 = Date.now();

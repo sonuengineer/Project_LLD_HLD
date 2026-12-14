@@ -1,23 +1,24 @@
-// Stage-1 order workflow, run in process on a timer. It does the work that later stages move to the worker saga and
-// to real dispatch: authorise the payment, time out a silent kitchen, the courier stub (pick up after a delay,
-// deliver after another), capture on delivery, void on cancel / reject. Every step is a conditional write, so two
+// Order workflow, run in process on a timer. It does the work that stage 3 moves to the worker saga: authorise the
+// payment, time out a silent kitchen, make sure every accepted order has a delivery job in dispatch (stage 2: real
+// couriers replaced the stage-1 pick-up / deliver stub), capture on delivery, void on cancel / reject. Every step is a conditional write, so two
 // workflow instances (or a workflow racing an eater) cannot both apply a step, and every provider call is idempotent
 // by order id, so repeating a step after a failure never creates a second hold or a second capture.
 import { applyOrderEvent, canMovePayment, pendingPaymentAction, type Clock, type Order, type OrderActor, type OrderEvent, type PaymentState } from "@mirvo/core";
 import type { Logger } from "../../platform/errors.js";
 import type { PaymentsPort } from "../payments/index.js";
-import type { FoodStore, OrderPatch } from "./store.js";
+import { COURIER_STATES, type FoodStore, type OrderPatch } from "./store.js";
 
 export interface WorkflowTimings {
   /** An order the kitchen has not accepted after this long is rejected and its hold released. */
   kitchenTimeoutMs: number;
-  /** Courier stub: picks up this long after READY. */
-  pickupDelayMs: number;
-  /** Courier stub: delivers this long after PICKED_UP. */
-  deliveryDelayMs: number;
 }
 
-export const DEFAULT_TIMINGS: WorkflowTimings = { kitchenTimeoutMs: 90_000, pickupDelayMs: 20_000, deliveryDelayMs: 30_000 };
+export const DEFAULT_TIMINGS: WorkflowTimings = { kitchenTimeoutMs: 90_000 };
+
+/** The part of the food service the workflow needs to repair a missing delivery job (a crash after kitchen accept). */
+export interface DeliveryJobs {
+  ensureDeliveryJob(o: Order): Promise<void>;
+}
 
 export class OrderWorkflow {
   private running = false;
@@ -28,6 +29,7 @@ export class OrderWorkflow {
     private readonly clock: Clock,
     private readonly timings: WorkflowTimings,
     private readonly log: Logger,
+    private readonly deliveries: DeliveryJobs | null = null,
   ) {}
 
   /** One pass over the orders that may owe work. Re-entrant calls are skipped (the timer may fire during a slow pass). */
@@ -68,13 +70,10 @@ export class OrderWorkflow {
       if (u) await this.step(u); // release the hold right away
       return u !== null;
     }
-    if (o.state === "READY" && now - o.updatedAt >= this.timings.pickupDelayMs) {
-      return (await this.move(o, "PICK_UP", "courier")) !== null;
-    }
-    if (o.state === "PICKED_UP" && now - o.updatedAt >= this.timings.deliveryDelayMs) {
-      const u = await this.move(o, "DELIVER", "courier", { deliveredAt: now });
-      if (u) await this.step(u); // capture right away
-      return u !== null;
+    if (this.deliveries && o.courierId === null && COURIER_STATES.includes(o.state)) {
+      // createJob is idempotent (job id = order id): this only matters if the job was lost between two writes
+      await this.deliveries.ensureDeliveryJob(o);
+      return false;
     }
     return false;
   }

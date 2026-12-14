@@ -2,6 +2,7 @@
 import type { PricedLine } from "./cart.js";
 import type { Minor } from "./money.js";
 import type { OrderActor, OrderState, PaymentState } from "./order-state.js";
+import type { OfferView, Position, WorkerView } from "./ride.js";
 
 export const PAYMENT_METHODS = ["demo_card", "demo_card_declined"] as const;
 export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
@@ -40,6 +41,8 @@ export interface Order {
   currency: "INR";
   dropoff: Dropoff;
   prepMinutes: number | null;
+  /** The courier dispatch assigned (null until one accepts the delivery offer). */
+  courierId: string | null;
   courierName: string | null;
   closeReason: CloseReason | null;
   idempotencyKey: string;
@@ -60,4 +63,20 @@ export interface OrderEventRecord {
 
 export interface OrderWithEvents extends Order {
   events: OrderEventRecord[];
+  /** Last known courier position while a courier is assigned (live updates come over the WebSocket). */
+  courierPosition: Position | null;
+}
+
+/** What a courier sees for one delivery: the order plus where to collect it. */
+export interface CourierJobView {
+  order: Order;
+  restaurant: { id: string; name: string; lat: number; lng: number };
+}
+
+/** The courier app's home: their worker record, an open offer, the delivery in hand, today's earnings. */
+export interface CourierHome {
+  worker: WorkerView | null;
+  offer: OfferView | null;
+  job: CourierJobView | null;
+  earnings: { today: Minor; count: number };
 }

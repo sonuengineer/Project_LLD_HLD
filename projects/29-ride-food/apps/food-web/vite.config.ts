@@ -16,10 +16,12 @@ export default defineConfig({
     },
   },
   server: {
-    proxy: { "/api": "http://127.0.0.1:4290" },
+    proxy: { "/api": { target: "http://127.0.0.1:4290", ws: true } },
   },
   build: {
     sourcemap: false,
+    // maplibre-gl (about 800 kB, 218 kB gzip) is its own lazy chunk, loaded only when a screen shows a map
+    chunkSizeWarningLimit: 900,
     rollupOptions: {
       output: { manualChunks: { react: ["react", "react-dom", "react-router-dom"], query: ["@tanstack/react-query"], radix: ["@radix-ui/react-dialog", "@radix-ui/react-tabs", "@radix-ui/react-toast"] } },
     },

@@ -1,7 +1,9 @@
 // Randomized interleavings of the whole order life cycle against an independent model.
 //
 // Actors: four eaters (place, replay a place with the same key, cancel), two kitchens (accept, reject, start,
-// ready, price edits, sold-out toggles), TWO workflow instances racing each other, and the clock. Up to three
+// ready, price edits, sold-out toggles), three couriers (accept offers -- sometimes twice at once --, decline,
+// pick up, deliver, lose their connection and come back), TWO workflow instances and TWO dispatchers racing each
+// other, and the clock. Up to three
 // actions run concurrently per step; the fake provider yields to the event loop a random number of times before
 // answering and sometimes fails before doing anything (transient outage), so provider calls interleave with
 // eater and kitchen actions.
@@ -15,7 +17,10 @@
 //   - provider safety: never a second capture or void, never a capture of anything but a DELIVERED order's full
 //     total, never a void of a delivered order, and no rule violation recorded by the provider;
 //   - the kitchen never works on an unpaid order: ACCEPTED and later always has an authorised (or captured)
-//     payment for exactly the order total.
+//     payment for exactly the order total;
+//   - couriers (stage 2): an order has a courier only once accepted, and always from PICKED_UP on; a courier
+//     never holds two active orders; every ASSIGNED delivery job matches its order's courier and its worker's
+//     current job; a courier is paid once per delivered order, the order's delivery + busy fee.
 // At the end everything is drained (provider healthy, kitchens finish, clock past every timeout) and every
 // settled order has the payment outcome its state requires, with nothing left on hold at the provider.
 
@@ -41,11 +46,13 @@ import {
 import type { System, SystemOptions } from "../src/compose.js";
 import { getPlace } from "../src/modules/geo/index.js";
 import { buildSeedCatalogue, OrderWorkflow } from "../src/modules/food/index.js";
+import { Dispatcher } from "../src/modules/dispatch/index.js";
 import { FakePayments } from "../src/modules/payments/index.js";
 import { ApiError } from "../src/platform/errors.js";
 
 const T0 = Date.UTC(2026, 11, 14, 12, 0, 0);
-const TIMINGS = { kitchenTimeoutMs: 90_000, pickupDelayMs: 20_000, deliveryDelayMs: 30_000 };
+const TIMINGS = { kitchenTimeoutMs: 90_000 };
+const COURIER_ACTIVE: readonly OrderState[] = ["ACCEPTED", "PREPARING", "READY", "PICKED_UP"];
 const RESTAURANTS = ["hb-01", "hb-03"];
 const PLACES = ["harbourline-p01", "harbourline-p04", "harbourline-p07"];
 
@@ -85,6 +92,47 @@ export async function runOrderInvariants(seed: number, steps: number, makeSystem
     for (let i = 0; i < 4; i++) eaters.push((await sys.identity.createGuest("eater", null)).account);
     const kitchens = new Map<string, AccountView>();
     for (const r of RESTAURANTS) kitchens.set(r, (await sys.identity.createGuest("restaurant", r)).account);
+    const dispatchers = [sys.dispatcher, new Dispatcher(sys.dispatch, sys.bus, clock, () => undefined)];
+    const couriers: AccountView[] = [];
+    for (let i = 0; i < 3; i++) {
+      const c = (await sys.identity.createGuest("courier", null)).account;
+      const r = restaurantPos.get(RESTAURANTS[i % RESTAURANTS.length]!)!;
+      await sys.dispatch.goOnline(c, { cityId: "harbourline", position: { lat: r.lat, lng: r.lng } });
+      couriers.push(c);
+    }
+    /** The couriers' apps stay connected (heartbeats); one that dropped off comes back online. */
+    async function couriersAlive(): Promise<void> {
+      for (const c of couriers) {
+        sys.fleet.touch(c.id, clock.now());
+        const w = (await sys.dispatchStore.getWorker(c.id))!;
+        if (w.state === "OFFLINE") {
+          await sys.dispatch.goOnline(c, { cityId: "harbourline" });
+          bump("courier back online");
+        }
+      }
+    }
+    async function courierAct(c: AccountView, allowDecline: boolean): Promise<void> {
+      const home = await sys.food.courierHome(c);
+      if (home.offer) {
+        if (allowDecline && rand() < 0.25) {
+          await sys.dispatch.decline(c, home.offer.id).then(() => bump("courier decline ok"), expectRace);
+        } else if (rand() < 0.2) {
+          // a double tap: both accepts answer with the same single assignment
+          const [a, b] = await Promise.all([sys.dispatch.accept(c, home.offer.id).catch(expectRace), sys.dispatch.accept(c, home.offer.id).catch(expectRace)]);
+          if (a && b) {
+            expect(a.jobId).toBe(b.jobId);
+            bump("courier double accept");
+          }
+        } else {
+          await sys.dispatch.accept(c, home.offer.id).then(() => bump("courier accept ok"), expectRace);
+        }
+        return;
+      }
+      if (!home.job) return;
+      const o = home.job.order;
+      if (o.state === "PICKED_UP") await sys.food.courierDeliver(c, o.id).then(() => bump("courier deliver ok"), expectRace);
+      else await sys.food.courierPickUp(c, o.id).then(() => bump("courier pickup ok"), expectRace);
+    }
 
     interface Placed {
       id: string;
@@ -127,7 +175,7 @@ export async function runOrderInvariants(seed: number, steps: number, makeSystem
 
     const expectRace = (e: unknown) => {
       // The only acceptable refusals in a race: the order moved on, or the kitchen cannot see it (yet / any more).
-      if (e instanceof ApiError && (e.code === "ILLEGAL_TRANSITION" || e.code === "NOT_FOUND")) {
+      if (e instanceof ApiError && ["ILLEGAL_TRANSITION", "NOT_FOUND", "NOT_READY", "OFFER_GONE"].includes(e.code)) {
         bump(`refused ${e.code}`);
         return;
       }
@@ -185,8 +233,12 @@ export async function runOrderInvariants(seed: number, steps: number, makeSystem
         await action.then(() => bump(`kitchen ${["accept", "reject", "start", "ready"][which]} ok`), expectRace);
       } else if (kind < 90) {
         await pick(rand, workflows).tick();
-      } else {
+      } else if (kind < 100) {
         clock.advance(intBetween(rand, 0, 40_000));
+      } else if (kind < 112) {
+        await pick(rand, dispatchers).tick();
+      } else {
+        await courierAct(pick(rand, couriers), true);
       }
     }
 
@@ -248,6 +300,11 @@ export async function runOrderInvariants(seed: number, steps: number, makeSystem
           expect(["AUTHORISED", "CAPTURED"]).toContain(pay?.state);
         }
 
+        // couriers
+        if (o.courierId !== null) expect([...COURIER_ACTIVE, "DELIVERED"]).toContain(o.state);
+        if (o.state === "PICKED_UP" || o.state === "DELIVERED") expect(o.courierId).not.toBeNull();
+        if (pay?.state === "CAPTURED") expect(pay.capturedAmount).toBe(o.total);
+
         if (final) {
           expect(isTerminal(o.state)).toBe(true);
           expect(requiredPaymentOutcome(o.state)).toContain(o.paymentState);
@@ -261,6 +318,30 @@ export async function runOrderInvariants(seed: number, steps: number, makeSystem
           bump(`final ${o.state}`);
         }
       }
+      // couriers and dispatch agree
+      const all = await Promise.all(placed.map(async (p) => (await sys.foodStore.getOrder(p.id))!));
+      for (const c of couriers) {
+        const mine = all.filter((o) => o.courierId === c.id);
+        expect(mine.filter((o) => COURIER_ACTIVE.includes(o.state)).length).toBeLessThanOrEqual(1);
+        const w = (await sys.dispatchStore.getWorker(c.id))!;
+        if (w.state === "ASSIGNED") {
+          const job = (await sys.dispatchStore.getJob(w.currentJobId!))!;
+          expect(job).toMatchObject({ state: "ASSIGNED", workerId: c.id });
+        }
+        const paid = await sys.dispatchStore.listEarnings(c.id, 10_000);
+        const delivered = mine.filter((o) => o.state === "DELIVERED");
+        expect(paid.map((e) => e.ownerId).sort()).toEqual(delivered.map((o) => o.id).sort());
+        for (const e of paid) {
+          const o = delivered.find((x) => x.id === e.ownerId)!;
+          expect(e.amount).toBe(o.deliveryFee + o.busyFee);
+        }
+      }
+      for (const job of await sys.dispatchStore.listJobs(["ASSIGNED"], 10_000)) {
+        const o = all.find((x) => x.id === job.id)!;
+        expect(o.courierId).toBe(job.workerId);
+        expect((await sys.dispatchStore.getWorker(job.workerId!))!).toMatchObject({ state: "ASSIGNED", currentJobId: job.id });
+      }
+
       if (final) {
         expect(payments.ledger().filter((p) => p.state === "AUTHORISED")).toEqual([]);
         const captured = payments.ledger().filter((p) => p.state === "CAPTURED").reduce((s, p) => s + p.amount, 0);
@@ -277,23 +358,29 @@ export async function runOrderInvariants(seed: number, steps: number, makeSystem
       if (rand() < 0.04) {
         await kitchenEdit();
       } else {
+        await couriersAlive();
         const n = intBetween(rand, 1, 3);
-        await Promise.all(Array.from({ length: n }, () => op(Math.floor(rand() * 100))));
+        await Promise.all(Array.from({ length: n }, () => op(Math.floor(rand() * 135))));
       }
       await checkInvariants(false);
     }
 
-    // drain: provider healthy, kitchens finish what they accepted, the clock passes every timeout
+    // drain: provider healthy, kitchens finish what they accepted, couriers take and deliver everything, the
+    // clock passes every timeout
     draining = true;
-    for (let round = 0; round < 40; round++) {
+    for (let round = 0; round < 400; round++) {
       for (const p of placed) {
         const o = (await sys.foodStore.getOrder(p.id))!;
         const k = kitchens.get(o.restaurantId)!;
         if (o.state === "ACCEPTED") await sys.food.kitchenStartPrep(k, o.id);
         if (o.state === "PREPARING") await sys.food.kitchenMarkReady(k, o.id);
       }
-      clock.advance(100_000);
+      clock.advance(31_000); // past offer expiry and decline cooldown, inside presence once touched
+      await couriersAlive();
       await workflows[round % 2]!.tick();
+      await dispatchers[round % 2]!.tick();
+      for (const c of couriers) await courierAct(c, false);
+      for (const c of couriers) await courierAct(c, false);
       if ((await sys.foodStore.listWorkCandidates(10_000)).length === 0) break;
     }
     await checkInvariants(true);
@@ -310,6 +397,13 @@ export const MUST_HAPPEN = [
   "refused NOT_FOUND",
   "provider transient failures",
   "kitchen menu edit",
+  "courier accept ok",
+  "courier double accept",
+  "courier decline ok",
+  "courier pickup ok",
+  "courier deliver ok",
+  "courier back online",
+  "refused NOT_READY",
   "final DELIVERED",
   "final CANCELLED",
   "final REJECTED",

@@ -8,3 +8,5 @@ export { Timeline, type TimelineStep, type StepStatus } from "./components/Timel
 export { Dialog, BottomSheet, ToastProvider, useToast } from "./components/Overlay.js";
 export { Tabs, type TabItem } from "./components/Tabs.js";
 export { AppShell, type NavItem, type AppShellProps } from "./components/AppShell.js";
+export { ConnectionBanner, CountdownRing, DEMO_STEP_M, useAutoDrive, useSecondsLeft, type ConnectionStatus, type DrivePosition, type DriveState } from "./components/Live.js";
+export { CityMap, type CityMapProps, type MapData, type MapMarker, type MapZone, type MapPoint, type MapBounds, type MarkerKind } from "./components/CityMap.js";
