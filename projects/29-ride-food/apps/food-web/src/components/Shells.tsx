@@ -4,6 +4,7 @@ import { Bike, ChefHat, ClipboardList, Home, ReceiptText, ShoppingBag, UtensilsC
 import { AppShell, ConnectionBanner, Logo, type NavItem } from "@mirvo/ui";
 import { useConnection } from "../lib/live";
 import { cartCount, useCart } from "../lib/cart";
+import { InboxButton } from "./InboxButton";
 
 const renderLink = (item: NavItem, className: string, children: ReactNode) => (
   <Link key={item.to} to={item.to} className={className} aria-current={item.active ? "page" : undefined}>
@@ -22,14 +23,27 @@ export function EaterShell({ title, back, actions, children }: { title: string; 
   const navigate = useNavigate();
   const count = cartCount(useCart());
   const nav: NavItem[] = [
-    { to: "/eat", label: "Home", icon: <Home className="h-5 w-5" aria-hidden="true" />, active: pathname === "/eat" || pathname.startsWith("/eat/r/") },
+    { to: "/eat", label: "Home", icon: <Home className="h-5 w-5" aria-hidden="true" />, active: pathname === "/eat" || pathname === "/eat/search" || pathname.startsWith("/eat/r/") },
     { to: "/eat/orders", label: "Orders", icon: <ReceiptText className="h-5 w-5" aria-hidden="true" />, active: pathname.startsWith("/eat/orders") },
     { to: "/eat/cart", label: "Cart", icon: <ShoppingBag className="h-5 w-5" aria-hidden="true" />, active: pathname === "/eat/cart" || pathname === "/eat/checkout", badge: count },
   ];
   const onBack = back === undefined ? undefined : () => (back === true ? navigate(-1) : navigate(back));
   const status = useConnection("eater");
   return (
-    <AppShell brand={brand} title={title} onBack={onBack} actions={actions} nav={nav} renderLink={renderLink} banner={<ConnectionBanner status={status} />}>
+    <AppShell
+      brand={brand}
+      title={title}
+      onBack={onBack}
+      actions={
+        <>
+          {actions}
+          <InboxButton role="eater" />
+        </>
+      }
+      nav={nav}
+      renderLink={renderLink}
+      banner={<ConnectionBanner status={status} />}
+    >
       {children}
     </AppShell>
   );
@@ -53,7 +67,12 @@ export function KitchenShell({ title, actions, children }: { title: string; acti
         </Link>
       }
       title={title}
-      actions={actions}
+      actions={
+        <>
+          {actions}
+          <InboxButton role="restaurant" />
+        </>
+      }
       nav={nav}
       renderLink={renderLink}
       banner={<ConnectionBanner status={status} />}
@@ -85,7 +104,12 @@ export function CourierShell({ title, back, actions, children }: { title: string
       }
       title={title}
       onBack={back ? () => navigate(back) : undefined}
-      actions={actions}
+      actions={
+        <>
+          {actions}
+          <InboxButton role="courier" />
+        </>
+      }
       nav={nav}
       renderLink={renderLink}
       banner={<ConnectionBanner status={status} />}

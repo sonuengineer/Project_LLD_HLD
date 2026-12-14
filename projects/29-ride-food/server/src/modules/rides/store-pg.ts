@@ -2,6 +2,8 @@
 // transaction, and unique indexes for "one trip per (rider, key)" and "one active trip per rider / driver".
 import { minorFromDb, type Trip, type TripEventRecord } from "@mirvo/core";
 import { withTx, type Pool } from "../../platform/db.js";
+import { insertOutbox } from "../../platform/outbox.js";
+import { tripEvents } from "./events.js";
 import type { InsertTripResult, RideStore, TripPatch, TripTransition } from "./store.js";
 
 interface TripRow {
@@ -133,7 +135,9 @@ export class PgRideStore implements RideStore {
             t.state,
             new Date(t.requestedAt),
           ]);
-          return { ok: true as const, trip: toTrip(ins.rows[0]), created: true };
+          const trip = toTrip(ins.rows[0]);
+          await insertOutbox(c, [tripEvents.requested(trip)]);
+          return { ok: true as const, trip, created: true };
         }
         const existing = await c.query<TripRow>("SELECT * FROM rides.trips WHERE rider_id = $1 AND idempotency_key = $2", [t.riderId, t.idempotencyKey]);
         return { ok: true as const, trip: toTrip(existing.rows[0]!), created: false };
@@ -197,17 +201,24 @@ export class PgRideStore implements RideStore {
          SELECT $1, COALESCE(MAX(seq), 0) + 1, $2, $3, $4, $5 FROM rides.trip_events WHERE trip_id = $1`,
         [input.id, input.from, input.to, new Date(input.at), input.actor],
       );
-      return toTrip(r.rows[0]);
+      const t = toTrip(r.rows[0]);
+      await insertOutbox(c, [tripEvents.moved(t, input.from, input.actor, input.at)]);
+      return t;
     });
   }
 
   async updatePayment(id: string, expectedVersion: number, patch: Pick<TripPatch, "paymentState" | "paymentId">, at: number) {
     const p = patchSql(patch, 4);
-    const r = await this.pool.query<TripRow>(
-      `UPDATE rides.trips SET version = version + 1, updated_at = $3${p.sql} WHERE id = $1 AND version = $2 RETURNING *`,
-      [id, expectedVersion, new Date(at), ...p.values],
-    );
-    return r.rows[0] ? toTrip(r.rows[0]) : null;
+    return withTx(this.pool, async (c) => {
+      const r = await c.query<TripRow>(
+        `UPDATE rides.trips SET version = version + 1, updated_at = $3${p.sql} WHERE id = $1 AND version = $2 RETURNING *`,
+        [id, expectedVersion, new Date(at), ...p.values],
+      );
+      if (!r.rows[0]) return null;
+      const t = toTrip(r.rows[0]);
+      await insertOutbox(c, [tripEvents.payment(t, at)]);
+      return t;
+    });
   }
 
   async rate(id: string, riderId: string, stars: number, at: number) {
@@ -221,7 +232,7 @@ export class PgRideStore implements RideStore {
 
   async listWorkCandidates(limit: number) {
     const r = await this.pool.query<TripRow>(
-      "SELECT * FROM rides.trips WHERE state IN ('REQUESTED', 'SEARCHING') OR payment_state = 'AUTHORISED' ORDER BY updated_at LIMIT $1",
+      "SELECT * FROM rides.trips WHERE state IN ('REQUESTED', 'SEARCHING') OR payment_state IN ('AUTHORISED', 'PENDING') ORDER BY updated_at LIMIT $1",
       [limit],
     );
     return r.rows.map(toTrip);

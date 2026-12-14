@@ -4,6 +4,11 @@ import type { TopicAuthorizer } from "./server.js";
 
 export { RealtimeServer, DEFAULT_REALTIME, type LocationSink, type RealtimeOptions, type RealtimeStats, type TopicAuthorizer } from "./server.js";
 
+/** The inbox a signed-in account reads: a kitchen shares its restaurant's inbox, everyone else has their own. */
+export function inboxRecipient(account: AccountView): string {
+  return account.role === "restaurant" && account.restaurantId ? `restaurant:${account.restaurantId}` : account.id;
+}
+
 /** Who may follow which topic. Trip and order checks are asked of their owning modules. */
 export function topicAuthorizer(deps: {
   canFollowTrip: (account: AccountView, id: string) => Promise<boolean>;
@@ -22,6 +27,11 @@ export function topicAuthorizer(deps: {
         return account.role === "restaurant" && account.restaurantId === id;
       case "worker":
         return (account.role === "driver" || account.role === "courier") && account.id === id;
+      case "menu":
+        // public menu changes (price, availability): anyone may follow a restaurant
+        return true;
+      case "inbox":
+        return id === inboxRecipient(account);
       default:
         return false;
     }

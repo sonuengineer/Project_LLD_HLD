@@ -2,7 +2,7 @@
 // body limit, authentication, roles, idempotency, error shape) is wired here once; modules only add routes.
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import express, { type Express } from "express";
+import express, { type Express, type RequestHandler, type Router } from "express";
 import type { Clock } from "@mirvo/core";
 import { ApiError, errorHandler, type Logger } from "./platform/errors.js";
 import { authenticate, securityHeaders } from "./platform/gateway.js";
@@ -15,6 +15,7 @@ import { geoRoutes } from "./modules/geo/index.js";
 import { pricingRoutes, type PricingService } from "./modules/pricing/index.js";
 import { dispatchRoutes, type DispatchService } from "./modules/dispatch/index.js";
 import { rideRoutes, type RideService } from "./modules/rides/index.js";
+import { opsRoutes, type OpsDeps } from "./modules/ops/index.js";
 
 export interface AppDeps {
   identity: IdentityService;
@@ -27,6 +28,12 @@ export interface AppDeps {
   log: Logger;
   /** A built web app (apps/food-web or apps/ride-web) to serve: local run and the Playwright run. In production Caddy serves them. */
   staticDir?: string;
+  /** Stage 3 ops endpoints (DLQ, outbox, refunds); absent -> not mounted. */
+  ops?: OpsDeps;
+  /** More module routes mounted under /api/v1 (search, inbox). */
+  routes?: Router[];
+  /** Runs after authentication, before every route (the rate limiter). */
+  limiter?: RequestHandler;
 }
 
 const CSP = [
@@ -53,6 +60,7 @@ export function createApp(deps: AppDeps): Express {
   const api = express.Router();
   api.use(express.json({ limit: "32kb" }));
   api.use(authenticate(deps.identity.authenticate));
+  if (deps.limiter) api.use(deps.limiter);
   api.get("/health", (_req, res) => {
     res.json({ ok: true });
   });
@@ -63,6 +71,8 @@ export function createApp(deps: AppDeps): Express {
   api.use(foodRoutes(deps.food, guard));
   api.use(dispatchRoutes(deps.dispatch, guard));
   api.use(rideRoutes(deps.rides, guard));
+  for (const extra of deps.routes ?? []) api.use(extra);
+  if (deps.ops) api.use(opsRoutes(deps.ops));
   api.use((_req, _res, next) => next(new ApiError(404, "NOT_FOUND", "No such endpoint")));
   api.use(errorHandler(deps.log));
   app.use("/api/v1", (_req, res, next) => {

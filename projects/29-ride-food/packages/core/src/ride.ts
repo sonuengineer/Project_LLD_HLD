@@ -6,8 +6,9 @@ import type { Bounds, LatLng } from "./geo.js";
 import type { Minor } from "./money.js";
 import type { PaymentState } from "./order-state.js";
 import type { TripActor, TripState } from "./trip-state.js";
+import type { PaymentProgress } from "./saga.js";
 
-export const RIDE_PAYMENT_METHODS = ["demo_card", "demo_card_declined"] as const;
+export const RIDE_PAYMENT_METHODS = ["demo_card", "demo_card_declined", "demo_card_slow", "demo_card_capture_fails"] as const;
 export type RidePaymentMethod = (typeof RIDE_PAYMENT_METHODS)[number];
 
 export interface RidePoint extends LatLng {
@@ -126,6 +127,8 @@ export interface TripView extends Trip {
   driverOnline: boolean | null;
   /** Road time from the driver to the pickup (MATCHED) or to the drop (ON_TRIP). */
   etaS: number | null;
+  /** The payment saga behind the trip (stage 3). Null before it first ran. */
+  paymentProgress: PaymentProgress | null;
 }
 
 export interface OfferView {
@@ -233,7 +236,7 @@ export type ServerMessage =
   | { type: "pong"; serverTime: number }
   | { type: "subscribed"; topic: string }
   /** Something about the topic changed: fetch the current state over HTTP (one place for shapes and access rules). */
-  | { type: "changed"; topic: string; kind: "trip" | "order" | "offer" | "worker" | "board"; id: string; state?: string; version?: number }
+  | { type: "changed"; topic: string; kind: "trip" | "order" | "offer" | "worker" | "board" | "menu" | "inbox"; id: string; state?: string; version?: number }
   | { type: "pos"; topic: string; workerId: string; lat: number; lng: number; heading: number | null; at: number }
   | { type: "presence"; topic: string; workerId: string; online: boolean }
   | { type: "error"; code: string; message: string; topic?: string };

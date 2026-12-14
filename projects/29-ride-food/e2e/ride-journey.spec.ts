@@ -76,7 +76,7 @@ test("a rider books, a driver in another tab accepts, drives, ends; the rider pa
   await expect(rider.getByRole("heading", { level: 1, name: "You have arrived" })).toBeVisible({ timeout: 10_000 });
   const receipt = rider.getByRole("region", { name: "Receipt" });
   await expect(receipt).toBeVisible();
-  await expect(receipt.getByText("Paid")).toBeVisible({ timeout: 10_000 });
+  await expect(receipt.getByText("Paid", { exact: true })).toBeVisible({ timeout: 10_000 });
   await rider.getByRole("button", { name: "5 stars" }).click();
   await expect(rider.getByText(/You rated this ride 5 of 5/)).toBeVisible();
 

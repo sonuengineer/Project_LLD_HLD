@@ -20,6 +20,7 @@ import { WS_MAX_MESSAGE_BYTES, WS_PATH, type AccountView, type Clock, type Clien
 import type { Bus } from "../../platform/bus.js";
 import type { Logger } from "../../platform/errors.js";
 import type { Authenticate } from "../../platform/gateway.js";
+import { MessageBudget } from "../../platform/ratelimit.js";
 
 export type TopicAuthorizer = (account: AccountView, topic: string) => Promise<boolean>;
 
@@ -42,6 +43,9 @@ export interface RealtimeOptions {
   dropBufferedBytes: number;
   /** Minimum gap between two accepted location pings from one connection. */
   minLocGapMs: number;
+  /** Stage 3: per-connection message budget (token bucket): burst and refill per second. Past it: RATE_LIMITED, then closed. */
+  msgBurst: number;
+  msgPerSec: number;
 }
 
 export const DEFAULT_REALTIME: RealtimeOptions = {
@@ -54,9 +58,11 @@ export const DEFAULT_REALTIME: RealtimeOptions = {
   maxBufferedBytes: 64 * 1024,
   dropBufferedBytes: 1024 * 1024,
   minLocGapMs: 200,
+  msgBurst: 40,
+  msgPerSec: 10,
 };
 
-const TOPIC_RE = /^(trip|order|kitchen|worker):[A-Za-z0-9_-]{1,64}$/;
+const TOPIC_RE = /^((trip|order|kitchen|worker|menu):[A-Za-z0-9_-]{1,64}|inbox:(restaurant:)?[A-Za-z0-9_-]{1,64})$/;
 const WORKER_ROLES = new Set(["driver", "courier"]);
 
 interface Conn {
@@ -70,6 +76,8 @@ interface Conn {
   helloTimer: NodeJS.Timeout | null;
   /** Messages of one connection are handled in order (a sub right after hello waits for the hello to finish). */
   chain: Promise<void>;
+  budget: MessageBudget;
+  overBudget: number;
 }
 
 export interface RealtimeStats {
@@ -145,7 +153,7 @@ export class RealtimeServer {
   // ---- connection life cycle -----------------------------------------------------------------------------------
 
   private open(ws: WebSocket): void {
-    const c: Conn = { ws, account: null, topics: new Set(), pending: new Map(), alive: true, lastLoc: 0, helloTimer: null, chain: Promise.resolve() };
+    const c: Conn = { ws, account: null, topics: new Set(), pending: new Map(), alive: true, lastLoc: 0, helloTimer: null, chain: Promise.resolve(), budget: new MessageBudget(this.opts.msgBurst, this.opts.msgPerSec, () => this.deps.clock.now()), overBudget: 0 };
     this.conns.add(c);
     c.helloTimer = setTimeout(() => ws.close(4408, "hello timeout"), this.opts.helloTimeoutMs);
     ws.on("pong", () => {
@@ -154,6 +162,11 @@ export class RealtimeServer {
     ws.on("message", (data: RawData, isBinary: boolean) => {
       c.alive = true;
       if (isBinary) return this.fail(c, "BAD_MESSAGE", "Text frames only");
+      if (!c.budget.take()) {
+        // a flooding client: tell it, and close it if it keeps going (it reconnects and re-reads)
+        if (++c.overBudget > this.opts.msgBurst) return ws.close(4429, "rate limited");
+        return this.fail(c, "RATE_LIMITED", "Too many messages");
+      }
       const raw = data.toString();
       c.chain = c.chain
         .then(() => this.onMessage(c, raw))

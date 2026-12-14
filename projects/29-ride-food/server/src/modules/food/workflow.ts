@@ -1,11 +1,21 @@
-// Order workflow, run in process on a timer. It does the work that stage 3 moves to the worker saga: authorise the
-// payment, time out a silent kitchen, make sure every accepted order has a delivery job in dispatch (stage 2: real
-// couriers replaced the stage-1 pick-up / deliver stub), capture on delivery, void on cancel / reject. Every step is a conditional write, so two
-// workflow instances (or a workflow racing an eater) cannot both apply a step, and every provider call is idempotent
-// by order id, so repeating a step after a failure never creates a second hold or a second capture.
-import { applyOrderEvent, canMovePayment, pendingPaymentAction, type Clock, type Order, type OrderActor, type OrderEvent, type PaymentState } from "@mirvo/core";
+// Order workflow (stage 3): the food payment saga plus the order's own timers. The saga (payments/saga.ts) runs
+// the owed payment step -- authorise, resolve an unknown outcome, capture on delivery, void on cancel / reject,
+// refund on an ops request -- with backoff, unknown-outcome lookup and the DLQ for a payment that needs a person.
+// The workflow adds the timers: reject an order the kitchen ignored, and make sure every accepted order has a
+// delivery job. It runs from the worker's stream consumer (an order event -> run(orderId)) and from a sweep timer
+// (tick) that catches whatever an event did not: sagas whose backoff ran out, timeouts, a lost event.
+import {
+  applyOrderEvent,
+  pendingPaymentAction,
+  type Clock,
+  type Order,
+  type OrderActor,
+  type OrderEvent,
+  type PaymentState,
+} from "@mirvo/core";
 import type { Logger } from "../../platform/errors.js";
-import type { PaymentsPort } from "../payments/index.js";
+import { MemorySagaStore } from "../../platform/saga-store.js";
+import { PaymentSagaRunner, type PaymentsPort, type SagaOwner, type SagaRunnerDeps } from "../payments/index.js";
 import { COURIER_STATES, type FoodStore, type OrderPatch } from "./store.js";
 
 export interface WorkflowTimings {
@@ -20,30 +30,86 @@ export interface DeliveryJobs {
   ensureDeliveryJob(o: Order): Promise<void>;
 }
 
-export class OrderWorkflow {
-  private running = false;
+export type WorkflowDeps = Partial<Omit<SagaRunnerDeps, "payments" | "clock" | "log">>;
+
+class OrderPayments implements SagaOwner<Order> {
+  readonly kind = "food_order" as const;
+  readonly ref = "order" as const;
+  readonly aggregate = "order" as const;
 
   constructor(
     private readonly store: FoodStore,
-    private readonly payments: PaymentsPort,
+    private readonly clock: Clock,
+  ) {}
+
+  load(id: string) {
+    return this.store.getOrder(id);
+  }
+  action(o: Order, refundRequested: boolean) {
+    return pendingPaymentAction(o.state, o.paymentState, refundRequested);
+  }
+  awaitingAuth(o: Order) {
+    return o.state === "PLACED";
+  }
+  holdAmount(o: Order) {
+    return o.total;
+  }
+  captureAmount(o: Order) {
+    return o.total;
+  }
+  private move(o: Order, event: OrderEvent, actor: OrderActor, patch?: OrderPatch): Promise<Order | null> {
+    const t = applyOrderEvent(o.state, event, actor);
+    if (!t.ok) return Promise.resolve(null);
+    return this.store.transition({ id: o.id, expectedVersion: o.version, from: o.state, to: t.to, actor, at: this.clock.now(), patch });
+  }
+  authorised(o: Order, paymentId: string) {
+    return this.move(o, "AUTHORISE", "system", { paymentState: "AUTHORISED", paymentId });
+  }
+  declined(o: Order, paymentId: string | null) {
+    return this.move(o, "DECLINE", "system", { paymentState: "DECLINED", closeReason: "PAYMENT_DECLINED", ...(paymentId ? { paymentId } : {}) });
+  }
+  setPayment(o: Order, to: PaymentState, paymentId?: string) {
+    return this.store.updatePayment(o.id, o.version, { paymentState: to, ...(paymentId === undefined ? {} : { paymentId }) }, this.clock.now());
+  }
+}
+
+export class OrderWorkflow {
+  private running = false;
+  readonly saga: PaymentSagaRunner<Order>;
+
+  constructor(
+    private readonly store: FoodStore,
+    payments: PaymentsPort,
     private readonly clock: Clock,
     private readonly timings: WorkflowTimings,
     private readonly log: Logger,
     private readonly deliveries: DeliveryJobs | null = null,
-  ) {}
+    deps: WorkflowDeps = {},
+  ) {
+    this.saga = new PaymentSagaRunner(new OrderPayments(store, clock), {
+      sagas: deps.sagas ?? new MemorySagaStore(),
+      dlq: deps.dlq ?? null,
+      random: deps.random,
+      payments,
+      clock,
+      log,
+    });
+  }
 
-  /** One pass over the orders that may owe work. Re-entrant calls are skipped (the timer may fire during a slow pass). */
+  /** One sweep over the orders that may owe work and the sagas whose backoff ran out. Re-entrant calls are skipped. */
   async tick(): Promise<number> {
     if (this.running) return 0;
     this.running = true;
     let steps = 0;
     try {
-      for (const o of await this.store.listWorkCandidates(200)) {
+      const ids = new Set((await this.store.listWorkCandidates(200)).map((o) => o.id));
+      for (const id of await this.saga.due(200)) ids.add(id);
+      for (const id of ids) {
         try {
-          if (await this.step(o)) steps++;
+          if (await this.run(id)) steps++;
         } catch (e) {
           // Left for the next tick: every step is safe to repeat.
-          this.log({ level: "warn", msg: "workflow step failed", orderId: o.id, state: o.state, error: (e as Error).message });
+          this.log({ level: "warn", msg: "workflow step failed", orderId: id, error: (e as Error).message });
         }
       }
     } finally {
@@ -52,68 +118,30 @@ export class OrderWorkflow {
     return steps;
   }
 
+  /** Everything owed for one order now (the stream consumer calls this per order event). */
+  async run(id: string): Promise<boolean> {
+    const o = await this.store.getOrder(id);
+    return o ? this.step(o) : false;
+  }
+
   /** Does at most a chain of steps for one order. Returns true if anything changed. */
   async step(o: Order): Promise<boolean> {
+    let changed = await this.saga.run(o.id);
+    const cur = changed ? await this.store.getOrder(o.id) : o;
+    if (!cur) return changed;
     const now = this.clock.now();
-    switch (pendingPaymentAction(o.state, o.paymentState)) {
-      case "authorise":
-        return this.authorise(o);
-      case "capture":
-        return this.settle(o, "capture");
-      case "void":
-        return this.settle(o, "void");
-      case null:
-        break;
+    if (cur.state === "AUTHORISED" && now - cur.updatedAt >= this.timings.kitchenTimeoutMs) {
+      const t = applyOrderEvent(cur.state, "KITCHEN_TIMEOUT", "system");
+      const u = t.ok
+        ? await this.store.transition({ id: cur.id, expectedVersion: cur.version, from: cur.state, to: t.to, actor: "system", at: now, patch: { closeReason: "KITCHEN_TIMEOUT" } })
+        : null;
+      if (u) await this.saga.run(u.id); // release the hold right away
+      return changed || u !== null;
     }
-    if (o.state === "AUTHORISED" && now - o.updatedAt >= this.timings.kitchenTimeoutMs) {
-      const u = await this.move(o, "KITCHEN_TIMEOUT", "system", { closeReason: "KITCHEN_TIMEOUT" });
-      if (u) await this.step(u); // release the hold right away
-      return u !== null;
-    }
-    if (this.deliveries && o.courierId === null && COURIER_STATES.includes(o.state)) {
+    if (this.deliveries && cur.courierId === null && COURIER_STATES.includes(cur.state)) {
       // createJob is idempotent (job id = order id): this only matters if the job was lost between two writes
-      await this.deliveries.ensureDeliveryJob(o);
-      return false;
+      await this.deliveries.ensureDeliveryJob(cur);
     }
-    return false;
-  }
-
-  private async move(o: Order, event: OrderEvent, actor: OrderActor, patch?: OrderPatch): Promise<Order | null> {
-    const t = applyOrderEvent(o.state, event, actor);
-    if (!t.ok) return null;
-    return this.store.transition({ id: o.id, expectedVersion: o.version, from: o.state, to: t.to, actor, at: this.clock.now(), patch });
-  }
-
-  private async setPayment(o: Order, to: PaymentState, paymentId?: string): Promise<Order | null> {
-    if (!canMovePayment(o.paymentState, to)) return null;
-    return this.store.updatePayment(o.id, o.version, { paymentState: to, ...(paymentId === undefined ? {} : { paymentId }) }, this.clock.now());
-  }
-
-  private async authorise(o: Order): Promise<boolean> {
-    const res = await this.payments.authorise({ reference: o.id, amount: o.total, method: o.paymentMethod });
-    if (res.status === "DECLINED") {
-      return (await this.move(o, "DECLINE", "system", { paymentState: "DECLINED", closeReason: "PAYMENT_DECLINED" })) !== null;
-    }
-    const moved = await this.move(o, "AUTHORISE", "system", { paymentState: "AUTHORISED", paymentId: res.paymentId });
-    if (moved) return true;
-    // Lost the race: the order changed while the provider answered (typically the eater cancelled). Record the hold
-    // we now know about, so the compensation below releases it instead of leaving money held.
-    const cur = await this.store.getOrder(o.id);
-    if (cur && cur.state !== "PLACED" && cur.paymentState === "NONE") {
-      const recorded = await this.setPayment(cur, "AUTHORISED", res.paymentId);
-      if (recorded) await this.step(recorded);
-      return recorded !== null;
-    }
-    return false;
-  }
-
-  private async settle(o: Order, op: "capture" | "void"): Promise<boolean> {
-    if (o.paymentId === null) {
-      return (await this.setPayment(o, "ATTENTION")) !== null;
-    }
-    const result = op === "capture" ? await this.payments.capture(o.paymentId, o.total) : await this.payments.void(o.paymentId);
-    const to: PaymentState = result === "NOT_FOUND" ? "ATTENTION" : op === "capture" ? "CAPTURED" : "VOIDED";
-    if (to === "ATTENTION") this.log({ level: "error", msg: "payment unknown to the provider", orderId: o.id, paymentId: o.paymentId });
-    return (await this.setPayment(o, to)) !== null;
+    return changed;
   }
 }

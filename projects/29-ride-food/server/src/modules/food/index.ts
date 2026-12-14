@@ -8,3 +8,4 @@ export { foodRoutes } from "./routes.js";
 export type { FoodStore } from "./store.js";
 export { PublishingFoodStore } from "./publishing-store.js";
 export type { DeliveryJobs } from "./workflow.js";
+export { OutboxFoodStore, orderEvents, menuEvents } from "./events.js";

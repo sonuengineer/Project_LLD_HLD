@@ -260,8 +260,14 @@ describe("trip state machine", () => {
     expect(pendingTripPaymentAction("NO_DRIVERS", "AUTHORISED", 0)).toBe("void");
     expect(pendingTripPaymentAction("ON_TRIP", "AUTHORISED", 0)).toBeNull();
     expect(pendingTripPaymentAction("COMPLETED", "CAPTURED", 0)).toBeNull();
-    expect(requiredTripPaymentOutcome("COMPLETED", 0)).toEqual(["CAPTURED"]);
-    expect(requiredTripPaymentOutcome("CANCELLED", 5000)).toEqual(["CAPTURED"]);
+    // stage 3: an unknown outcome is resolved first, whatever the trip did meanwhile; refunds only on request
+    for (const s of ["REQUESTED", "SEARCHING", "COMPLETED", "CANCELLED", "NO_DRIVERS"] as const) expect(pendingTripPaymentAction(s, "PENDING", 0)).toBe("resolve");
+    expect(pendingTripPaymentAction("COMPLETED", "CAPTURED", 0, true)).toBe("refund");
+    expect(pendingTripPaymentAction("CANCELLED", "CAPTURED", 5000, true)).toBe("refund");
+    expect(pendingTripPaymentAction("ON_TRIP", "AUTHORISED", 0, true)).toBeNull();
+    expect(pendingTripPaymentAction("COMPLETED", "REFUNDED", 0, true)).toBeNull();
+    expect(requiredTripPaymentOutcome("COMPLETED", 0)).toEqual(["CAPTURED", "REFUNDED"]);
+    expect(requiredTripPaymentOutcome("CANCELLED", 5000)).toEqual(["CAPTURED", "REFUNDED"]);
     expect(requiredTripPaymentOutcome("CANCELLED", 0)).toContain("VOIDED");
     expect(requiredTripPaymentOutcome("ON_TRIP", 0)).toBeNull();
   });

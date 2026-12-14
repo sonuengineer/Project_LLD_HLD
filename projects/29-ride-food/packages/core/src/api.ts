@@ -5,6 +5,7 @@ import type { City, Menu, Restaurant } from "./food.js";
 import type { Minor } from "./money.js";
 import type { Order, PaymentMethod, RejectReason } from "./order.js";
 
+
 export const ROLES = ["eater", "restaurant", "rider", "driver", "courier", "ops"] as const;
 export type Role = (typeof ROLES)[number];
 /** Roles a guest can become (ops arrives with the ops console in stage 4). */
@@ -96,4 +97,25 @@ export interface ApiErrorBody {
     requestId: string;
     details?: unknown;
   };
+}
+
+// ---- stage 3: in-app notifications (the inbox behind the bell) -------------------------------------------------
+
+export interface InboxItemView {
+  id: string;
+  /** The notification type ("order_delivered", "trip_matched", ...). */
+  typeId: string;
+  title: string | null;
+  body: string;
+  /** Where the item leads in the app ("/orders/<id>", "/trips/<id>"); null for none. */
+  link: string | null;
+  createdAt: number;
+  readAt: number | null;
+}
+
+export interface InboxPageView {
+  items: InboxItemView[];
+  /** Opaque; pass it back for the next (older) page. Null: no more. */
+  nextCursor: string | null;
+  unread: number;
 }

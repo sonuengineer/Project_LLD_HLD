@@ -19,10 +19,12 @@ cache, limits, presence), React + Vite + Tailwind apps with a shared design syst
 ratelimit-kit, cache-kit, notification-system and payments service, deployed on one Oracle A1 ARM server behind
 Caddy.
 
-**Status (2026-12-14): stage 2 done -- Mirvo Ride end to end and the Mirvo Food courier on real dispatch, still one
-process.** Open from stage 2: the private deploy rehearsal on A1 and its RAM numbers (PLAN decision S2-20). The
-simulator, Ops, Redis, the process split and 09-payments come in later stages. See [PLAN.md](PLAN.md) for scope,
-design and the decisions log (section 10: S1-*, S2-*).
+**Status (2026-12-15): stage 3 done -- reliability: transactional outbox, Redis Streams with consumer groups, inbox
+dedupe, DLQ with replay, payment sagas with compensations against the real 09-payments service (behind a chaos
+proxy), resilience-kit / ratelimit-kit / cache-kit, Postgres full-text search, and an in-app notifications inbox built
+on 21-notification.** Still open: the private deploy rehearsal on A1 and its RAM numbers (PLAN S2-20). The simulator,
+Mirvo Ops and observability are stage 4. See [PLAN.md](PLAN.md) for scope, design and the decisions log (section 10:
+S1-*, S2-*, S3-*).
 
 ## What is built
 
@@ -46,6 +48,31 @@ design and the decisions log (section 10: S1-*, S2-*).
   surge badge and pickup ETA, demo card), trip screen (searching, driver card with car and plate, live car on the map,
   arrived, on trip, receipt, rating, cancel with the fee stated first), ride history; driver app (start, online /
   offline, surge zones, offer with countdown, auto-drive to pickup, arrived / start / end, trips, earnings).
+
+### Added in stage 3
+
+- `server/src/platform`: `outbox` (same-transaction events, SKIP LOCKED relay, LISTEN / NOTIFY wake-up),
+  `streams` (Redis Streams and an in-memory twin), `consumer` (groups, XAUTOCLAIM reclaim, DLQ after 5 deliveries),
+  `inbox` (dedupe), `dlq` (audit table, replay / discard once), `saga-store`, `trace` (traceparent in every
+  message), `ratelimit`, `redis` (client and cross-process bus).
+- `modules/payments`: `PaymentSagaRunner` (authorise, resolve-by-lookup, capture / void / refund with per-round keys,
+  backoff, ATTENTION + DLQ), `Payments09` (the real 09 service through resilience-kit), `FakePayments` (memory mode,
+  fault injection). `server/src/chaos`: the chaos proxy.
+- `modules/search` (Postgres FTS + pg_trgm, memory twin), `modules/catalog-cache` (cache-kit, invalidated by menu
+  events), `modules/notifications` (21-notification + durable inbox), `modules/ops` (DLQ, outbox, sagas, streams,
+  refunds; `OPS_TOKEN` only).
+- `worker.ts` / `main-worker.ts`: the relay, the consumer groups (`food-saga`, `ride-saga`, `notify`, `menu-cache`,
+  `menu-search`), saga sweeps, pruning. Migrations 007 (outbox, inbox, DLQ audit, sagas, settings, PENDING /
+  REFUNDED payment states), 008 (search), 009 (notifications inbox).
+- Apps: search screen with typo correction and recent searches (`/eat/search`), notifications bell and inbox in every
+  app, honest payment status (confirming, retrying with a countdown, on hold, charged, releasing, refunded, needs
+  attention), four demo cards (approved, declined, slow bank, capture fails), "courier delayed", live menu updates.
+
+| Area | Endpoints |
+|---|---|
+| Search | `GET /cities/:cityId/search?q=` |
+| Inbox | `GET /inbox`, `POST /inbox/:id/read`, `POST /inbox/read-all {upTo}`; WebSocket topics `inbox:<recipient>`, `menu:<restaurantId>` |
+| Ops (`X-Ops-Token`) | `GET /ops/dlq`, `POST /ops/dlq/:id/replay`, `POST /ops/dlq/:id/discard`, `GET /ops/outbox`, `POST /ops/outbox/republish`, `GET /ops/sagas?state=`, `GET /ops/streams`, `POST /ops/orders/:id/refund`, `POST /ops/trips/:id/refund` |
 
 ### API added in stage 2
 
@@ -83,17 +110,47 @@ Production-like (one process serving one built app): `npm run build`, then
 use Postgres (migrations and seed run on start) and `QUOTE_SECRET` (16+ characters) whenever more than one process
 signs quotes. Timers: `WORKFLOW_TICK_MS`, `DISPATCH_TICK_MS` (1000), `SURGE_TICK_MS` (30000).
 
-## Tests (2026-12-15, stage 2)
+### Stage 3: Redis, the worker and the real 09-payments
+
+In memory mode (`npm run dev`) everything runs in one process with in-memory streams, cache and a fake payment
+provider -- no Docker needed. The production-like setup:
+
+```
+docker compose -f ../../infra/docker-compose.yml up -d postgres redis      # repo infra: 55432 / 56379
+docker compose -f deploy/payments-test.compose.yml up -d --wait            # 09-payments (its local p09-* images) on 127.0.0.1:58109
+npm run build
+CHAOS_TARGET=http://127.0.0.1:58109 CHAOS_TOKEN=<16+ chars> node server/dist/main-chaos-proxy.js   # :4299
+DATABASE_URL=postgres://bp:bp_dev_password@127.0.0.1:55432/<db> REDIS_URL=redis://127.0.0.1:56379 \
+  PAYMENTS_URL=http://127.0.0.1:4299 PAYMENTS_ADMIN_TOKEN=p29-pay-test-admin-token OPS_TOKEN=<16+ chars> \
+  ROLES=api STATIC_DIR=apps/food-web/dist npm start
+DATABASE_URL=... REDIS_URL=... PAYMENTS_URL=... PAYMENTS_ADMIN_TOKEN=... node server/dist/main-worker.js
+```
+
+- Without `ROLES=api` the API process runs the worker itself (one process is enough locally).
+- `PAYMENTS_ADMIN_TOKEN` lets Mirvo create its 09 merchant once (key kept in `platform.settings`); or pass
+  `PAYMENTS_API_KEY` (+ `PAYMENTS_MERCHANT_ID`). Without `PAYMENTS_URL` the fake provider is used.
+- Chaos: `curl -X POST -H "X-Chaos-Token: ..." -d "{\"mode\":\"down\",\"ttlMs\":30000}" http://127.0.0.1:4299/__chaos`
+  (modes `pass`, `down`, `blackhole`; `latencyMs`, `errorRate`). Orders then show "confirming payment" / "retrying",
+  and resolve by lookup when 09 is back.
+- Demo cards: approved (`tok_visa`), declined (`tok_declined`), slow bank (`tok_slow`), capture fails
+  (`tok_capture_fails` -> the order ends in "needs attention" and an entry in `GET /ops/dlq`; replay it with
+  `POST /ops/dlq/:id/replay`).
+- Limits: `RATE_READ_BURST` / `RATE_READ_PER_SEC` / `RATE_WRITE_BURST` / `RATE_WRITE_PER_SEC`; `STREAM_POLL_MS` (250).
+- Stop afterwards: `docker compose -f deploy/payments-test.compose.yml down -v` and
+  `docker compose -f ../../infra/docker-compose.yml stop postgres redis`.
+
+## Tests (2026-12-15, stage 3)
 
 | Suite | Command | Result |
 |---|---|---|
 | Typecheck (strict) | `npm run typecheck` | clean |
-| Unit: core (geohash vectors, geo index = brute force, A* = Dijkstra, surge, fares), sdk (realtime client), server (HTTP contracts for food and rides, randomized order and ride invariants with competing dispatchers, real-socket WebSocket tests, store guards) | `npm test` (project `unit`) | 159 passed (core 56, sdk 10, server 93) |
-| Component / screen (ui package + every food-web and ride-web screen against the real in-memory API and WebSocket) | `npm test` (project `ui`) | 108 passed (ui 22, food-web 61, ride-web 25) |
-| Postgres integration (infra compose, port 55432; creates and drops `p29_ride_food_test`) | `npm run test:int` | 55 passed (food + ride contracts on Postgres, order and ride invariants, order races, dispatch accept / offer races) |
-| Playwright, 390 px and 1280 px (food: three-tab eater + kitchen + courier journey; ride: two-tab rider + driver journey; loading / empty / error+retry on every list screen; WebSocket banner when the socket is refused; axe WCAG 2.1 AA on every screen) | `npm run test:e2e` | 48 passed (food 15 + ride 9, per viewport) |
-| Mutation check | `npm run mutate` | 100 mutants, 100 caught (52 stage-1 incl. W5 rewritten + 48 stage-2; first stage-2 run had 10 survivors, each closed with a test -- PLAN S2-21) |
+| Unit: core (state machines incl. the 8 payment states, saga backoff, search ranking), sdk (Retry-After, inbox), server (HTTP contracts, randomized order and ride invariants with payment fault injection -- lost request, lost reply, duplicate, refusal -- and DLQ replay in the drain, payment saga, outbox / consumer / DLQ / inbox crash tests, stage-3 API: search, cache, inbox, ops, 429; Payments09 against a scripted 09) | `npm test` (project `unit`) | 224 passed (core 64, sdk 14, server 146) |
+| Component / screen (ui package + every food-web and ride-web screen against the real in-memory API; payment status, inbox, search) | `npm test` (project `ui`) | 151 passed (ui 34, food-web 83, ride-web 34) |
+| Postgres + Redis integration (infra compose, 55432 / 56379; creates and drops `p29_ride_food_test`, prefixes its Redis keys) | `npm run test:int` | 80 passed in 9 files (stage 1-2 suites + outbox relay crash / SKIP LOCKED / NOTIFY, Redis Streams groups / XAUTOCLAIM / DLQ, search on Postgres = memory oracle) |
+| Real 09-payments behind the chaos proxy (`deploy/payments-test.compose.yml`, started and removed by the suite) | `npm run test:pay` | 13 passed (adapter 9: keys replay, uuid5 id, tok_declined / tok_capture_fails / tok_flaky / tok_slow, down, lost reply, latency, error rate; sagas 4: capture + refund once, refusals -> ATTENTION -> replay once, 09 down while authorising -> PENDING -> lookup, ride void) |
+| Playwright, 390 px and 1280 px (stage 1-2 journeys and states; stage 3: search with typo, inbox for eater and kitchen, live menu price, slow card, ride demo cards and inbox; axe WCAG 2.1 AA) | `npm run test:e2e` | 60 passed (food 19 + ride 11, per viewport) |
+| Mutation check | `npm run mutate` | 125 mutants, 125 caught (100 stage 1-2 with C4 / W1-W5 re-pointed to the stage-3 code; 25 stage-3: 22 server / core + 3 UI payment status). Full run: 122 caught, 3 survived (SG4, SG7, NT1); each was closed with a test and the three re-run with `--only` are caught (PLAN S3-23). OB1 is caught by a timeout (the relay re-sends forever) |
 
 Lint: none configured (decision S1-20). Build: the MapLibre chunk (802 KB, 218 KB gzipped) loads only on screens with a
 map; ride-web initial JS (react, app, radix, query) about 109 KB gzipped. Deploy rehearsal on A1 (RAM / CPU on ARM):
-NOT DONE -- open (S2-20).
+NOT DONE -- open (S2-20); stage 3 adds Redis, the worker process and the 09-payments stack to measure.

@@ -1,17 +1,23 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
 import { Printer } from "lucide-react";
-import { Button, Card, EmptyState, ErrorState, LoadingRegion, LogoMark, Skeleton, buttonClasses } from "@mirvo/ui";
+import { Button, Card, EmptyState, ErrorState, LoadingRegion, LogoMark, PaymentStatus, Skeleton, buttonClasses } from "@mirvo/ui";
 import { OrderLines } from "../components/OrderLines";
 import { EaterShell } from "../components/Shells";
 import { Totals } from "../components/Totals";
 import { api } from "../lib/api";
 import { errorMessage, isApiError } from "../lib/errors";
+import { useTopic } from "../lib/live";
 import { PAYMENT_LABEL, dayTime, shortId } from "../lib/format";
 
 export function ReceiptScreen() {
   const { id = "" } = useParams();
+  const qc = useQueryClient();
   const q = useQuery({ queryKey: ["order", id], queryFn: () => api("eater").order(id) });
+  // a refund or a support check after delivery changes the payment line live
+  useTopic("eater", id ? `order:${id}` : null, (e) => {
+    if (e.type === "changed" || e.type === "resync") void qc.invalidateQueries({ queryKey: ["order", id] });
+  });
   const o = q.data;
   return (
     <EaterShell title="Receipt" back={`/eat/orders/${id}`}>
@@ -85,7 +91,8 @@ export function ReceiptScreen() {
           <div className="mt-3 border-t border-dashed border-line-strong pt-3">
             <Totals cart={o!} title="Amount" />
           </div>
-          <p className="mt-4 rounded-lg bg-slate-50 px-3 py-2 text-caption text-ink-muted">
+          <PaymentStatus className="mt-4" state={o!.paymentState} progress={o!.paymentProgress} subject="order" />
+          <p className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-caption text-ink-muted">
             Payment: {PAYMENT_LABEL[o!.paymentState]} with the demo card. Reference {o!.paymentId ?? "--"}.
           </p>
         </Card>

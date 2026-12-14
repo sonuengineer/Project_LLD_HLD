@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { formatMinor, type MenuItem, type RestaurantDetail } from "@mirvo/core";
+import { CircleCheck } from "lucide-react";
 import { Badge, Button, Card, Dialog, EmptyState, ErrorState, Input, LoadingRegion, Skeleton, Switch, cn, useToast } from "@mirvo/ui";
 import { FoodArt } from "../components/FoodArt";
 import { KitchenShell } from "../components/Shells";
@@ -14,6 +15,13 @@ export function KitchenMenuScreen() {
   const q = useQuery({ queryKey: ["kitchen-menu"], queryFn: () => api("restaurant").kitchenMenu() });
   const [editing, setEditing] = useState<MenuItem | null>(null);
   const [priceText, setPriceText] = useState("");
+  // the last saved change: menus are pushed to eaters live (stage 3), so a save is published at once
+  const [published, setPublished] = useState<{ name: string; at: number } | null>(null);
+  useEffect(() => {
+    if (!published) return;
+    const t = setTimeout(() => setPublished(null), 8000);
+    return () => clearTimeout(t);
+  }, [published]);
 
   const update = useMutation({
     mutationFn: (a: { item: MenuItem; price?: number; isAvailable?: boolean }) =>
@@ -22,7 +30,12 @@ export function KitchenMenuScreen() {
       qc.setQueryData<RestaurantDetail>(["kitchen-menu"], (d) => (d ? { ...d, menu: { ...d.menu, items: d.menu.items.map((i) => (i.id === item.id ? item : i)) } } : d));
       void qc.invalidateQueries({ queryKey: ["restaurant", item.restaurantId] });
       setEditing(null);
-      toast.show({ title: `${item.name} updated`, body: item.isAvailable ? `Now ${formatMinor(item.price)}. Guests see it on their next load.` : "Marked sold out.", tone: "success" });
+      setPublished({ name: item.name, at: Date.now() });
+      toast.show({
+        title: `${item.name} updated`,
+        body: item.isAvailable ? `Now ${formatMinor(item.price)}. Published -- eaters see it now.` : "Marked sold out. Published -- eaters see it now.",
+        tone: "success",
+      });
     },
     onError: (e) => {
       toast.show({
@@ -41,6 +54,16 @@ export function KitchenMenuScreen() {
     <KitchenShell title="Menu">
       <h2 className="text-title text-ink">Menu</h2>
       <p className="mt-1 text-body text-ink-muted">Mark dishes sold out or change prices. Guests who already have a dish in the cart see the new price before they pay.</p>
+      <div role="status" aria-live="polite">
+        {published && (
+          <p key={published.at} data-testid="menu-published" className="mt-3 flex items-center gap-2 rounded-lg bg-green-50 px-3 py-2 text-label text-green-800 animate-rise-in">
+            <CircleCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>
+              {published.name}: Published -- eaters see it now.
+            </span>
+          </p>
+        )}
+      </div>
       {q.isPending ? (
         <LoadingRegion label="Loading menu" className="mt-5 space-y-3">
           {Array.from({ length: 6 }, (_, i) => (

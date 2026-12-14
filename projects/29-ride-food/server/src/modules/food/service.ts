@@ -28,6 +28,7 @@ import {
   type Place,
   type PlaceOrderBody,
   type PriceCartBody,
+  type PaymentProgress,
   type PricedCart,
   type Rand,
   type RejectReason,
@@ -107,7 +108,7 @@ export class FoodService implements JobOwner {
   async restaurantCards(cityId: string, placeId: string | undefined): Promise<RestaurantCard[]> {
     if (!getCity(cityId)) throw notFound("City");
     const p = placeId === undefined ? null : this.place(placeId, cityId);
-    const cards = (await this.store.listRestaurants(cityId)).map((r) => this.card(r, p));
+    const cards = (await (this.catalog ?? this.store).listRestaurants(cityId)).map((r) => this.card(r, p));
     return cards.sort(
       (a, b) =>
         Number(b.isOpen) - Number(a.isOpen) ||
@@ -116,9 +117,10 @@ export class FoodService implements JobOwner {
     );
   }
 
-  async restaurantDetail(id: string, placeId: string | undefined): Promise<RestaurantDetail> {
-    const r = await this.store.getRestaurant(id);
-    const menu = r ? await this.store.getMenu(id) : null;
+  async restaurantDetail(id: string, placeId: string | undefined, fresh = false): Promise<RestaurantDetail> {
+    const read = fresh ? this.store : (this.catalog ?? this.store);
+    const r = await read.getRestaurant(id);
+    const menu = r ? await read.getMenu(id) : null;
     if (!r || !menu) throw notFound("Restaurant");
     const p = placeId === undefined ? null : this.place(placeId, r.cityId);
     return { restaurant: this.card(r, p), menu: sortMenu(menu) };
@@ -184,10 +186,18 @@ export class FoodService implements JobOwner {
     return res;
   }
 
+  /** What eaters browse (restaurant lists and pages): the catalogue cache when wired, else the store. Never prices. */
+  catalog: Pick<FoodStore, "listRestaurants" | "getRestaurant" | "getMenu"> | null = null;
+  /** Called after a kitchen changed its menu or opening (the cache drops its copies at once). */
+  menuChanged: (restaurantId: string, cityId: string) => Promise<void> = async () => undefined;
+
+  /** The payment saga behind an order (wired by compose; null = no saga yet). */
+  paymentProgress: (orderId: string) => Promise<PaymentProgress | null> = async () => null;
+
   async eaterOrder(eater: AccountView, id: string): Promise<OrderWithEvents> {
     const o = await this.store.getOrder(id);
     if (!o || o.eaterId !== eater.id) throw notFound("Order");
-    return { ...o, events: await this.store.listOrderEvents(id), courierPosition: this.courierPosition(o) };
+    return { ...o, events: await this.store.listOrderEvents(id), courierPosition: this.courierPosition(o), paymentProgress: await this.paymentProgress(id) };
   }
 
   private courierPosition(o: Order) {
@@ -247,7 +257,7 @@ export class FoodService implements JobOwner {
 
   async kitchenMenu(account: AccountView): Promise<RestaurantDetail> {
     const r = await this.kitchenRestaurant(account);
-    return this.restaurantDetail(r.id, undefined);
+    return this.restaurantDetail(r.id, undefined, true);
   }
 
   async kitchenUpdateItem(account: AccountView, itemId: string, patch: ItemPatchBody) {
@@ -255,6 +265,7 @@ export class FoodService implements JobOwner {
     const res = await this.store.updateItem(r.id, itemId, patch.version, { price: patch.price, isAvailable: patch.isAvailable });
     if (!res.ok && res.reason === "NOT_FOUND") throw notFound("Menu item");
     if (!res.ok) throw conflict("VERSION_CONFLICT", "Someone changed this item a moment ago. Reload and try again.");
+    await this.menuChanged(r.id, r.cityId);
     return res.item;
   }
 
@@ -262,6 +273,7 @@ export class FoodService implements JobOwner {
     const r = await this.kitchenRestaurant(account);
     const updated = await this.store.setRestaurantOpen(r.id, isOpen);
     if (!updated) throw notFound("Restaurant");
+    await this.menuChanged(r.id, r.cityId);
     return updated;
   }
 
@@ -353,7 +365,8 @@ export class FoodService implements JobOwner {
       title: `Delivery from ${o.restaurantName}`,
       // assignment timed to the kitchen: start looking a little before the food is ready
       notBefore: o.readyBy === null ? this.clock.now() : o.readyBy - DISPATCH.courierLeadMs,
-      giveUpAfterMs: null,
+      // nobody for a long time after the food was due: give up, cancel the order and release the hold
+      giveUpAfterMs: Math.max(60_000, (o.readyBy ?? this.clock.now()) + DISPATCH.deliveryGiveUpAfterReadyMs - this.clock.now()),
     });
     this.jobsEnsured.add(o.id);
   }
@@ -373,8 +386,24 @@ export class FoodService implements JobOwner {
     return cur && cur.courierId === worker.accountId ? "ok" : "gone";
   }
 
-  async onNoWorkers(): Promise<void> {
-    // deliveries keep looking in stage 2 (the "delayed, then cancel and refund" path arrives with the sagas in stage 3)
+  /** Dispatch gave up on the delivery: cancel the order (the payment saga then releases the hold). Idempotent. */
+  async onNoWorkers(job: Job): Promise<void> {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const o = await this.store.getOrder(job.id);
+      if (!o || o.courierId !== null) return;
+      const t = applyOrderEvent(o.state, "COURIER_GIVE_UP", "system");
+      if (!t.ok) return;
+      const moved = await this.store.transition({
+        id: o.id,
+        expectedVersion: o.version,
+        from: o.state,
+        to: t.to,
+        actor: "system",
+        at: this.clock.now(),
+        patch: { closeReason: "NO_COURIER" },
+      });
+      if (moved) return;
+    }
   }
 
   // ---- the one way to move an order --------------------------------------------------------------------------

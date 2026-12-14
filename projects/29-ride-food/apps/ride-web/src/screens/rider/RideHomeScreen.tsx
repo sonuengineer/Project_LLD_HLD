@@ -5,7 +5,7 @@ import { useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowRight, Car, Clock3, CreditCard, Users, Zap } from "lucide-react";
-import { RIDE_PRODUCTS, isTripTerminal, type QuoteOption, type RidePaymentMethod, type RidePoint, type RideProduct } from "@mirvo/core";
+import { RIDE_PAYMENT_METHODS, RIDE_PRODUCTS, isTripTerminal, type QuoteOption, type RidePaymentMethod, type RidePoint, type RideProduct } from "@mirvo/core";
 import { newIdempotencyKey } from "@mirvo/sdk";
 import { Badge, Button, Card, CityMap, ErrorState, LoadingRegion, Price, Select, Skeleton, cn, useSecondsLeft, useToast, type MapMarker } from "@mirvo/ui";
 import { PlaceField } from "../../components/PlaceField";
@@ -58,6 +58,14 @@ function PriceHold({ expiresAt }: { expiresAt: number }) {
     </p>
   );
 }
+
+/** The pretend cards, each with a line on what it shows off (the select's hint). */
+export const DEMO_CARDS: Record<RidePaymentMethod, { label: string; help: string }> = {
+  demo_card: { label: "Demo card (approves)", help: "Approved straight away." },
+  demo_card_declined: { label: "Demo card (declines)", help: "See a declined payment; nothing is charged." },
+  demo_card_slow: { label: "Demo card (slow bank)", help: "Confirming the payment takes a few seconds." },
+  demo_card_capture_fails: { label: "Demo card (final charge refused)", help: "The ride ends, then support checks the payment -- never charged twice." },
+};
 
 export function RideHomeScreen() {
   const navigate = useNavigate();
@@ -171,12 +179,11 @@ export function RideHomeScreen() {
           </fieldset>
           <Select
             label="Payment"
+            data-testid="ride-payment"
             value={method}
             onChange={(e) => setMethod(e.target.value as RidePaymentMethod)}
-            options={[
-              { value: "demo_card", label: "Demo card (approves)" },
-              { value: "demo_card_declined", label: "Demo card (declines)" },
-            ]}
+            options={RIDE_PAYMENT_METHODS.map((m) => ({ value: m, label: DEMO_CARDS[m].label }))}
+            hint={DEMO_CARDS[method].help}
           />
           {option && <PriceHold expiresAt={option.expiresAt} />}
           <Button

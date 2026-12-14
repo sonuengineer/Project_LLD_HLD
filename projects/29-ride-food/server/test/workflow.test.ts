@@ -1,6 +1,6 @@
 // Deterministic races in the order workflow, each forced with a gate in the fake provider.
 import { describe, expect, it } from "vitest";
-import { ManualClock, type AccountView } from "@mirvo/core";
+import { DISPATCH, ManualClock, type AccountView } from "@mirvo/core";
 import { memorySystem } from "../src/compose.js";
 import { OrderWorkflow } from "../src/modules/food/index.js";
 import { FakePayments } from "../src/modules/payments/index.js";
@@ -149,12 +149,32 @@ describe("order workflow", () => {
     await sys.food.kitchenAccept(kitchen, o.id, 10);
     await sys.food.kitchenStartPrep(kitchen, o.id);
     await sys.food.kitchenMarkReady(kitchen, o.id);
-    clock.advance(3_600_000);
+    // well past "delayed" but before the give-up: still READY, still looking for a courier
+    clock.advance(DISPATCH.deliveryGiveUpAfterReadyMs - 60_000);
     await sys.workflow.tick();
     await sys.dispatcher.tick();
     expect((await sys.foodStore.getOrder(o.id))!).toMatchObject({ state: "READY", courierId: null, paymentState: "AUTHORISED" });
     // the delivery job is waiting for a courier
     expect(await sys.dispatchStore.getJob(o.id)).toMatchObject({ kind: "delivery", state: "SEARCHING" });
+  });
+
+  it("no courier long after the food was due: dispatch gives up, the order is cancelled (NO_COURIER) and the hold voided", async () => {
+    const { sys, place, kitchen, clock, payments } = await setup();
+    const o = await place("give-up-1");
+    await sys.workflow.tick();
+    await sys.food.kitchenAccept(kitchen, o.id, 10);
+    clock.advance(10 * 60_000); // the food is ready on time; the give-up counts from then
+    await sys.food.kitchenStartPrep(kitchen, o.id);
+    await sys.food.kitchenMarkReady(kitchen, o.id);
+    clock.advance(DISPATCH.deliveryGiveUpAfterReadyMs - 1_000);
+    await sys.dispatcher.tick();
+    expect((await sys.foodStore.getOrder(o.id))!.state).toBe("READY");
+    clock.advance(2_000);
+    await sys.dispatcher.tick();
+    await sys.workflow.tick();
+    expect((await sys.foodStore.getOrder(o.id))!).toMatchObject({ state: "CANCELLED", closeReason: "NO_COURIER", paymentState: "VOIDED" });
+    expect(payments.byReference(o.id)).toMatchObject({ state: "VOIDED", voids: 1, captures: 0 });
+    expect((await sys.dispatchStore.getJob(o.id))!.state).toBe("FAILED");
   });
 
   it("food marked ready early releases the courier search at once, not at the planned time", async () => {

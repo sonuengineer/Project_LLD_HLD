@@ -136,7 +136,7 @@ export class MemoryFoodStore implements FoodStore {
 
   async listWorkCandidates(limit: number): Promise<Order[]> {
     return [...this.orders.values()]
-      .filter((o) => WORK_STATES.includes(o.state) || o.paymentState === "AUTHORISED")
+      .filter((o) => WORK_STATES.includes(o.state) || o.paymentState === "AUTHORISED" || o.paymentState === "PENDING")
       .sort((a, b) => a.updatedAt - b.updatedAt)
       .slice(0, limit)
       .map(copy);

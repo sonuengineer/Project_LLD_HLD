@@ -24,7 +24,8 @@ export function ItemSheet({ item, onClose, onAdd, disabledReason }: { item: Menu
     for (const g of item.optionGroups) init[g.id] = g.min === 1 && g.max === 1 ? [g.choices[0]!.id] : [];
     setChosen(init);
     setQuantity(1);
-  }, [item]);
+    // keyed on the dish, not the object: a live menu update (new price) keeps the person's choices
+  }, [item?.id]);
 
   if (!item) return null;
   const optionIds = item.optionGroups.flatMap((g) => chosen[g.id] ?? []);

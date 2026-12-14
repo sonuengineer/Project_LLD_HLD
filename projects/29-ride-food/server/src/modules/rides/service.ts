@@ -21,6 +21,7 @@ import {
   type TripActor,
   type TripEvent,
   type TripView,
+  type PaymentProgress,
 } from "@mirvo/core";
 import { routeBetween } from "../geo/index.js";
 import type { DispatchService, Job, JobOwner, Worker } from "../dispatch/index.js";
@@ -90,6 +91,9 @@ export class RideService implements JobOwner {
     return { trip: res.trip, created: res.created };
   }
 
+  /** The payment saga behind a trip (wired by compose; null = no saga yet). */
+  paymentProgress: (tripId: string) => Promise<PaymentProgress | null> = async () => null;
+
   private async view(t: Trip): Promise<TripView> {
     const events = await this.store.listTripEvents(t.id);
     const now = this.clock.now();
@@ -101,6 +105,7 @@ export class RideService implements JobOwner {
       driverPosition: pos,
       driverOnline: t.driverId ? this.dispatch.fleet.isOnline(t.driverId, now) : null,
       etaS: pos && (t.state === "MATCHED" || t.state === "ON_TRIP") ? (routeBetween(t.cityId, pos, target)?.durationS ?? null) : null,
+      paymentProgress: await this.paymentProgress(t.id),
     };
   }
 

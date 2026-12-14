@@ -58,6 +58,7 @@ export interface SelectProps extends SelectHTMLAttributes<HTMLSelectElement>, Fi
 export function Select({ label, hint, error, options, className, id, ...rest }: SelectProps) {
   const auto = useId();
   const selectId = id ?? auto;
+  const describedBy = error ? `${selectId}-error` : hint ? `${selectId}-hint` : undefined;
   return (
     <div className={cn("flex flex-col gap-1.5", className)}>
       <label htmlFor={selectId} className="text-label text-ink">
@@ -66,6 +67,7 @@ export function Select({ label, hint, error, options, className, id, ...rest }: 
       <select
         id={selectId}
         aria-invalid={error ? true : undefined}
+        aria-describedby={describedBy}
         className={cn("h-11 rounded-lg border bg-white px-3 text-body text-ink focus:shadow-focus focus:outline-none", error ? "border-red-600" : "border-line-strong")}
         {...rest}
       >
@@ -75,7 +77,15 @@ export function Select({ label, hint, error, options, className, id, ...rest }: 
           </option>
         ))}
       </select>
-      {error ? <p className="text-caption text-red-700">{error}</p> : hint ? <p className="text-caption text-ink-subtle">{hint}</p> : null}
+      {error ? (
+        <p id={`${selectId}-error`} className="text-caption text-red-700">
+          {error}
+        </p>
+      ) : hint ? (
+        <p id={`${selectId}-hint`} className="text-caption text-ink-subtle">
+          {hint}
+        </p>
+      ) : null}
     </div>
   );
 }

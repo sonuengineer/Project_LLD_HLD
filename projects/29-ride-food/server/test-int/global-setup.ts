@@ -27,7 +27,7 @@ export default async function setup(): Promise<void> {
   }
   const pool = createPool(TEST_DB_URL, 1);
   try {
-    await pool.query("DROP SCHEMA IF EXISTS food, identity, platform, dispatch, rides CASCADE");
+    await pool.query("DROP SCHEMA IF EXISTS food, identity, platform, dispatch, rides, notifications CASCADE");
     await runMigrations(pool, MIGRATIONS_DIR);
   } finally {
     await pool.end();

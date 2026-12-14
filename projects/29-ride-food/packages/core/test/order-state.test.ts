@@ -29,6 +29,7 @@ const EXPECTED: [OrderEvent, OrderState[], OrderState, OrderActor][] = [
   ["MARK_READY", ["PREPARING"], "READY", "kitchen"],
   ["PICK_UP", ["READY"], "PICKED_UP", "courier"],
   ["DELIVER", ["PICKED_UP"], "DELIVERED", "courier"],
+  ["COURIER_GIVE_UP", ["ACCEPTED", "PREPARING", "READY"], "CANCELLED", "system"],
 ];
 
 describe("order state machine", () => {
@@ -53,7 +54,7 @@ describe("order state machine", () => {
         }
       }
     }
-    expect(allowed).toBe(11);
+    expect(allowed).toBe(14);
     expect(allowed + refused).toBe(ORDER_STATES.length * ORDER_EVENTS.length * ACTORS.length);
   });
 
@@ -92,7 +93,25 @@ describe("payment state as seen by the order", () => {
   it("allowed payment moves", () => {
     const allowed = PAYMENT_STATES.flatMap((f) => PAYMENT_STATES.filter((t) => canMovePayment(f, t)).map((t) => `${f}->${t}`));
     expect(allowed.sort()).toEqual(
-      ["NONE->AUTHORISED", "NONE->DECLINED", "AUTHORISED->CAPTURED", "AUTHORISED->VOIDED", "AUTHORISED->ATTENTION", "ATTENTION->CAPTURED", "ATTENTION->VOIDED"].sort(),
+      [
+        "NONE->PENDING",
+        "NONE->AUTHORISED",
+        "NONE->DECLINED",
+        // an unknown outcome is resolved by a lookup: held, declined, voided meanwhile, never made, or unexplainable
+        "PENDING->AUTHORISED",
+        "PENDING->DECLINED",
+        "PENDING->VOIDED",
+        "PENDING->NONE",
+        "PENDING->ATTENTION",
+        "AUTHORISED->CAPTURED",
+        "AUTHORISED->VOIDED",
+        "AUTHORISED->ATTENTION",
+        "CAPTURED->REFUNDED",
+        "CAPTURED->ATTENTION",
+        "ATTENTION->CAPTURED",
+        "ATTENTION->VOIDED",
+        "ATTENTION->REFUNDED",
+      ].sort(),
     );
   });
 
@@ -102,13 +121,18 @@ describe("payment state as seen by the order", () => {
       for (const p of PAYMENT_STATES) {
         const a = pendingPaymentAction(s, p);
         if (a) owed.push(`${s}/${p}:${a}`);
+        const r = pendingPaymentAction(s, p, true);
+        if (r !== a) owed.push(`${s}/${p}+refund:${r}`);
       }
     }
-    expect(owed.sort()).toEqual(["CANCELLED/AUTHORISED:void", "DELIVERED/AUTHORISED:capture", "PLACED/NONE:authorise", "REJECTED/AUTHORISED:void"]);
+    const resolve = ORDER_STATES.map((s) => `${s}/PENDING:resolve`);
+    expect(owed.sort()).toEqual(
+      ["CANCELLED/AUTHORISED:void", "DELIVERED/AUTHORISED:capture", "DELIVERED/CAPTURED+refund:refund", "PLACED/NONE:authorise", "REJECTED/AUTHORISED:void", ...resolve].sort(),
+    );
   });
 
   it("required outcomes per settled state", () => {
-    expect(requiredPaymentOutcome("DELIVERED")).toEqual(["CAPTURED"]);
+    expect(requiredPaymentOutcome("DELIVERED")).toEqual(["CAPTURED", "REFUNDED"]);
     expect(requiredPaymentOutcome("CANCELLED")).toEqual(["NONE", "VOIDED"]);
     expect(requiredPaymentOutcome("REJECTED")).toEqual(["NONE", "VOIDED"]);
     expect(requiredPaymentOutcome("PAYMENT_FAILED")).toEqual(["DECLINED"]);

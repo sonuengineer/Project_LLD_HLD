@@ -21,6 +21,7 @@ import type {
   City,
   CreateGuestBody,
   GuestSession,
+  InboxPageView,
   ItemPatchBody,
   KitchenBoard,
   MenuItem,
@@ -33,6 +34,7 @@ import type {
   Restaurant,
   RestaurantCard,
   RestaurantDetail,
+  SearchResponse,
 } from "@mirvo/core";
 
 export class ApiError extends Error {
@@ -42,10 +44,23 @@ export class ApiError extends Error {
     message: string,
     readonly details?: unknown,
     readonly requestId?: string,
+    /** Seconds the server asked us to wait (Retry-After), on 429 RATE_LIMITED and some 409s; null when not sent. */
+    readonly retryAfter: number | null = null,
   ) {
     super(message);
     this.name = "ApiError";
   }
+}
+
+/** Retry-After as whole seconds: either delta-seconds or an HTTP date. Null when absent or unreadable. */
+export function parseRetryAfter(value: string | null | undefined, now: number = Date.now()): number | null {
+  if (value === null || value === undefined) return null;
+  const v = value.trim();
+  if (v.length === 0) return null;
+  if (/^\d+$/.test(v)) return Number(v);
+  const at = Date.parse(v);
+  if (Number.isNaN(at)) return null;
+  return Math.max(0, Math.ceil((at - now) / 1000));
 }
 
 export interface ClientOptions {
@@ -95,7 +110,13 @@ export function createApiClient(opts: ClientOptions = {}) {
     }
     if (!res.ok) {
       const e = (json as { error?: { code?: string; message?: string; details?: unknown; requestId?: string } } | null)?.error;
-      throw new ApiError(res.status, e?.code ?? `HTTP_${res.status}`, e?.message ?? "Something went wrong. Please try again.", e?.details, e?.requestId);
+      const retryAfter = parseRetryAfter(res.headers?.get?.("Retry-After"));
+      // a 429 also carries the wait in details, so screens that only look at details can say "try again in N s"
+      const details =
+        res.status === 429 && retryAfter !== null && (e?.details === undefined || (typeof e.details === "object" && e.details !== null))
+          ? { ...(e?.details as object | undefined), retryAfter }
+          : e?.details;
+      throw new ApiError(res.status, e?.code ?? (res.status === 429 ? "RATE_LIMITED" : `HTTP_${res.status}`), e?.message ?? "Something went wrong. Please try again.", details, e?.requestId, retryAfter);
     }
     return json as T;
   }
@@ -187,6 +208,15 @@ export function createApiClient(opts: ClientOptions = {}) {
     courierRoute: (id: string) => call<RouteView>("GET", `/courier/orders/${enc(id)}/route`),
     pickUp: (id: string) => call<Order>("POST", `/courier/orders/${enc(id)}/pickup`, {}),
     deliver: (id: string) => call<Order>("POST", `/courier/orders/${enc(id)}/deliver`, {}),
+
+    // ---- search and the inbox (stage 3)
+    /** Restaurants and dishes in a city; `q` is 1..80 characters (blank is a 400 on the server). */
+    search: (cityId: string, q: string) => call<SearchResponse>("GET", `/cities/${enc(cityId)}/search?q=${enc(q)}`),
+    /** Newest first, 20 a page; pass the previous page's nextCursor for older ones. */
+    inbox: (cursor?: string | null) => call<InboxPageView>("GET", `/inbox${cursor ? `?cursor=${enc(cursor)}` : ""}`),
+    markInboxRead: (id: string) => call<{ ok: true }>("POST", `/inbox/${enc(id)}/read`, {}),
+    /** Marks everything up to (and including) the newest item the person has seen, by its createdAt. */
+    markAllInboxRead: (upTo: number) => call<{ updated: number }>("POST", "/inbox/read-all", { upTo }),
   };
 }
 

@@ -3,13 +3,19 @@ import type { PricedLine } from "./cart.js";
 import type { Minor } from "./money.js";
 import type { OrderActor, OrderState, PaymentState } from "./order-state.js";
 import type { OfferView, Position, WorkerView } from "./ride.js";
+import type { PaymentProgress } from "./saga.js";
 
-export const PAYMENT_METHODS = ["demo_card", "demo_card_declined"] as const;
+/**
+ * Demo cards only (never a real card number). Each maps to one of 09-payments' mock tokens: approves (tok_visa),
+ * declines (tok_declined), a slow bank (tok_slow: "confirming payment" first) and a bank that refuses the capture
+ * (tok_capture_fails: delivered, then the payment needs attention).
+ */
+export const PAYMENT_METHODS = ["demo_card", "demo_card_declined", "demo_card_slow", "demo_card_capture_fails"] as const;
 export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
 
 export const REJECT_REASONS = ["TOO_BUSY", "ITEM_OUT", "CLOSING_SOON"] as const;
 export type RejectReason = (typeof REJECT_REASONS)[number];
-export type CloseReason = RejectReason | "KITCHEN_TIMEOUT" | "EATER_CANCELLED" | "PAYMENT_DECLINED";
+export type CloseReason = RejectReason | "KITCHEN_TIMEOUT" | "EATER_CANCELLED" | "PAYMENT_DECLINED" | "NO_COURIER";
 
 export const PREP_MINUTE_CHOICES = [10, 15, 20, 25, 30, 40] as const;
 export const PREP_MINUTES = { min: 5, max: 60 } as const;
@@ -65,6 +71,8 @@ export interface OrderWithEvents extends Order {
   events: OrderEventRecord[];
   /** Last known courier position while a courier is assigned (live updates come over the WebSocket). */
   courierPosition: Position | null;
+  /** The payment saga behind the order (stage 3): retries, compensations, attention. Null before it first ran. */
+  paymentProgress: PaymentProgress | null;
 }
 
 /** What a courier sees for one delivery: the order plus where to collect it. */

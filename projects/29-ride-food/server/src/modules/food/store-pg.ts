@@ -3,6 +3,8 @@
 // 0 rows means someone else won; the caller re-reads. The event row is written in the same transaction.
 import { minorFromDb, type Cuisine, type ItemTag, type Menu, type MenuItem, type Order, type OrderEventRecord, type Restaurant } from "@mirvo/core";
 import { withTx, type Pool, type PoolClient } from "../../platform/db.js";
+import { insertOutbox } from "../../platform/outbox.js";
+import { menuEvents, orderEvents } from "./events.js";
 import type { SeedCatalogue } from "./seed-data.js";
 import type { FoodStore, ItemPatch, ItemUpdateResult, OrderPatch, TransitionInput } from "./store.js";
 
@@ -198,16 +200,28 @@ export class PgFoodStore implements FoodStore {
   }
 
   async setRestaurantOpen(id: string, isOpen: boolean) {
-    const r = await this.pool.query<RestaurantRow>(`UPDATE food.restaurants SET is_open = $2 WHERE id = $1 RETURNING ${RESTAURANT_COLS}`, [id, isOpen]);
-    return r.rows[0] ? toRestaurant(r.rows[0]) : null;
+    return withTx(this.pool, async (c) => {
+      const r = await c.query<RestaurantRow>(`UPDATE food.restaurants SET is_open = $2 WHERE id = $1 RETURNING ${RESTAURANT_COLS}`, [id, isOpen]);
+      if (!r.rows[0]) return null;
+      const rest = toRestaurant(r.rows[0]);
+      await insertOutbox(c, [menuEvents.open(rest, Date.now())]);
+      return rest;
+    });
   }
 
   async updateItem(restaurantId: string, itemId: string, expectedVersion: number, patch: ItemPatch): Promise<ItemUpdateResult> {
-    const r = await this.pool.query<ItemRow>(
-      `UPDATE food.menu_items SET price = COALESCE($4, price), is_available = COALESCE($5, is_available), version = version + 1
-       WHERE id = $1 AND restaurant_id = $2 AND version = $3 RETURNING ${ITEM_COLS}`,
-      [itemId, restaurantId, expectedVersion, patch.price ?? null, patch.isAvailable ?? null],
-    );
+    const r = await withTx(this.pool, async (c) => {
+      const u = await c.query<ItemRow>(
+        `UPDATE food.menu_items SET price = COALESCE($4, price), is_available = COALESCE($5, is_available), version = version + 1
+         WHERE id = $1 AND restaurant_id = $2 AND version = $3 RETURNING ${ITEM_COLS}`,
+        [itemId, restaurantId, expectedVersion, patch.price ?? null, patch.isAvailable ?? null],
+      );
+      if (u.rows[0]) {
+        const city = await c.query<{ city_id: string }>("SELECT city_id FROM food.restaurants WHERE id = $1", [restaurantId]);
+        await insertOutbox(c, [menuEvents.item(city.rows[0]!.city_id, restaurantId, itemId, patch, Date.now())]);
+      }
+      return u;
+    });
     if (r.rows[0]) {
       const menu = await this.getMenu(restaurantId);
       return { ok: true, item: menu?.items.find((i) => i.id === itemId) ?? toItem(r.rows[0]) };
@@ -237,7 +251,9 @@ export class PgFoodStore implements FoodStore {
           o.state,
           new Date(o.placedAt),
         ]);
-        return { order: toOrder(ins.rows[0]), created: true };
+        const order = toOrder(ins.rows[0]);
+        await insertOutbox(c, [orderEvents.placed(order)]);
+        return { order, created: true };
       }
       const existing = await c.query<OrderRow>("SELECT * FROM food.orders WHERE eater_id = $1 AND idempotency_key = $2", [o.eaterId, o.idempotencyKey]);
       return { order: toOrder(existing.rows[0]!), created: false };
@@ -284,26 +300,39 @@ export class PgFoodStore implements FoodStore {
          SELECT $1, COALESCE(MAX(seq), 0) + 1, $2, $3, $4, $5 FROM food.order_events WHERE order_id = $1`,
         [input.id, input.from, input.to, new Date(input.at), input.actor],
       );
-      return toOrder(r.rows[0]);
+      const o = toOrder(r.rows[0]);
+      await insertOutbox(c, orderEvents.moved(o, input.from, input.actor, input.at));
+      return o;
     });
   }
 
   async updatePayment(id: string, expectedVersion: number, patch: Pick<OrderPatch, "paymentState" | "paymentId">, at: number) {
     const p = patchSql(patch, 4);
-    const r = await this.pool.query<OrderRow>(
-      `UPDATE food.orders SET version = version + 1, updated_at = $3${p.sql} WHERE id = $1 AND version = $2 RETURNING *`,
-      [id, expectedVersion, new Date(at), ...p.values],
-    );
-    return r.rows[0] ? toOrder(r.rows[0]) : null;
+    return withTx(this.pool, async (c) => {
+      const r = await c.query<OrderRow>(
+        `UPDATE food.orders SET version = version + 1, updated_at = $3${p.sql} WHERE id = $1 AND version = $2 RETURNING *`,
+        [id, expectedVersion, new Date(at), ...p.values],
+      );
+      if (!r.rows[0]) return null;
+      const o = toOrder(r.rows[0]);
+      await insertOutbox(c, [orderEvents.payment(o, at)]);
+      return o;
+    });
   }
 
   async assignCourier(id: string, courierId: string, courierName: string, at: number) {
-    const r = await this.pool.query<OrderRow>(
-      `UPDATE food.orders SET courier_id = $2, courier_name = $3, version = version + 1, updated_at = $4
-       WHERE id = $1 AND courier_id IS NULL AND state IN ('ACCEPTED', 'PREPARING', 'READY') RETURNING *`,
-      [id, courierId, courierName, new Date(at)],
-    );
-    if (r.rows[0]) return toOrder(r.rows[0]);
+    const assigned = await withTx(this.pool, async (c) => {
+      const r = await c.query<OrderRow>(
+        `UPDATE food.orders SET courier_id = $2, courier_name = $3, version = version + 1, updated_at = $4
+         WHERE id = $1 AND courier_id IS NULL AND state IN ('ACCEPTED', 'PREPARING', 'READY') RETURNING *`,
+        [id, courierId, courierName, new Date(at)],
+      );
+      if (!r.rows[0]) return null;
+      const o = toOrder(r.rows[0]);
+      await insertOutbox(c, [orderEvents.courier(o, at)]);
+      return o;
+    });
+    if (assigned) return assigned;
     const cur = await this.getOrder(id);
     return cur && cur.courierId === courierId ? cur : null;
   }
@@ -316,7 +345,7 @@ export class PgFoodStore implements FoodStore {
   async listWorkCandidates(limit: number) {
     const r = await this.pool.query<OrderRow>(
       `SELECT * FROM food.orders
-       WHERE state IN ('PLACED', 'AUTHORISED', 'ACCEPTED', 'PREPARING', 'READY', 'PICKED_UP') OR payment_state = 'AUTHORISED'
+       WHERE state IN ('PLACED', 'AUTHORISED', 'ACCEPTED', 'PREPARING', 'READY', 'PICKED_UP') OR payment_state IN ('AUTHORISED', 'PENDING')
        ORDER BY updated_at LIMIT $1`,
       [limit],
     );

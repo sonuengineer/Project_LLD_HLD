@@ -73,9 +73,11 @@ export function tripHeadline(t: Trip & { etaS?: number | null }): { title: strin
 
 export const PAYMENT_LABEL: Record<Trip["paymentState"], string> = {
   NONE: "Not charged",
+  PENDING: "Being confirmed with the bank",
   AUTHORISED: "On hold (not charged yet)",
   DECLINED: "Declined",
   CAPTURED: "Paid",
   VOIDED: "Hold released (not charged)",
+  REFUNDED: "Refunded",
   ATTENTION: "Being checked by our team",
 };

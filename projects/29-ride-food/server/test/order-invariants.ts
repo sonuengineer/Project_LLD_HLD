@@ -48,6 +48,7 @@ import { getPlace } from "../src/modules/geo/index.js";
 import { buildSeedCatalogue, OrderWorkflow } from "../src/modules/food/index.js";
 import { Dispatcher } from "../src/modules/dispatch/index.js";
 import { FakePayments } from "../src/modules/payments/index.js";
+import { WorkerRole, sagaConsumers } from "../src/worker.js";
 import { ApiError } from "../src/platform/errors.js";
 
 const T0 = Date.UTC(2026, 11, 14, 12, 0, 0);
@@ -79,8 +80,21 @@ export async function runOrderInvariants(seed: number, steps: number, makeSystem
         throw new Error("PROVIDER_UNAVAILABLE");
       }
     };
-    const sys = await makeSystem({ clock, payments, timings: TIMINGS, log: () => undefined, seed });
-    const workflows = [sys.workflow, new OrderWorkflow(sys.foodStore, payments, clock, TIMINGS, () => undefined)];
+    // stage 3: the provider also loses requests and replies, sees duplicates, and refuses capture / void / refund
+    payments.fault = (op) => {
+      if (draining || op === "lookup") return "ok";
+      const x = rand();
+      if (x < 0.06) return (bump("provider lost request"), "lost_request");
+      if (x < 0.12) return (bump("provider lost reply"), "lost_reply");
+      if (x < 0.16) return (bump("provider duplicate"), "duplicate");
+      if (x < 0.2 && op !== "authorise") return (bump("provider refused"), "refuse");
+      return "ok";
+    };
+    const sys = await makeSystem({ clock, payments, timings: TIMINGS, log: () => undefined, seed, random: rand });
+    // two workers: separate instances, one shared saga table (as two processes on one database)
+    const workflows = [sys.workflow, new OrderWorkflow(sys.foodStore, payments, clock, TIMINGS, () => undefined, null, { sagas: sys.sagas, dlq: sys.dlq, random: rand })];
+    const worker = new WorkerRole(sys, sagaConsumers(sys), { consumerName: "invariants", pollMs: 1000, sweepMs: 1000 });
+    await worker.init();
 
     // Model of the menus: prices and availability as the kitchens have set them.
     const seedCat = buildSeedCatalogue();
@@ -292,7 +306,8 @@ export async function runOrderInvariants(seed: number, steps: number, makeSystem
           expect(pay.amount).toBe(o.total);
           if (pay.state === "CAPTURED") expect(o.state).toBe("DELIVERED");
           if (pay.state === "VOIDED") expect(["CANCELLED", "REJECTED"]).toContain(o.state);
-          if (pay.state === "DECLINED") expect(["PAYMENT_FAILED", "CANCELLED"]).toContain(o.state);
+          // a decline whose answer was lost: the order still waits (payment PENDING) until the lookup tells it
+          if (pay.state === "DECLINED") expect(o.paymentState === "PENDING" ? ["PLACED", "PAYMENT_FAILED", "CANCELLED"] : ["PAYMENT_FAILED", "CANCELLED"]).toContain(o.state);
         }
         // the kitchen never works on an unpaid order
         if (KITCHEN_VISIBLE_STATES.has(o.state) && o.state !== "REJECTED") {
@@ -377,6 +392,9 @@ export async function runOrderInvariants(seed: number, steps: number, makeSystem
       }
       clock.advance(31_000); // past offer expiry and decline cooldown, inside presence once touched
       await couriersAlive();
+      // ops: replay every payment parked in the DLQ (the saga resumes with a new round), then let the consumers run
+      for (const d of await sys.dlq.list(true, 1000)) if ((await sys.dlq.replay(d.id, "invariants")) === "replayed") bump("dlq replayed");
+      await worker.settle();
       await workflows[round % 2]!.tick();
       await dispatchers[round % 2]!.tick();
       for (const c of couriers) await courierAct(c, false);
@@ -396,6 +414,10 @@ export const MUST_HAPPEN = [
   "refused ILLEGAL_TRANSITION",
   "refused NOT_FOUND",
   "provider transient failures",
+  "provider lost request",
+  "provider lost reply",
+  "provider duplicate",
+  "provider refused",
   "kitchen menu edit",
   "courier accept ok",
   "courier double accept",

@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, Navigate } from "react-router-dom";
-import { Bike, ChevronDown, Clock3, MapPin } from "lucide-react";
+import { Bike, ChevronDown, Clock3, MapPin, Search } from "lucide-react";
 import { CUISINES, formatMinor, type Cuisine, type RestaurantCard } from "@mirvo/core";
 import { Badge, Button, Card, buttonClasses, EmptyState, ErrorState, LoadingRegion, RatingStars, Skeleton, Tag, cn } from "@mirvo/ui";
 import { FoodArt } from "../components/FoodArt";
@@ -79,6 +79,14 @@ export function HomeScreen() {
     >
       <h2 className="text-title text-ink">Kitchens in {address.cityName}</h2>
       <p className="mt-0.5 text-body text-ink-muted">Delivering to {address.district}</p>
+      <Link
+        to="/eat/search"
+        data-testid="home-search"
+        className="mt-4 flex h-12 items-center gap-2 rounded-lg border border-line-strong bg-white px-3 text-body text-ink-muted shadow-e1 transition-colors hover:bg-slate-50"
+      >
+        <Search className="h-5 w-5 shrink-0 text-ink-subtle" aria-hidden="true" />
+        Search dishes and kitchens
+      </Link>
 
       {q.isPending ? (
         <LoadingRegion label="Loading restaurants" className="mt-5">

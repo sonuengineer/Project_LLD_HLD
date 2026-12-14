@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import { Car, History, MapPinned, Wallet } from "lucide-react";
 import { AppShell, ConnectionBanner, Logo, type NavItem } from "@mirvo/ui";
 import { useConnection } from "../lib/live";
+import { InboxButton } from "./InboxButton";
 
 const renderLink = (item: NavItem, className: string, children: ReactNode) => (
   <Link key={item.to} to={item.to} className={className} aria-current={item.active ? "page" : undefined}>
@@ -27,7 +28,12 @@ export function RiderShell({ title, back, actions, children, wide }: { title: st
       }
       title={title}
       onBack={back ? () => navigate(back) : undefined}
-      actions={actions}
+      actions={
+        <>
+          {actions}
+          <InboxButton role="rider" />
+        </>
+      }
       nav={nav}
       renderLink={renderLink}
       banner={<ConnectionBanner status={status} />}
@@ -57,7 +63,12 @@ export function DriverShell({ title, actions, children }: { title: string; actio
         </Link>
       }
       title={title}
-      actions={actions}
+      actions={
+        <>
+          {actions}
+          <InboxButton role="driver" />
+        </>
+      }
       nav={nav}
       renderLink={renderLink}
       banner={<ConnectionBanner status={status} />}

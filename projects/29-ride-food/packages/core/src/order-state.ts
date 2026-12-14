@@ -6,7 +6,9 @@
 //     |                     |   |                                                                             |
 //     |--DECLINE--> PAYMENT_FAILED   |--KITCHEN_REJECT / KITCHEN_TIMEOUT--> REJECTED                  PICK_UP |
 //     |--EATER_CANCEL--> CANCELLED <-|--EATER_CANCEL                                                           v
-//                                                                         DELIVERED <--DELIVER-- PICKED_UP
+//                           ^                                             DELIVERED <--DELIVER-- PICKED_UP
+//                           +--COURIER_GIVE_UP (system, stage 3: no courier long after the food was due)
+//                              from ACCEPTED / PREPARING / READY
 
 export const ORDER_STATES = [
   "PLACED",
@@ -33,6 +35,7 @@ export const ORDER_EVENTS = [
   "MARK_READY",
   "PICK_UP",
   "DELIVER",
+  "COURIER_GIVE_UP",
 ] as const;
 export type OrderEvent = (typeof ORDER_EVENTS)[number];
 
@@ -55,6 +58,7 @@ export const ORDER_TRANSITIONS: Readonly<Record<OrderEvent, Rule>> = {
   MARK_READY: { from: ["PREPARING"], to: "READY", actor: "kitchen" },
   PICK_UP: { from: ["READY"], to: "PICKED_UP", actor: "courier" },
   DELIVER: { from: ["PICKED_UP"], to: "DELIVERED", actor: "courier" },
+  COURIER_GIVE_UP: { from: ["ACCEPTED", "PREPARING", "READY"], to: "CANCELLED", actor: "system" },
 };
 
 export const TERMINAL_ORDER_STATES: ReadonlySet<OrderState> = new Set(["PAYMENT_FAILED", "DELIVERED", "REJECTED", "CANCELLED"]);
@@ -85,18 +89,27 @@ export function applyOrderEvent(state: OrderState, event: OrderEvent, actor: Ord
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Payment as seen by us (the money itself lives behind the PaymentsPort).
+// Payment as seen by us (the money itself lives behind the PaymentsPort: 09-payments from stage 3).
+//
+//   NONE --> PENDING (asked, outcome unknown: "confirming payment") --> AUTHORISED | DECLINED | VOIDED
+//            | NONE (provably never held) | ATTENTION (the provider shows something we never asked for)
+//   NONE --> AUTHORISED | DECLINED
+//   AUTHORISED --> CAPTURED | VOIDED | ATTENTION (capture or void kept failing; a person replays it from the DLQ)
+//   CAPTURED --> REFUNDED | ATTENTION (refund kept failing)
+//   ATTENTION --> CAPTURED | VOIDED | REFUNDED (after an ops replay)
 
-export const PAYMENT_STATES = ["NONE", "AUTHORISED", "DECLINED", "CAPTURED", "VOIDED", "ATTENTION"] as const;
+export const PAYMENT_STATES = ["NONE", "PENDING", "AUTHORISED", "DECLINED", "CAPTURED", "VOIDED", "REFUNDED", "ATTENTION"] as const;
 export type PaymentState = (typeof PAYMENT_STATES)[number];
 
 const PAYMENT_TRANSITIONS: Readonly<Record<PaymentState, readonly PaymentState[]>> = {
-  NONE: ["AUTHORISED", "DECLINED"],
+  NONE: ["PENDING", "AUTHORISED", "DECLINED"],
+  PENDING: ["AUTHORISED", "DECLINED", "VOIDED", "NONE", "ATTENTION"],
   AUTHORISED: ["CAPTURED", "VOIDED", "ATTENTION"],
   DECLINED: [],
-  CAPTURED: [],
+  CAPTURED: ["REFUNDED", "ATTENTION"],
   VOIDED: [],
-  ATTENTION: ["CAPTURED", "VOIDED"],
+  REFUNDED: [],
+  ATTENTION: ["CAPTURED", "VOIDED", "REFUNDED"],
 };
 
 export function canMovePayment(from: PaymentState, to: PaymentState): boolean {
@@ -105,12 +118,13 @@ export function canMovePayment(from: PaymentState, to: PaymentState): boolean {
 
 /**
  * What the payment must end as once an order settles. `null` = no requirement yet (order still moving).
- * DELIVERED -> captured; cancelled or rejected -> nothing held (never authorised, or voided); declined -> declined.
+ * DELIVERED -> captured (or refunded later by ops); cancelled or rejected -> nothing held (never authorised, or
+ * voided); declined -> declined. ATTENTION is never an acceptable end: it waits for a person.
  */
 export function requiredPaymentOutcome(state: OrderState): readonly PaymentState[] | null {
   switch (state) {
     case "DELIVERED":
-      return ["CAPTURED"];
+      return ["CAPTURED", "REFUNDED"];
     case "CANCELLED":
     case "REJECTED":
       return ["NONE", "VOIDED"];
@@ -121,13 +135,18 @@ export function requiredPaymentOutcome(state: OrderState): readonly PaymentState
   }
 }
 
+export type PaymentAction = "authorise" | "resolve" | "capture" | "void" | "refund";
+
 /**
- * The next payment action the workflow owes an order, if any (compensation included). ATTENTION is deliberately
- * not retried automatically: it means the provider no longer knows the payment, which needs a person (ops, stage 4).
+ * The next payment step the saga owes an order, compensations included. `resolve` = the last authorisation's outcome
+ * is unknown: look it up (never a blind second charge). ATTENTION is deliberately not retried automatically: a person
+ * replays it from the DLQ.
  */
-export function pendingPaymentAction(state: OrderState, payment: PaymentState): "authorise" | "capture" | "void" | null {
+export function pendingPaymentAction(state: OrderState, payment: PaymentState, refundRequested = false): PaymentAction | null {
+  if (payment === "PENDING") return "resolve";
   if (state === "PLACED" && payment === "NONE") return "authorise";
   if (state === "DELIVERED" && payment === "AUTHORISED") return "capture";
   if ((state === "CANCELLED" || state === "REJECTED") && payment === "AUTHORISED") return "void";
+  if (state === "DELIVERED" && payment === "CAPTURED" && refundRequested) return "refund";
   return null;
 }

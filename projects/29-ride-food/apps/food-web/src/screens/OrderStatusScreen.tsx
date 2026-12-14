@@ -1,9 +1,26 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { Bike, ReceiptText } from "lucide-react";
+import { Bike, Clock3, ReceiptText } from "lucide-react";
 import { isTerminal, type OrderState, type OrderWithEvents } from "@mirvo/core";
-import { Avatar, Badge, Button, CityMap, Card, Dialog, EmptyState, ErrorState, LoadingRegion, Skeleton, Timeline, buttonClasses, useToast, type MapMarker, type TimelineStep } from "@mirvo/ui";
+import {
+  Avatar,
+  Badge,
+  Button,
+  CityMap,
+  Card,
+  Dialog,
+  EmptyState,
+  ErrorState,
+  LoadingRegion,
+  PaymentStatus,
+  Skeleton,
+  Timeline,
+  buttonClasses,
+  useToast,
+  type MapMarker,
+  type TimelineStep,
+} from "@mirvo/ui";
 import { OrderLines } from "../components/OrderLines";
 import { EaterShell } from "../components/Shells";
 import { Totals } from "../components/Totals";
@@ -11,7 +28,8 @@ import { api } from "../lib/api";
 import { cartActions } from "../lib/cart";
 import { errorMessage, isApiError } from "../lib/errors";
 import { pollMs, useConnection, useTopic } from "../lib/live";
-import { PAYMENT_LABEL, STATUS_LABEL, clockTime, shortId, statusHeadline } from "../lib/format";
+import { PAYMENT_LABEL, STATUS_LABEL, clockTime, courierDelayed, shortId, statusHeadline } from "../lib/format";
+import { useNow } from "../lib/hooks";
 
 const HAPPY: { state: OrderState; title: string }[] = [
   { state: "PLACED", title: "Order placed" },
@@ -44,7 +62,12 @@ export function timelineFor(o: OrderWithEvents): TimelineStep[] {
   ];
 }
 
-const settled = (o: OrderWithEvents) => isTerminal(o.state) && o.paymentState !== "AUTHORISED";
+/** The payment saga still has work to do (retrying, releasing a hold, refunding). */
+const sagaBusy = (o: OrderWithEvents) => o.paymentProgress !== null && (o.paymentProgress.saga === "RUNNING" || o.paymentProgress.saga === "COMPENSATING");
+/** Nothing more will change without a person: stop polling (live notices still re-read it). */
+const settled = (o: OrderWithEvents) => isTerminal(o.state) && o.paymentState !== "AUTHORISED" && o.paymentState !== "PENDING" && !sagaBusy(o);
+/** Closed with nothing owed: a hold left on the card is being released. */
+const NOTHING_OWED: OrderState[] = ["CANCELLED", "REJECTED", "PAYMENT_FAILED"];
 const WITH_COURIER: OrderState[] = ["ACCEPTED", "PREPARING", "READY", "PICKED_UP"];
 
 /** Where the courier is, live: the restaurant, the courier and the door on the city map. */
@@ -70,6 +93,7 @@ export function OrderStatusScreen() {
   const qc = useQueryClient();
   const [confirm, setConfirm] = useState(false);
   const status = useConnection("eater");
+  const now = useNow(15_000);
   const q = useQuery({
     queryKey: ["order", id],
     queryFn: () => api("eater").order(id),
@@ -159,6 +183,8 @@ export function OrderStatusScreen() {
             <p className="mt-1 text-body text-ink-muted">{statusHeadline(o!).body}</p>
           </div>
 
+          <PaymentStatus className="mt-4" state={o!.paymentState} progress={o!.paymentProgress} nothingOwed={NOTHING_OWED.includes(o!.state)} subject="order" />
+
           <Card className="mt-5 p-5">
             <Timeline label="Order progress" steps={timelineFor(o!)} />
           </Card>
@@ -171,6 +197,18 @@ export function OrderStatusScreen() {
                   <p className="text-label font-semibold text-ink">{o!.courierName} is your courier</p>
                   <p className="text-caption text-ink-muted">
                     {o!.state === "PICKED_UP" ? "Heading to you now." : "Will pick up your order when it is ready."}
+                  </p>
+                </div>
+              </Card>
+            ) : courierDelayed(o!, now) ? (
+              <Card role="status" data-testid="courier-delayed" className="mt-4 flex items-start gap-3 border-amber-200 bg-amber-50 p-4 animate-rise-in">
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-amber-900">
+                  <Clock3 className="h-5 w-5" aria-hidden="true" />
+                </span>
+                <div>
+                  <p className="text-label font-semibold text-amber-900">Delayed -- still looking for a courier</p>
+                  <p className="text-caption text-amber-900">
+                    Your food is ready at the kitchen. If no courier can take it, we cancel the order and release the hold on your card -- you are not charged.
                   </p>
                 </div>
               </Card>

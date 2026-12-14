@@ -15,9 +15,9 @@ afterAll(async () => {
 
 describe("random order life cycles against a model (postgres)", () => {
   for (const seed of [3, 99, 2027]) {
-    it(`seed ${seed}: 150 steps`, async () => {
+    it(`seed ${seed}: 220 steps`, async () => {
       await resetData(pool);
-      await runOrderInvariants(seed, 150, async (opts) => pgSystem(pool, opts));
+      await runOrderInvariants(seed, 220, async (opts) => pgSystem(pool, opts));
     }, 120_000);
   }
 

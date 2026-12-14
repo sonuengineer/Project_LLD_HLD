@@ -54,7 +54,12 @@ test("eater orders, kitchen accepts in another tab, a courier delivers it", asyn
 
   if (!(await kitchen.getByRole("button", { name: "Start cooking" }).isVisible())) await kitchen.getByRole("tab", { name: /^Accepted/ }).click();
   await card.getByRole("button", { name: "Start cooking" }).click();
-  if (!(await card.getByRole("button", { name: "Mark ready" }).isVisible())) await kitchen.getByRole("tab", { name: /^Preparing/ }).click();
+  // wide screens show every column (no tabs); narrow ones need the Preparing tab. Wait for one of the two instead
+  // of an instant isVisible(), which raced the Start cooking answer on the wide board.
+  const markReady = card.getByRole("button", { name: "Mark ready" });
+  const preparingTab = kitchen.getByRole("tab", { name: /^Preparing/ });
+  await expect(markReady.or(preparingTab).first()).toBeVisible();
+  if (!(await markReady.isVisible())) await preparingTab.click();
   await card.getByRole("button", { name: "Mark ready" }).click();
 
   // food ready: dispatch offers the delivery to the courier (it was waiting for readyBy - 5 min until now)

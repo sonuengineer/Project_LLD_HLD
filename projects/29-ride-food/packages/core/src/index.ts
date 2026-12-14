@@ -16,3 +16,5 @@ export * from "./fare.js";
 export * from "./trip-state.js";
 export * from "./dispatch-state.js";
 export * from "./ride.js";
+export * from "./saga.js";
+export * from "./search.js";

@@ -47,4 +47,8 @@ export const DISPATCH = {
   presenceTtlMs: 15_000,
   /** A delivery job starts looking this long before the kitchen's ready time. */
   courierLeadMs: 5 * 60_000,
+  /** Stage 3: a delivery nobody took this long after the food was due is cancelled and its hold released. */
+  deliveryGiveUpAfterReadyMs: 30 * 60_000,
+  /** The eater sees "delayed" once the food has waited this long for a courier. */
+  deliveryDelayedAfterReadyMs: 10 * 60_000,
 } as const;

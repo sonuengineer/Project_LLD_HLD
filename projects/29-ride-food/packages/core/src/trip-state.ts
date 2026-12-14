@@ -7,7 +7,7 @@
 //     |--DECLINE--> PAYMENT_FAILED                  |                  |
 //     |                        |--GIVE_UP--> NO_DRIVERS                |
 //     |--RIDER_CANCEL----------+--RIDER_CANCEL------+--RIDER_CANCEL----+--> CANCELLED (a fee applies after MATCHED)
-import type { PaymentState } from "./order-state.js";
+import type { PaymentAction, PaymentState } from "./order-state.js";
 
 export const TRIP_STATES = ["REQUESTED", "SEARCHING", "MATCHED", "ARRIVED", "ON_TRIP", "COMPLETED", "PAYMENT_FAILED", "NO_DRIVERS", "CANCELLED"] as const;
 export type TripState = (typeof TRIP_STATES)[number];
@@ -53,9 +53,16 @@ export function applyTripEvent(state: TripState, event: TripEvent, actor: TripAc
   return { ok: true, to: rule.to };
 }
 
-/** The payment step a trip still owes, compensation included. */
-export function pendingTripPaymentAction(state: TripState, payment: PaymentState, cancelFee: number): "authorise" | "capture" | "void" | null {
+/** The payment step a trip still owes, compensations included (`resolve`: see pendingPaymentAction). */
+export function pendingTripPaymentAction(
+  state: TripState,
+  payment: PaymentState,
+  cancelFee: number,
+  refundRequested = false,
+): PaymentAction | null {
+  if (payment === "PENDING") return "resolve";
   if (state === "REQUESTED" && payment === "NONE") return "authorise";
+  if (payment === "CAPTURED") return refundRequested && (state === "COMPLETED" || state === "CANCELLED") ? "refund" : null;
   if (payment !== "AUTHORISED") return null;
   if (state === "COMPLETED") return "capture";
   if (state === "CANCELLED") return cancelFee > 0 ? "capture" : "void";
@@ -67,9 +74,9 @@ export function pendingTripPaymentAction(state: TripState, payment: PaymentState
 export function requiredTripPaymentOutcome(state: TripState, cancelFee: number): readonly PaymentState[] | null {
   switch (state) {
     case "COMPLETED":
-      return ["CAPTURED"];
+      return ["CAPTURED", "REFUNDED"];
     case "CANCELLED":
-      return cancelFee > 0 ? ["CAPTURED"] : ["NONE", "VOIDED"];
+      return cancelFee > 0 ? ["CAPTURED", "REFUNDED"] : ["NONE", "VOIDED"];
     case "NO_DRIVERS":
       return ["NONE", "VOIDED"];
     case "PAYMENT_FAILED":

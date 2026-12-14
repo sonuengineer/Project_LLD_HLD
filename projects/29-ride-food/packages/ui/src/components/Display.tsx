@@ -39,7 +39,8 @@ export function ListItem({ title, subtitle, leading, trailing, className }: List
 
 export type Tone = "neutral" | "accent" | "success" | "warning" | "danger" | "info";
 
-const TONES: Record<Tone, string> = {
+/** Background + text classes per tone (badges, payment status, notices). */
+export const TONES: Record<Tone, string> = {
   neutral: "bg-slate-100 text-slate-700",
   accent: "bg-accent-50 text-accent-800",
   success: "bg-green-50 text-green-800",

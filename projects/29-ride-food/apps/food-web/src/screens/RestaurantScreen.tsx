@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { Link, useParams } from "react-router-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import { Bike, Clock3, Plus, ShoppingBag } from "lucide-react";
 import { formatMinor, type MenuItem } from "@mirvo/core";
 import { Badge, Button, Dialog, EmptyState, ErrorState, LoadingRegion, RatingStars, Skeleton, buttonClasses, cn, useToast } from "@mirvo/ui";
@@ -12,6 +12,7 @@ import { useAddress } from "../lib/address";
 import { api } from "../lib/api";
 import { cartActions, cartCount, cartEstimate, useCart } from "../lib/cart";
 import { errorMessage, isApiError } from "../lib/errors";
+import { useTopic } from "../lib/live";
 
 function MenuSkeleton() {
   return (
@@ -38,9 +39,13 @@ function MenuSkeleton() {
   );
 }
 
-function ItemRow({ item, onOpen }: { item: MenuItem; onOpen: () => void }) {
+function ItemRow({ item, onOpen, highlight }: { item: MenuItem; onOpen: () => void; highlight?: boolean }) {
   return (
-    <li className="flex gap-4 py-4">
+    <li
+      id={`item-${item.id}`}
+      data-highlight={highlight ? "true" : undefined}
+      className={cn("flex scroll-mt-32 gap-4 py-4 transition-colors duration-base", highlight && "-mx-2 rounded-lg bg-amber-50 px-2 ring-2 ring-amber-300")}
+    >
       <div className="min-w-0 flex-1">
         <h4 className="text-body font-semibold text-ink">{item.name}</h4>
         <div className="mt-1">
@@ -75,7 +80,24 @@ export function RestaurantScreen() {
   const address = useAddress();
   const cart = useCart();
   const toast = useToast();
+  const qc = useQueryClient();
   const q = useQuery({ queryKey: ["restaurant", id, address?.placeId], queryFn: () => api("eater").restaurant(id, address?.placeId) });
+  // live menu: a price or availability change in the kitchen re-reads the menu (the cart is re-priced at checkout)
+  useTopic("eater", id ? `menu:${id}` : null, (e) => {
+    if ((e.type === "changed" && e.kind === "menu") || e.type === "resync") void qc.invalidateQueries({ queryKey: ["restaurant", id] });
+  });
+  // a dish picked in search: scroll to it and highlight it for a moment
+  const [params] = useSearchParams();
+  const wanted = params.get("item");
+  const [highlight, setHighlight] = useState<string | null>(null);
+  const loaded = q.data !== undefined;
+  useEffect(() => {
+    if (!wanted || !loaded) return;
+    setHighlight(wanted);
+    document.getElementById(`item-${wanted}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    const t = setTimeout(() => setHighlight(null), 4000);
+    return () => clearTimeout(t);
+  }, [wanted, loaded]);
   const [open, setOpen] = useState<MenuItem | null>(null);
   const [pending, setPending] = useState<ItemChoice | null>(null);
   const [active, setActive] = useState<string | null>(null);
@@ -115,6 +137,8 @@ export function RestaurantScreen() {
   };
 
   const r = q.data?.restaurant;
+  // the open dish as the menu has it now (a live update may have changed its price or sold it out)
+  const openItem = open ? (q.data?.menu.items.find((i) => i.id === open.id) ?? open) : null;
   const count = cart && r && cart.restaurantId === r.id ? cartCount(cart) : 0;
 
   return (
@@ -200,7 +224,7 @@ export function RestaurantScreen() {
                     </h3>
                     <ul className="divide-y divide-line">
                       {items.map((i) => (
-                        <ItemRow key={i.id} item={i} onOpen={() => setOpen(i)} />
+                        <ItemRow key={i.id} item={i} onOpen={() => setOpen(i)} highlight={highlight === i.id} />
                       ))}
                     </ul>
                   </section>
@@ -209,7 +233,7 @@ export function RestaurantScreen() {
             </>
           )}
 
-          <ItemSheet item={open} onClose={() => setOpen(null)} onAdd={add} disabledReason={r!.isOpen ? undefined : "Kitchen is closed"} />
+          <ItemSheet item={openItem} onClose={() => setOpen(null)} onAdd={add} disabledReason={!r!.isOpen ? "Kitchen is closed" : openItem && !openItem.isAvailable ? "Sold out" : undefined} />
           <Dialog
             open={pending !== null}
             onOpenChange={(o) => !o && setPending(null)}

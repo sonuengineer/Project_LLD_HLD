@@ -1,5 +1,5 @@
 // Display helpers. ASCII output only; times are formatted by hand (no locale-specific spaces or glyphs).
-import type { Order, OrderState } from "@mirvo/core";
+import { DISPATCH, type Order, type OrderState } from "@mirvo/core";
 import type { Tone } from "@mirvo/ui";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -50,7 +50,18 @@ const REASON: Record<string, string> = {
   KITCHEN_TIMEOUT: "The kitchen did not respond in time.",
   EATER_CANCELLED: "You cancelled this order.",
   PAYMENT_DECLINED: "The demo card declined the payment.",
+  NO_COURIER: "No courier was available.",
 };
+
+export const NO_COURIER_TEXT = "No courier was available -- your order was cancelled and the hold on your card released.";
+
+/**
+ * The food has waited for a courier well past its ready time (DISPATCH.deliveryDelayedAfterReadyMs): say so plainly.
+ * Dispatch keeps looking until deliveryGiveUpAfterReadyMs, then cancels the order (NO_COURIER) and releases the hold.
+ */
+export function courierDelayed(o: Pick<Order, "state" | "courierId" | "readyBy">, now: number): boolean {
+  return o.state === "READY" && o.courierId === null && o.readyBy !== null && now > o.readyBy + DISPATCH.deliveryDelayedAfterReadyMs;
+}
 
 export const reasonText = (o: Pick<Order, "closeReason">) => (o.closeReason ? (REASON[o.closeReason] ?? "") : "");
 
@@ -79,15 +90,18 @@ export function statusHeadline(o: Order): { title: string; body: string } {
     case "REJECTED":
       return { title: "The kitchen could not take this order", body: `${reasonText(o)} Your payment hold was released.` };
     case "CANCELLED":
+      if (o.closeReason === "NO_COURIER") return { title: "Order cancelled", body: NO_COURIER_TEXT };
       return { title: "Order cancelled", body: o.paymentState === "VOIDED" || o.paymentState === "NONE" ? "Nothing was charged." : "Releasing your payment hold." };
   }
 }
 
 export const PAYMENT_LABEL: Record<Order["paymentState"], string> = {
   NONE: "Not charged",
+  PENDING: "Being confirmed with the bank",
   AUTHORISED: "On hold (not charged yet)",
   DECLINED: "Declined",
   CAPTURED: "Paid",
   VOIDED: "Hold released (not charged)",
+  REFUNDED: "Refunded",
   ATTENTION: "Being checked by our team",
 };

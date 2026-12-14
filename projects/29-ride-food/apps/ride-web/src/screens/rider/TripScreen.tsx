@@ -13,6 +13,7 @@ import {
   Dialog,
   ErrorState,
   LoadingRegion,
+  PaymentStatus,
   Price,
   Skeleton,
   Timeline,
@@ -36,6 +37,13 @@ const HAPPY: { state: TripState; title: string; at: (t: TripView) => number | nu
   { state: "COMPLETED", title: "Arrived", at: (t) => t.endedAt },
 ];
 const ORDER: TripState[] = ["REQUESTED", "SEARCHING", "MATCHED", "ARRIVED", "ON_TRIP", "COMPLETED"];
+
+/** The payment saga still has work to do (retrying, releasing a hold, refunding). */
+const sagaBusy = (t: TripView) => t.paymentProgress !== null && (t.paymentProgress.saga === "RUNNING" || t.paymentProgress.saga === "COMPENSATING");
+/** Nothing more will change without a person: stop polling (live notices still re-read it). */
+const settled = (t: TripView) => isTripTerminal(t.state) && t.paymentState !== "AUTHORISED" && t.paymentState !== "PENDING" && !sagaBusy(t);
+/** Closed with nothing owed: a hold left on the card is being released. */
+const nothingOwed = (t: TripView) => t.state === "PAYMENT_FAILED" || t.state === "NO_DRIVERS" || (t.state === "CANCELLED" && t.cancelFee === 0);
 
 function steps(t: TripView): TimelineStep[] {
   const idx = ORDER.indexOf(t.state);
@@ -133,6 +141,7 @@ function Receipt({ t }: { t: TripView }) {
           <dd>{PAYMENT_LABEL[t.paymentState]}</dd>
         </div>
       </dl>
+      <PaymentStatus className="mt-3" state={t.paymentState} progress={t.paymentProgress} subject="ride" />
     </Card>
   );
 }
@@ -170,7 +179,7 @@ export function TripScreen() {
   const q = useQuery({
     queryKey: ["ride", id],
     queryFn: () => api("rider").ride(id!),
-    refetchInterval: (query) => (query.state.data && isTripTerminal(query.state.data.state) ? false : pollMs(status, 2_000)),
+    refetchInterval: (query) => (query.state.data && settled(query.state.data) ? false : pollMs(status, 2_000)),
   });
   useTopic("rider", id ? `trip:${id}` : null, (e) => {
     if (e.type === "pos") {
@@ -244,6 +253,9 @@ export function TripScreen() {
               </Badge>
             </div>
             <p className="mt-1 text-body text-ink-muted">{head.body}</p>
+            {!(t.state === "COMPLETED" || (t.state === "CANCELLED" && t.cancelFee > 0)) && (
+              <PaymentStatus className="mt-3" state={t.paymentState} progress={t.paymentProgress} nothingOwed={nothingOwed(t)} subject="ride" />
+            )}
             {t.state === "SEARCHING" && (
               <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-accent-100" aria-hidden="true">
                 <div className="h-full w-full animate-pulse rounded-full bg-accent-500" />

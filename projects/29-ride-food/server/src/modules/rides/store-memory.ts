@@ -90,7 +90,7 @@ export class MemoryRideStore implements RideStore {
 
   async listWorkCandidates(limit: number) {
     return [...this.trips.values()]
-      .filter((t) => t.state === "REQUESTED" || t.state === "SEARCHING" || t.paymentState === "AUTHORISED")
+      .filter((t) => t.state === "REQUESTED" || t.state === "SEARCHING" || t.paymentState === "AUTHORISED" || t.paymentState === "PENDING")
       .sort((a, b) => a.updatedAt - b.updatedAt)
       .slice(0, limit)
       .map(copy);

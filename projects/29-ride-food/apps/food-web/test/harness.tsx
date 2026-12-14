@@ -23,10 +23,21 @@ interface Fault {
   method?: string;
   times: number;
   status?: number;
+  /** A function is called per request (a fake that changes between calls). */
   body?: unknown;
+  headers?: Record<string, string>;
   gate?: Promise<void>;
   /** Let the request reach the server, then throw its answer away and answer `status` instead. */
   lose?: boolean;
+  /** A fake endpoint: answers every matching request (see TestServer.respond). */
+  respond?: (url: string, init?: RequestInit) => Reply | undefined;
+}
+
+/** What a fake endpoint answers. */
+export interface Reply {
+  status?: number;
+  body?: unknown;
+  headers?: Record<string, string>;
 }
 
 export interface TestServer {
@@ -34,9 +45,17 @@ export interface TestServer {
   /** Every request the app made, as "METHOD /api/v1/path". */
   calls: string[];
   /** The next `times` matching requests fail with this status (default 500, INTERNAL). */
-  fail(match: RegExp, opts?: { status?: number; code?: string; times?: number; method?: string; afterServer?: boolean }): void;
-  /** The next matching request answers 200 with this body instead of reaching the server. */
-  answer(match: RegExp, body: unknown, opts?: { method?: string }): void;
+  fail(match: RegExp, opts?: { status?: number; code?: string; times?: number; method?: string; afterServer?: boolean; headers?: Record<string, string> }): void;
+  /**
+   * The next matching request (or the next `times`) answers 200 with this body instead of reaching the server.
+   * A function body is called per request, for a fake whose answer changes (an inbox after "mark all read").
+   */
+  answer(match: RegExp, body: unknown, opts?: { method?: string; times?: number }): void;
+  /**
+   * A fake endpoint for an API the in-memory server does not have (or a state it cannot reach quickly): every
+   * matching request is answered by `handler` (default status 200). Returning undefined lets it reach the server.
+   */
+  respond(match: RegExp, handler: (url: string, init?: RequestInit) => Reply | undefined, opts?: { method?: string }): void;
   /** The next matching request waits until the returned function is called (then fails, if `fail` is set). */
   hold(match: RegExp, opts?: { method?: string; fail?: boolean }): () => void;
   close(): Promise<void>;
@@ -71,12 +90,16 @@ export async function startServer(): Promise<TestServer> {
     const method = init?.method ?? "GET";
     calls.push(`${method} ${url}`);
     const f = faults.find((x) => x.times > 0 && x.match.test(url) && (!x.method || x.method === method));
-    if (f) {
+    if (f?.respond) {
+      const r = f.respond(url, init);
+      if (r) return new Response(JSON.stringify(r.body ?? null), { status: r.status ?? 200, headers: { "Content-Type": "application/json", ...r.headers } });
+    } else if (f) {
       f.times--;
       if (f.gate) await f.gate;
       if (f.lose) await realFetch(url.startsWith("/") ? `${origin}${url}` : url, init).then((r) => r.text());
       if (f.status !== undefined) {
-        return new Response(JSON.stringify(f.body), { status: f.status, headers: { "Content-Type": "application/json" } });
+        const body = typeof f.body === "function" ? (f.body as (url: string, init?: RequestInit) => unknown)(url, init) : f.body;
+        return new Response(JSON.stringify(body), { status: f.status, headers: { "Content-Type": "application/json", ...f.headers } });
       }
     }
     return realFetch(url.startsWith("/") ? `${origin}${url}` : url, init);
@@ -93,11 +116,15 @@ export async function startServer(): Promise<TestServer> {
         times: opts.times ?? 1,
         status,
         lose: opts.afterServer === true,
+        headers: opts.headers,
         body: { error: { code: opts.code ?? "INTERNAL", message: "Our servers had a problem. Please try again.", requestId: "req-test" } },
       });
     },
     answer(match, body, opts = {}) {
-      faults.push({ match, method: opts.method, times: 1, status: 200, body });
+      faults.push({ match, method: opts.method, times: opts.times ?? 1, status: 200, body });
+    },
+    respond(match, handler, opts = {}) {
+      faults.push({ match, method: opts.method, times: Number.POSITIVE_INFINITY, respond: handler });
     },
     hold(match, opts = {}) {
       let release!: () => void;

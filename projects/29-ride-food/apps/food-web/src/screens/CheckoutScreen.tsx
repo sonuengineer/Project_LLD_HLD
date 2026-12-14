@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, useNavigate } from "react-router-dom";
 import { CreditCard, Lock, MapPin } from "lucide-react";
-import { canonicalJson, type PaymentMethod, type PricedCart } from "@mirvo/core";
+import { canonicalJson, PAYMENT_METHODS, type PaymentMethod, type PricedCart } from "@mirvo/core";
 import { newIdempotencyKey } from "@mirvo/sdk";
 import { Button, Card, Checkbox, EmptyState, ErrorState, Price, buttonClasses, useToast } from "@mirvo/ui";
 import { EaterShell } from "../components/Shells";
@@ -12,6 +12,14 @@ import { api } from "../lib/api";
 import { cartActions, useCart } from "../lib/cart";
 import { errorMessage, isApiError } from "../lib/errors";
 import { priceBody, usePricedCart } from "../lib/pricing";
+
+/** The pretend cards, each with what it shows off. Labels are the radios' accessible names. */
+export const DEMO_CARDS: Record<PaymentMethod, { label: string; help: string }> = {
+  demo_card: { label: "Demo card, always approved", help: "Recommended" },
+  demo_card_declined: { label: "Demo card, always declined", help: "See a failed payment" },
+  demo_card_slow: { label: "Demo card, slow bank", help: "Confirming the payment takes a few seconds" },
+  demo_card_capture_fails: { label: "Demo card, final charge refused", help: "Support checks it -- never charged twice" },
+};
 
 export function CheckoutScreen() {
   const navigate = useNavigate();
@@ -94,15 +102,19 @@ export function CheckoutScreen() {
           </legend>
           <p className="mt-1 text-caption text-ink-muted">This is a demo: pick a pretend card. No real card details are ever asked for.</p>
           <div className="mt-2 divide-y divide-line">
-            <Checkbox kind="radio" name="pay" checked={method === "demo_card"} onChange={() => setMethod("demo_card")} label="Demo card, always approved" description="Recommended" />
-            <Checkbox
-              kind="radio"
-              name="pay"
-              checked={method === "demo_card_declined"}
-              onChange={() => setMethod("demo_card_declined")}
-              label="Demo card, always declined"
-              description="See a failed payment"
-            />
+            {PAYMENT_METHODS.map((m) => (
+              <Checkbox
+                key={m}
+                kind="radio"
+                name="pay"
+                value={m}
+                data-testid={`pay-${m}`}
+                checked={method === m}
+                onChange={() => setMethod(m)}
+                label={DEMO_CARDS[m].label}
+                description={DEMO_CARDS[m].help}
+              />
+            ))}
           </div>
         </fieldset>
       </Card>

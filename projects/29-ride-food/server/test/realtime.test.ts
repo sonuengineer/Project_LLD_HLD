@@ -121,6 +121,33 @@ async function matched() {
 }
 
 describe("realtime", () => {
+  it("stage 3: anyone follows menu:<restaurant>; only the owner follows its inbox (a kitchen: its restaurant's)", async () => {
+    const eater = await signedIn("eater");
+    eater.c.send({ type: "sub", topic: "menu:hb-01" });
+    await eater.c.waitFor("subscribed", (m) => m.topic === "menu:hb-01");
+    eater.c.send({ type: "sub", topic: `inbox:${eater.account.id}` });
+    await eater.c.waitFor("subscribed", (m) => m.topic === `inbox:${eater.account.id}`);
+    eater.c.send({ type: "sub", topic: "inbox:restaurant:hb-01" });
+    await eater.c.waitFor("error", (m) => m.code === "FORBIDDEN" && m.topic === "inbox:restaurant:hb-01");
+    const k = await sys.identity.createGuest("restaurant", "hb-01");
+    const kc = await connect();
+    kc.send({ type: "hello", token: k.token });
+    await kc.waitFor("welcome");
+    kc.send({ type: "sub", topic: "inbox:restaurant:hb-01" });
+    await kc.waitFor("subscribed", (m) => m.topic === "inbox:restaurant:hb-01");
+    kc.send({ type: "sub", topic: `inbox:${eater.account.id}` });
+    await kc.waitFor("error", (m) => m.code === "FORBIDDEN");
+    sys.bus.publish("menu:hb-01", { type: "changed", topic: "menu:hb-01", kind: "menu", id: "hb-01" });
+    await eater.c.waitFor("changed", (m) => m.topic === "menu:hb-01" && m.kind === "menu");
+  });
+
+  it("stage 3: a flooding connection is told RATE_LIMITED, then closed", async () => {
+    const { c } = await signedIn("eater");
+    for (let i = 0; i < 120; i++) c.send({ type: "ping" });
+    await c.waitFor("error", (m) => m.code === "RATE_LIMITED");
+    expect((await c.closed).code).toBe(4429);
+  });
+
   it("hello first: anything else, a bad token or silence closes the socket", async () => {
     const a = await connect();
     a.send({ type: "sub", topic: "trip:x" });

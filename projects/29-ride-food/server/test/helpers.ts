@@ -1,6 +1,6 @@
 // HTTP test helpers: start the real Express app on a random port and talk to it with fetch.
 import type { AddressInfo } from "node:net";
-import { createApp } from "../src/app.js";
+import { createApp, type AppDeps } from "../src/app.js";
 import type { System } from "../src/compose.js";
 import type { GuestRole } from "@mirvo/core";
 
@@ -16,8 +16,8 @@ export interface Http {
   close(): Promise<void>;
 }
 
-export async function startHttp(system: System): Promise<Http> {
-  const app = createApp({ ...system });
+export async function startHttp(system: System, extra: Partial<AppDeps> = {}): Promise<Http> {
+  const app = createApp({ ...system, ...extra });
   const server = app.listen(0, "127.0.0.1");
   await new Promise<void>((r) => server.once("listening", () => r()));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1`;
