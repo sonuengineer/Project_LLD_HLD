@@ -39,6 +39,7 @@ import {
 import { getCity, getPlace, listCities, routeBetween } from "../geo/index.js";
 import type { DispatchService, Job, JobOwner, Worker } from "../dispatch/index.js";
 import type { PricingService } from "../pricing/index.js";
+import type { AlertSink } from "../../platform/alerts.js";
 import { topics } from "../../platform/bus.js";
 import { ApiError, badRequest, conflict, notFound } from "../../platform/errors.js";
 import { COURIER_STATES, type FoodStore, type OrderPatch } from "./store.js";
@@ -180,6 +181,7 @@ export class FoodService implements JobOwner {
       updatedAt: now,
       readyBy: null,
       deliveredAt: null,
+      attentionSince: null,
     };
     const res = await this.store.insertOrder(order);
     if (res.created) this.pricing.recordDemand("delivery", restaurant.cityId, restaurant.lat, restaurant.lng);
@@ -190,6 +192,9 @@ export class FoodService implements JobOwner {
   catalog: Pick<FoodStore, "listRestaurants" | "getRestaurant" | "getMenu"> | null = null;
   /** Called after a kitchen changed its menu or opening (the cache drops its copies at once). */
   menuChanged: (restaurantId: string, cityId: string) => Promise<void> = async () => undefined;
+
+  /** Ops alerts (stage 4, wired by runtime.ts); null = nobody to tell (unit tests that do not care). */
+  alerts: AlertSink | null = null;
 
   /** The payment saga behind an order (wired by compose; null = no saga yet). */
   paymentProgress: (orderId: string) => Promise<PaymentProgress | null> = async () => null;
@@ -340,6 +345,7 @@ export class FoodService implements JobOwner {
         ? cur
         : await this.act(id, "DELIVER", "courier", (x) => x.courierId === courier.id, () => ({ deliveredAt: this.clock.now() }));
     await this.dispatch.completeJob(o.id, courier.id);
+    await this.clearLostCourier(o.id, "system: delivered");
     await this.dispatch.recordEarning(courier.id, o.cityId, {
       ownerKind: "order",
       ownerId: o.id,
@@ -384,6 +390,54 @@ export class FoodService implements JobOwner {
     // A replay of the same assignment (reconcile after a crash) is still "ok".
     const cur = await this.store.getOrder(job.id);
     return cur && cur.courierId === worker.accountId ? "ok" : "gone";
+  }
+
+  /**
+   * The courier's phone went silent (S3-25). After pickup the food is WITH the courier, so the order is not
+   * re-dispatched: it is flagged (attentionSince) and ops gets a critical alert. Before pickup only a warning is
+   * raised (the order can still wait for the courier). Idempotent: the flag and the open alert are set once.
+   */
+  async onWorkerLost(job: Job, workerId: string): Promise<void> {
+    const o = await this.store.getOrder(job.id);
+    if (!o || o.courierId !== workerId) return;
+    const now = this.clock.now();
+    if (o.state === "PICKED_UP") {
+      await this.store.setAttention(o.id, now, now);
+      await this.alerts?.raise({
+        kind: "COURIER_LOST_AFTER_PICKUP",
+        severity: "critical",
+        subjectKind: "order",
+        subjectId: o.id,
+        cityId: o.cityId,
+        title: `Courier lost contact with the food (${o.restaurantName})`,
+        detail: `${o.courierName ?? "The courier"} picked the order up and has not been heard from for ${Math.round(DISPATCH.presenceTtlMs / 1000)} s. Not re-dispatched automatically: the food is with the courier. Contact the courier, or refund the eater.`,
+        at: now,
+      });
+    } else if (COURIER_ACTIVE.includes(o.state)) {
+      await this.alerts?.raise({
+        kind: "COURIER_LOST",
+        severity: "warning",
+        subjectKind: "order",
+        subjectId: o.id,
+        cityId: o.cityId,
+        title: `Assigned courier went silent (${o.restaurantName})`,
+        detail: `${o.courierName ?? "The courier"} is assigned but has not been heard from; the order is still ${o.state.toLowerCase()}.`,
+        at: now,
+      });
+    }
+  }
+
+  async onWorkerBack(job: Job, workerId: string): Promise<void> {
+    const o = await this.store.getOrder(job.id);
+    if (!o || o.courierId !== workerId) return;
+    await this.clearLostCourier(o.id, "system: courier back online");
+  }
+
+  private async clearLostCourier(orderId: string, by: string): Promise<void> {
+    const now = this.clock.now();
+    await this.store.setAttention(orderId, null, now);
+    await this.alerts?.resolveFor("COURIER_LOST_AFTER_PICKUP", orderId, by, now);
+    await this.alerts?.resolveFor("COURIER_LOST", orderId, by, now);
   }
 
   /** Dispatch gave up on the delivery: cancel the order (the payment saga then releases the hold). Idempotent. */

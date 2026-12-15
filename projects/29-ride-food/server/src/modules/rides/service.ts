@@ -26,6 +26,7 @@ import {
 import { routeBetween } from "../geo/index.js";
 import type { DispatchService, Job, JobOwner, Worker } from "../dispatch/index.js";
 import type { PricingService } from "../pricing/index.js";
+import type { AlertSink } from "../../platform/alerts.js";
 import { topics } from "../../platform/bus.js";
 import { ApiError, conflict, notFound } from "../../platform/errors.js";
 import type { RideStore, TripPatch } from "./store.js";
@@ -196,6 +197,7 @@ export class RideService implements JobOwner {
     // A repeat (the first call's job / earning step failed after the trip moved) finishes the side effects only.
     const t = cur && cur.driverId === driver.id && cur.state === "COMPLETED" ? cur : await this.endTrip(driver, id);
     await this.dispatch.completeJob(t.id, driver.id);
+    await this.alerts?.resolveFor("DRIVER_LOST", t.id, "system: trip ended", this.clock.now());
     await this.dispatch.recordEarning(driver.id, t.cityId, {
       ownerKind: "trip",
       ownerId: t.id,
@@ -224,6 +226,31 @@ export class RideService implements JobOwner {
   }
 
   // ---- JobOwner (called by dispatch) ---------------------------------------------------------------------------
+
+  /** Ops alerts (stage 4, wired by runtime.ts). */
+  alerts: AlertSink | null = null;
+
+  /** Stage 4: the assigned driver's phone went silent. The trip continues server-side (the rider sees it); ops is told. */
+  async onWorkerLost(job: Job, workerId: string): Promise<void> {
+    const t = await this.store.getTrip(job.id);
+    if (!t || t.driverId !== workerId) return;
+    await this.alerts?.raise({
+      kind: "DRIVER_LOST",
+      severity: "warning",
+      subjectKind: "trip",
+      subjectId: t.id,
+      cityId: t.cityId,
+      title: `Driver lost contact on a trip (${t.state.toLowerCase().replace("_", " ")})`,
+      detail: `${t.driverName ?? "The driver"} has not been heard from; the rider sees "connection lost" and the trip continues.`,
+      at: this.clock.now(),
+    });
+  }
+
+  async onWorkerBack(job: Job, workerId: string): Promise<void> {
+    const t = await this.store.getTrip(job.id);
+    if (!t || t.driverId !== workerId) return;
+    await this.alerts?.resolveFor("DRIVER_LOST", t.id, "system: driver back online", this.clock.now());
+  }
 
   topic(job: Job): string {
     return topics.trip(job.id);

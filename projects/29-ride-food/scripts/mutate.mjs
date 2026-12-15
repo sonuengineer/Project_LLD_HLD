@@ -19,12 +19,13 @@ import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const vitest = join(root, "node_modules", "vitest", "vitest.mjs");
-const SRC_DIRS = ["packages/core/src", "packages/sdk/src", "packages/ui/src", "server/src", "apps/food-web/src", "apps/ride-web/src"];
+const SRC_DIRS = ["packages/core/src", "packages/sdk/src", "packages/ui/src", "server/src", "apps/food-web/src", "apps/ride-web/src", "apps/ops-web/src"];
 
 const CORE = "packages/core/src/";
 const SRV = "server/src/";
 const APP = "apps/food-web/src/";
 const RIDE = "apps/ride-web/src/";
+const OPSW = "apps/ops-web/src/";
 
 /** id, file (from the project root), find (exact, must occur once), replace, what it breaks. */
 const MUTANTS = [
@@ -177,6 +178,33 @@ const MUTANTS = [
   ["PS3", "packages/ui/src/components/Payment.tsx", 'if (progress?.refundRequested && active) return view("refunding"', 'if (false) return view("refunding"', "a refund in progress shows as Charged"],
   ["U1", "packages/ui/src/components/Form.tsx", "disabled={value >= max}", "disabled={value > max}", "stepper goes one above its max"],
   ["U2", "packages/ui/src/components/States.tsx", 'role="alert"', 'role="note"', "error state not announced"],
+  // ---- stage 4: courier lost after pickup (S3-25), alerts, chaos twin, drills, ops console
+  ["AL1", SRV + "modules/food/service.ts", '    if (o.state === "PICKED_UP") {\n      await this.store.setAttention(o.id, now, now);', '    if (false) {\n      await this.store.setAttention(o.id, now, now);', "a courier lost with the food is only a warning: no ATTENTION, no critical alert"],
+  ["AL2", SRV + "modules/food/service.ts", "      await this.store.setAttention(o.id, now, now);\n", "", "the order is not flagged ATTENTION when the courier is lost after pickup"],
+  ["AL3", SRV + "modules/food/service.ts", '    await this.alerts?.resolveFor("COURIER_LOST_AFTER_PICKUP", orderId, by, now);\n', "", "the critical alert stays open after the courier is back or delivered"],
+  ["AL4", SRV + "modules/dispatch/dispatcher.ts", "      if (!this.svc.fleet.isOnline(workerId, now)) continue;", "      continue;", "a lost worker coming back is never reported"],
+  ["AL5", SRV + "platform/alerts.ts", "    if (cur) return { alert: { ...cur }, created: false };\n", "", "the same alert is raised again on every sweep"],
+  ["CH1", SRV + "chaos/settings.ts", "    if (this.settings.until !== null && this.now() >= this.settings.until) this.settings = { ...PASS };", "", "a chaos fault never reverts on its TTL"],
+  ["CH2", SRV + "modules/payments/chaos.ts", 'if (v.act === "hold" || v.delayMs >= this.timeoutMs) {', 'if (v.act === "hold") {', "a delay past the call timeout is a slow success, not a timeout"],
+  ["CH3", SRV + "modules/ops/routes.ts", "patch.ttlMs = b.ttlMs === undefined ? 60_000 :", "patch.ttlMs = b.ttlMs === undefined ? null :", "a manual chaos fault without a TTL stays on for ever"],
+  ["DR1", SRV + "modules/ops/drills.ts", 'return s.sagasRetrying === 0 && s.paymentsPending === 0 && s.breaker !== "open";', 'return s.breaker !== "open";', "a payment drill is called recovered while payments are still unresolved"],
+  ["DR2", SRV + "modules/ops/drills.ts", "s.workerStartedAt !== null && s.workerStartedAt >= run.startedAt && ", "", "worker-kill is called recovered before any worker restarted"],
+  ["DR3", SRV + "modules/ops/drills.ts", "    this.cooldown = this.now() + cooldownMs;\n", "", "no cooldown between drills"],
+  ["DR4", SRV + "modules/ops/drills.ts", 'if (begun === "busy") throw new DrillError("DRILL_BUSY", "Another drill is running");', "", "a second drill starts while one is running"],
+  ["DR5", CORE + "ops.ts", "const PAYMENTS_RECOVER_MS = SAGA_RETRY.unknownGraceMs + 2 * SAGA_RETRY.maxMs;", "const PAYMENTS_RECOVER_MS = SAGA_RETRY.unknownGraceMs / 2;", "payment drills give up before the saga's own grace window is over"],
+  ["RL3", SRV + "platform/ratelimit.ts", 'const who = req.path.startsWith("/ops/") ? `ops:${req.ip ?? "unknown"}` : req.account', "const who = req.account", "the simulator on the same IP locks the ops console out"],
+  ["K1", CORE + "ops.ts", "    burnRate: badRatio / allowedRatio,", "    burnRate: badRatio,", "burn rate not relative to the error budget"],
+  ["K2", CORE + "ops.ts", 'const gaveUp = recentTrips.filter((t) => t.state === "NO_DRIVERS");', "const gaveUp: Trip[] = [];", "match rate ignores trips that found no driver"],
+  ["SM1", SRV + "simulator/control.ts", "patch.rate < SIM_RATE.min || ", "", "a negative simulator rate is accepted"],
+  ["SM2", SRV + "simulator/simulator.ts", "    rider.busyUntil = this.now() + 5_000;\n  }\n\n  private runCancels", "  }\n\n  private runCancels", "a rider stays busy after the trip: the pool size caps the rides whatever the rate knob says"],
+  ["OW1", OPSW + "lib/ops.ts", "if (res.status === 401 && token !== null && token === getToken()) setToken(null);", "if (false) setToken(null);", "a 401 no longer drops the ops token"],
+  ["OW2", OPSW + "screens/SignInScreen.tsx", "await ops.whoami(token);", "", "sign-in stores a token without checking it"],
+  ["OW3", OPSW + "screens/ActivityScreen.tsx", "{r.attentionSince !== null && (", "{r.attentionSince === null && (", "attention badge on the wrong orders"],
+  ["OW4", OPSW + "screens/DrillsScreen.tsx", "disabled={!d.available || busy || cooling}", "disabled={busy || cooling}", "an unavailable drill can be started"],
+  ["OW5", OPSW + "screens/DrillsScreen.tsx", " Try again in ${e.retryAfter} s.", "", "cooldown refusal does not say when to retry"],
+  ["OW6", OPSW + "screens/DrillsScreen.tsx", "if (!Number.isInteger(t) || t < 1 || t > 600)", "if (!Number.isInteger(t) || t > 600)", "chaos accepts a zero TTL"],
+  ["OW7", OPSW + "screens/OverviewScreen.tsx", "if (!w.online) continue;", "if (w.online) continue;", "map shows offline workers, hides online ones"],
+  ["OW8", OPSW + "screens/QueuesScreen.tsx", "onClick={() => replay.mutate(d.id)}", 'onClick={() => replay.mutate("")}', "DLQ replay sends no id"],
 ];
 
 function files(dir) {
@@ -201,14 +229,17 @@ function count(haystack, needle) {
   return n;
 }
 
-const projectFor = (file) => (file.startsWith(APP) || file.startsWith(RIDE) || file.startsWith("packages/ui/") ? "ui" : "unit");
+const projectFor = (file) => (file.startsWith(APP) || file.startsWith(RIDE) || file.startsWith(OPSW) || file.startsWith("packages/ui/") ? "ui" : "unit");
 
 function runSuite(project) {
   const t0 = Date.now();
   const r = spawnSync(process.execPath, [vitest, "run", "--project", project, "--bail=1"], { cwd: root, encoding: "utf8", timeout: 400_000 });
   const out = `${r.stdout ?? ""}${r.stderr ?? ""}`.replace(/\x1b\[[0-9;]*m/g, "");
+  // the test that actually failed ("x" line); with --bail the FAIL lines also list files cancelled by the bail
+  const failedTest = /^\s*\u00d7\s+(.*?)(\s+\d+ms)?$/m.exec(out);
   const failed = /^\s*FAIL\s+(.*)$/m.exec(out);
-  return { ok: r.status === 0, timedOut: r.error?.code === "ETIMEDOUT", ms: Date.now() - t0, firstFail: failed ? failed[1].trim().slice(0, 140) : "" };
+  const first = failedTest ? failedTest[1] : failed ? failed[1] : "";
+  return { ok: r.status === 0, timedOut: r.error?.code === "ETIMEDOUT", ms: Date.now() - t0, firstFail: first.trim().slice(0, 140) };
 }
 
 const args = process.argv.slice(2);

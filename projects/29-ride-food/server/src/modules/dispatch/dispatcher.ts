@@ -5,7 +5,9 @@
 //   3. for every SEARCHING job that is due: give up after its deadline, else ring-search the geo index for the K
 //      nearest available workers, rank the closest N by road ETA (A*), and offer to the best one; nobody in range
 //      -> widen the radius for the next tick;
-//   4. reconcile: an assignment the owner has not recorded yet (crash between the two writes) is re-sent.
+//   4. reconcile: an assignment the owner has not recorded yet (crash between the two writes) is re-sent;
+//   5. stage 4: an assigned worker whose presence ran out is reported to the job's owner once (onWorkerLost), and
+//      again when they are heard from (onWorkerBack) -- the food module flags the order and alerts ops (S3-25).
 // Two dispatchers ticking the same store are safe: every step is a conditional write, the loser matches 0 rows.
 import { randomUUID } from "node:crypto";
 import { DISPATCH, workerKindFor, type Clock } from "@mirvo/core";
@@ -22,10 +24,14 @@ export interface TickStats {
   gaveUp: number;
   wentOffline: number;
   reconciled: number;
+  lostContact: number;
+  backOnline: number;
 }
 
 export class Dispatcher {
   private running = false;
+  /** Assigned workers whose presence ran out: worker id -> job id. In memory: after a restart, delivery resolves it. */
+  private readonly lost = new Map<string, string>();
 
   constructor(
     private readonly svc: DispatchService,
@@ -36,11 +42,12 @@ export class Dispatcher {
   ) {}
 
   async tick(): Promise<TickStats> {
-    const stats: TickStats = { expired: 0, offered: 0, widened: 0, gaveUp: 0, wentOffline: 0, reconciled: 0 };
+    const stats: TickStats = { expired: 0, offered: 0, widened: 0, gaveUp: 0, wentOffline: 0, reconciled: 0, lostContact: 0, backOnline: 0 };
     if (this.running) return stats;
     this.running = true;
     try {
       await this.expireOffers(stats);
+      await this.checkReturns(stats);
       await this.sweepPresence(stats);
       for (const job of await this.svc.store.listJobs(["SEARCHING"], 200)) {
         try {
@@ -80,9 +87,40 @@ export class Dispatcher {
       } else if (w.state === "ASSIGNED" && w.currentJobId) {
         const job = await this.svc.store.getJob(w.currentJobId);
         if (job) {
-          const topic = this.svc.owner(job.kind).topic(job);
+          const owner = this.svc.owner(job.kind);
+          const topic = owner.topic(job);
           this.bus.publish(topic, { type: "presence", topic, workerId: id, online: false });
+          this.lost.set(id, job.id);
+          stats.lostContact++;
+          try {
+            await owner.onWorkerLost?.(job, id);
+          } catch (e) {
+            this.log({ level: "warn", msg: "worker-lost hook failed", jobId: job.id, workerId: id, error: (e as Error).message });
+          }
         }
+      }
+    }
+  }
+
+  /** Lost workers heard from again (any ping or message): tell the owner once. Jobs that ended are forgotten. */
+  private async checkReturns(stats: TickStats): Promise<void> {
+    const now = this.clock.now();
+    for (const [workerId, jobId] of [...this.lost]) {
+      const job = await this.svc.store.getJob(jobId);
+      if (!job || job.state !== "ASSIGNED" || job.workerId !== workerId) {
+        this.lost.delete(workerId);
+        continue;
+      }
+      if (!this.svc.fleet.isOnline(workerId, now)) continue;
+      this.lost.delete(workerId);
+      stats.backOnline++;
+      const owner = this.svc.owner(job.kind);
+      const topic = owner.topic(job);
+      this.bus.publish(topic, { type: "presence", topic, workerId, online: true });
+      try {
+        await owner.onWorkerBack?.(job, workerId);
+      } catch (e) {
+        this.log({ level: "warn", msg: "worker-back hook failed", jobId: job.id, workerId, error: (e as Error).message });
       }
     }
   }

@@ -96,6 +96,7 @@ interface OrderRow {
   updated_at: Date;
   ready_by: Date | null;
   delivered_at: Date | null;
+  attention_since: Date | null;
 }
 
 const ms = (d: Date | null) => (d === null ? null : d.getTime());
@@ -128,6 +129,7 @@ const toOrder = (r: OrderRow): Order => ({
   updatedAt: r.updated_at.getTime(),
   readyBy: ms(r.ready_by),
   deliveredAt: ms(r.delivered_at),
+  attentionSince: ms(r.attention_since),
 });
 
 /** Whitelist: patch field -> column and how to encode it. Nothing else can be written by a transition. */
@@ -339,6 +341,25 @@ export class PgFoodStore implements FoodStore {
 
   async listOrdersByCourier(courierId: string, limit: number) {
     const r = await this.pool.query<OrderRow>("SELECT * FROM food.orders WHERE courier_id = $1 ORDER BY placed_at DESC, id DESC LIMIT $2", [courierId, limit]);
+    return r.rows.map(toOrder);
+  }
+
+  async setAttention(id: string, since: number | null, at: number) {
+    return withTx(this.pool, async (c) => {
+      const r = await c.query<OrderRow>(
+        `UPDATE food.orders SET attention_since = $2, version = version + 1, updated_at = $3
+         WHERE id = $1 AND (attention_since IS NULL) = ($2::timestamptz IS NOT NULL) RETURNING *`,
+        [id, date(since), new Date(at)],
+      );
+      if (!r.rows[0]) return null;
+      const o = toOrder(r.rows[0]);
+      await insertOutbox(c, [orderEvents.attention(o, at)]);
+      return o;
+    });
+  }
+
+  async listRecentOrders(since: number, limit: number) {
+    const r = await this.pool.query<OrderRow>("SELECT * FROM food.orders WHERE placed_at >= $1 ORDER BY placed_at DESC, id DESC LIMIT $2", [new Date(since), limit]);
     return r.rows.map(toOrder);
   }
 

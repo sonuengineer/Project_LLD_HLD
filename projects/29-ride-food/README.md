@@ -19,12 +19,14 @@ cache, limits, presence), React + Vite + Tailwind apps with a shared design syst
 ratelimit-kit, cache-kit, notification-system and payments service, deployed on one Oracle A1 ARM server behind
 Caddy.
 
-**Status (2026-12-15): stage 3 done -- reliability: transactional outbox, Redis Streams with consumer groups, inbox
-dedupe, DLQ with replay, payment sagas with compensations against the real 09-payments service (behind a chaos
-proxy), resilience-kit / ratelimit-kit / cache-kit, Postgres full-text search, and an in-app notifications inbox built
-on 21-notification.** Still open: the private deploy rehearsal on A1 and its RAM numbers (PLAN S2-20). The simulator,
-Mirvo Ops and observability are stage 4. See [PLAN.md](PLAN.md) for scope, design and the decisions log (section 10:
-S1-*, S2-*, S3-*).
+**Status (2026-12-15): stage 4 built -- a traffic simulator that keeps both cities moving through the public API,
+the Mirvo Ops console (live map, KPIs, orders / trips / alerts, sagas / DLQ / streams, failure drills, chaos and
+simulator controls, process health and SLOs), five failure drills that revert on their own and record what recovered,
+and the "courier lost after pickup" rule (order flagged, critical alert, no blind re-dispatch).** Stage 3 (reliability:
+outbox, Redis Streams, inbox dedupe, DLQ, payment sagas against the real 09-payments behind a chaos proxy, rate limits,
+cache, search, notifications) is underneath. Cut or open: Prometheus / Jaeger / traces screen (in-process SLO math
+instead), the demo boost, the landing mini-map, the 2-hour unattended run (a shorter one was run), and the A1 deploy
+rehearsal (PLAN S2-20). See [PLAN.md](PLAN.md) for scope, design and the decisions log (section 10: S1-* .. S4-*).
 
 ## What is built
 
@@ -74,6 +76,30 @@ S1-*, S2-*, S3-*).
 | Inbox | `GET /inbox`, `POST /inbox/:id/read`, `POST /inbox/read-all {upTo}`; WebSocket topics `inbox:<recipient>`, `menu:<restaurantId>` |
 | Ops (`X-Ops-Token`) | `GET /ops/dlq`, `POST /ops/dlq/:id/replay`, `POST /ops/dlq/:id/discard`, `GET /ops/outbox`, `POST /ops/outbox/republish`, `GET /ops/sagas?state=`, `GET /ops/streams`, `POST /ops/orders/:id/refund`, `POST /ops/trips/:id/refund` |
 
+### Added in stage 4
+
+- `server/src/simulator`: `planner.ts` (pure, seeded: Poisson arrivals on an hour-of-day curve, accept / decline,
+  prep times, ride pairs, baskets), `simulator.ts` (drivers, couriers, kitchens, riders and eaters as guests of the
+  public API + WebSocket; drives along the road graph at demo speed), `control.ts` (knobs, status and drill commands,
+  in memory or Redis). `main-simulator.ts` runs it as its own process; `SIMULATOR=1` runs it inside the api.
+- `server/src/modules/ops`: `service.ts` (overview per city, KPIs, recent orders / trips, health), `drills.ts`
+  (catalogue, one at a time, cooldown, auto-revert, recovery rules, timeline; run state in Redis with a TTL),
+  `chaos-control.ts` (the chaos-proxy over HTTP, or the in-process twin). `server/src/chaos/settings.ts` is the fault
+  model shared by the proxy and `modules/payments/chaos.ts` (fake provider + breaker, memory mode).
+- `server/src/platform`: `alerts.ts` (one open alert per kind and subject), `metrics.ts` (per-minute HTTP stats, SLO
+  inputs, process heartbeats, Prometheus text). The consumer re-creates its group after Redis lost its data.
+- S3-25: `orders.attention_since` (migration 010) set when a courier carrying food goes silent past the presence TTL;
+  cleared when they are back or deliver. `platform.alerts` table.
+- `apps/ops-web` -- Mirvo Ops (deep teal): token sign-in; Overview (city switch, live map with drivers, couriers,
+  trips, orders and surge, KPI tiles, open alerts); Activity (orders with the ATTENTION badge, trips, alerts with
+  resolve, refunds); Queues (sagas, DLQ replay / discard, streams lag and pending, outbox republish); Drills
+  (catalogue, live timeline with the auto-revert countdown, history, cooldown, chaos panel, simulator pause and rate);
+  Health (processes with restarts, CPU, memory and event-loop lag; payments breaker; SLO cards with budget and burn).
+- Ops API (all need the `X-Ops-Token` header): `GET /ops/whoami`, `/ops/overview?city=`, `/ops/orders?state=&city=`,
+  `/ops/trips`, `/ops/alerts?all=1`, `POST /ops/alerts/:id/resolve`, `GET /ops/health`, `/ops/metrics` (Prometheus
+  text), `GET|PUT /ops/chaos`, `GET|PUT /ops/simulator`, `GET /ops/drills`, `POST /ops/drills/:kind/run` (202; 409
+  busy / unavailable; 429 cooling down with Retry-After), plus the stage 3 DLQ / sagas / outbox / streams / refunds.
+
 ### API added in stage 2
 
 | Area | Endpoints |
@@ -94,8 +120,14 @@ WebSocket messages -- client: `hello {token}`, `ping`, `sub {topic}`, `unsub {to
 ```
 cd projects/29-ride-food
 npm install
-npm run dev          # API + WebSocket on 127.0.0.1:4290 (in memory), Food on :5290, Ride on :5291
+npm run dev          # API + WebSocket on 127.0.0.1:4290 (in memory), Food on :5290, Ride on :5291, Ops on :5292
 ```
+
+- Ops: open http://127.0.0.1:5292 and sign in with the token the dev script prints (or set `OPS_TOKEN`). The simulator
+  runs inside the api (`SIMULATOR=0 npm run dev` turns it off); change its rate (0..4, default 0.25) or pause it on the
+  Drills page. Run a drill there and watch the timeline: payments slow / failing / down (the in-process payment twin),
+  worker kill (the in-process worker restarts after 5 s), courier drop (the simulator silences a courier carrying
+  food; the order is flagged ATTENTION and a critical alert opens, then both clear when the courier is back).
 
 - Food: open http://127.0.0.1:5290 and tap "Order as a guest"; run the same kitchen (Clay Pot Kitchen, Harbourline)
   at http://127.0.0.1:5290/kitchen/start in another tab, and go online as a courier at
@@ -129,27 +161,37 @@ DATABASE_URL=... REDIS_URL=... PAYMENTS_URL=... PAYMENTS_ADMIN_TOKEN=... node se
 - Without `ROLES=api` the API process runs the worker itself (one process is enough locally).
 - `PAYMENTS_ADMIN_TOKEN` lets Mirvo create its 09 merchant once (key kept in `platform.settings`); or pass
   `PAYMENTS_API_KEY` (+ `PAYMENTS_MERCHANT_ID`). Without `PAYMENTS_URL` the fake provider is used.
-- Chaos: `curl -X POST -H "X-Chaos-Token: ..." -d "{\"mode\":\"down\",\"ttlMs\":30000}" http://127.0.0.1:4299/__chaos`
+- Chaos: `curl -X PUT -H "X-Chaos-Token: ..." -d "{\"mode\":\"down\",\"ttlMs\":30000}" http://127.0.0.1:4299/__chaos`
   (modes `pass`, `down`, `blackhole`; `latencyMs`, `errorRate`). Orders then show "confirming payment" / "retrying",
   and resolve by lookup when 09 is back.
 - Demo cards: approved (`tok_visa`), declined (`tok_declined`), slow bank (`tok_slow`), capture fails
   (`tok_capture_fails` -> the order ends in "needs attention" and an entry in `GET /ops/dlq`; replay it with
   `POST /ops/dlq/:id/replay`).
 - Limits: `RATE_READ_BURST` / `RATE_READ_PER_SEC` / `RATE_WRITE_BURST` / `RATE_WRITE_PER_SEC`; `STREAM_POLL_MS` (250).
+- Stage 4 in this setup: give the api `CHAOS_URL=http://127.0.0.1:4299 CHAOS_TOKEN=<the proxy's token>` so the payment
+  drills drive the proxy, run the worker under a supervisor that restarts it (the worker-kill drill makes it exit with
+  code 1), and run the simulator as its own process:
+  `SIM_API_URL=http://127.0.0.1:4290 REDIS_URL=redis://127.0.0.1:56379 SIM_RATE=0.25 node server/dist/main-simulator.js`.
+  Other knobs: `SIM_SEED`, `SIM_PAUSED=1`, `SIM_DRIVERS` / `SIM_COURIERS` / `SIM_KITCHENS` (per city),
+  `DRILL_COOLDOWN_MS` (60000).
+- Unattended run: `npm run build && npm run soak` (2 hours, a drill every 10 minutes; `SOAK_MINUTES`,
+  `DRILL_EVERY_MIN`, `SOAK_RATE` to change) prints CPU, memory, event-loop lag, drill outcomes and the final queue
+  state, and exits 1 if anything did not recover.
 - Stop afterwards: `docker compose -f deploy/payments-test.compose.yml down -v` and
   `docker compose -f ../../infra/docker-compose.yml stop postgres redis`.
 
-## Tests (2026-12-15, stage 3)
+## Tests (2026-12-15, stage 4)
 
 | Suite | Command | Result |
 |---|---|---|
 | Typecheck (strict) | `npm run typecheck` | clean |
-| Unit: core (state machines incl. the 8 payment states, saga backoff, search ranking), sdk (Retry-After, inbox), server (HTTP contracts, randomized order and ride invariants with payment fault injection -- lost request, lost reply, duplicate, refusal -- and DLQ replay in the drain, payment saga, outbox / consumer / DLQ / inbox crash tests, stage-3 API: search, cache, inbox, ops, 429; Payments09 against a scripted 09) | `npm test` (project `unit`) | 224 passed (core 64, sdk 14, server 146) |
-| Component / screen (ui package + every food-web and ride-web screen against the real in-memory API; payment status, inbox, search) | `npm test` (project `ui`) | 151 passed (ui 34, food-web 83, ride-web 34) |
-| Postgres + Redis integration (infra compose, 55432 / 56379; creates and drops `p29_ride_food_test`, prefixes its Redis keys) | `npm run test:int` | 80 passed in 9 files (stage 1-2 suites + outbox relay crash / SKIP LOCKED / NOTIFY, Redis Streams groups / XAUTOCLAIM / DLQ, search on Postgres = memory oracle) |
-| Real 09-payments behind the chaos proxy (`deploy/payments-test.compose.yml`, started and removed by the suite) | `npm run test:pay` | 13 passed (adapter 9: keys replay, uuid5 id, tok_declined / tok_capture_fails / tok_flaky / tok_slow, down, lost reply, latency, error rate; sagas 4: capture + refund once, refusals -> ATTENTION -> replay once, 09 down while authorising -> PENDING -> lookup, ride void) |
-| Playwright, 390 px and 1280 px (stage 1-2 journeys and states; stage 3: search with typo, inbox for eater and kitchen, live menu price, slow card, ride demo cards and inbox; axe WCAG 2.1 AA) | `npm run test:e2e` | 60 passed (food 19 + ride 11, per viewport) |
-| Mutation check | `npm run mutate` | 125 mutants, 125 caught (100 stage 1-2 with C4 / W1-W5 re-pointed to the stage-3 code; 25 stage-3: 22 server / core + 3 UI payment status). Full run: 122 caught, 3 survived (SG4, SG7, NT1); each was closed with a test and the three re-run with `--only` are caught (PLAN S3-23). OB1 is caught by a timeout (the relay re-sends forever) |
+| Unit: core, sdk, server (stage 1-3 as before; stage 4 `server/test/stage4.test.ts`: KPI / percentile / error-budget / burn math, the chaos twin (TTL revert, breaker, timeout), the courier-lost rule incl. no re-dispatch and the delivery path, ops endpoints and their 401s, chaos / simulator validation, the ops rate-limit bucket, every drill on a manual clock incl. busy / cooldown / deadline, simulator control and planner determinism, and the simulator driving a real api over HTTP + WebSocket for a few seconds) | `npm test` (project `unit`) | 250 passed (224 + 26) |
+| Component / screen (ui package, food-web, ride-web, and every ops-web screen against the real in-memory API) | `npm test` (project `ui`) | 174 passed (151 + 23 ops-web). On a busy PC the first test of a file that loads the lazy map screen can miss the 1 s wait ("lands offline" in courier / driver): re-run |
+| Postgres + Redis integration | `npm run test:int` | 87 passed in 10 files; the order-invariant seeds took 95-115 s of their 120 s limit on a busy PC, run it alone (80 + 7: ATTENTION flag + alert + outbox events on Postgres, concurrent alert raise, recent lists, Redis drill store and a drill finished by a second runner, Redis sim control and heartbeats, consumer recovery after its stream and group vanished) |
+| Real 09-payments behind the chaos proxy | `npm run test:pay` | 14 passed (13 + the payments-down drill driving the proxy over HTTP: PENDING during the outage, one authorisation at 09 after the revert, drill recovered) |
+| Playwright, 390 px and 1280 px, axe WCAG 2.1 AA | `npm run test:e2e` | 66 passed (food 19 + ride 11 + ops 3, per viewport; the ops api runs with the simulator) |
+| Mutation check | `npm run mutate` | 151 mutants (125 stage 1-3 + 26 stage 4), all caught. The full run covered 149; two added later with the simulator and drill-deadline fixes (SM2, DR5) were run with `--only`, together with the other drill and simulator mutants |
+| Unattended run | `npm run soak` | 28 min, SIM_RATE 1: all 5 drills recovered, queues empty at the end, api CPU avg 9% (max 18.4%), RSS 84 -> 251 MB in memory mode. It exits 1: 1 simulator error where the check wants 0 (PLAN S4-16). The 2-hour run was not done |
 
 Lint: none configured (decision S1-20). Build: the MapLibre chunk (802 KB, 218 KB gzipped) loads only on screens with a
 map; ride-web initial JS (react, app, radix, query) about 109 KB gzipped. Deploy rehearsal on A1 (RAM / CPU on ARM):

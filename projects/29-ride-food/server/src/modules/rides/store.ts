@@ -47,4 +47,6 @@ export interface RideStore {
   rate(id: string, riderId: string, stars: number, at: number): Promise<Trip | null>;
   /** Trips that may owe work: moving states and settled trips whose payment is still held. */
   listWorkCandidates(limit: number): Promise<Trip[]>;
+  /** Ops: trips requested at or after `since`, newest first. */
+  listRecentTrips(since: number, limit: number): Promise<Trip[]>;
 }

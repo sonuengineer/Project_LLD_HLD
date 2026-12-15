@@ -1,6 +1,8 @@
 // Environment -> config, validated once at startup.
 import { DEFAULT_TIMINGS, type WorkflowTimings } from "./modules/food/index.js";
 import { DEFAULT_RATE_LIMITS, type RateLimitConfig } from "./platform/ratelimit.js";
+import { SIM_RATE } from "@mirvo/core";
+import { DEFAULT_SIM } from "./simulator/planner.js";
 
 export interface Config {
   host: string;
@@ -31,9 +33,41 @@ export interface Config {
   rateLimits: RateLimitConfig;
   /** Worker: stream poll interval. */
   pollMs: number;
+  // ---- stage 4 ----
+  /** The chaos-proxy's control endpoint (CHAOS_URL + CHAOS_TOKEN); null -> the in-process twin when the fake provider runs. */
+  chaosUrl: string | null;
+  chaosToken: string | null;
+  /** Global cooldown between two drills. */
+  drillCooldownMs: number;
+  /** SIMULATOR=1: run the traffic simulator inside this api process (memory-mode demo); main-simulator.ts is the process. */
+  simulator: boolean;
+  sim: SimEnv;
 }
 
-function num(env: NodeJS.ProcessEnv, key: string, fallback: number, min: number, max: number): number {
+/** Simulator knobs from the environment (the defaults keep the A1 box cool: PLAN S4-3). */
+export interface SimEnv {
+  seed: number;
+  rate: number;
+  paused: boolean;
+  driversPerCity: number;
+  couriersPerCity: number;
+  kitchensPerCity: number;
+}
+
+export function simEnv(env: NodeJS.ProcessEnv = process.env): SimEnv {
+  const rate = env.SIM_RATE === undefined || env.SIM_RATE === "" ? SIM_RATE.default : Number(env.SIM_RATE);
+  if (!Number.isFinite(rate) || rate < SIM_RATE.min || rate > SIM_RATE.max) throw new Error(`SIM_RATE must be a number between ${SIM_RATE.min} and ${SIM_RATE.max}`);
+  return {
+    seed: num(env, "SIM_SEED", 29, 0, 2 ** 31 - 1),
+    rate,
+    paused: env.SIM_PAUSED === "1",
+    driversPerCity: num(env, "SIM_DRIVERS", DEFAULT_SIM.driversPerCity, 0, 100),
+    couriersPerCity: num(env, "SIM_COURIERS", DEFAULT_SIM.couriersPerCity, 0, 100),
+    kitchensPerCity: num(env, "SIM_KITCHENS", DEFAULT_SIM.kitchensPerCity, 0, 50),
+  };
+}
+
+export function num(env: NodeJS.ProcessEnv, key: string, fallback: number, min: number, max: number): number {
   const raw = env[key];
   if (raw === undefined || raw === "") return fallback;
   const n = Number(raw);
@@ -68,6 +102,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       writePerSec: num(env, "RATE_WRITE_PER_SEC", DEFAULT_RATE_LIMITS.writePerSec, 1, 100_000),
     },
     pollMs: num(env, "STREAM_POLL_MS", 250, 20, 60_000),
+    chaosUrl: opt(env.CHAOS_URL),
+    chaosToken: secret(env.CHAOS_TOKEN, "CHAOS_TOKEN"),
+    drillCooldownMs: num(env, "DRILL_COOLDOWN_MS", 60_000, 0, 3_600_000),
+    simulator: env.SIMULATOR === "1",
+    sim: simEnv(env),
   };
 }
 

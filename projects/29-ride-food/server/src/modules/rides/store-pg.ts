@@ -237,4 +237,9 @@ export class PgRideStore implements RideStore {
     );
     return r.rows.map(toTrip);
   }
+
+  async listRecentTrips(since: number, limit: number) {
+    const r = await this.pool.query<TripRow>("SELECT * FROM rides.trips WHERE requested_at >= $1 ORDER BY requested_at DESC, id DESC LIMIT $2", [new Date(since), limit]);
+    return r.rows.map(toTrip);
+  }
 }

@@ -6,6 +6,9 @@
 //   3. each entry: decode -> already in the inbox? ack and skip -> handle -> record in the inbox -> ack.
 //      A PermanentError (or an undecodable message) goes to the DLQ at once. Any other error leaves the entry
 //      pending: it comes back through step 1 after claimIdleMs, with its delivery count one higher.
+//   Stage 4: if Redis answers NOGROUP (it restarted without persistence and lost the streams and groups), the pass
+//   re-creates the groups and stops; the next poll reads again. Nothing is lost for good: unpublished events are
+//   still in the Postgres outbox, and ops can republish a window of published ones (consumers dedupe by event id).
 // Handlers run in the event's trace context, so events they cause carry the same trace id.
 import type { Logger } from "./errors.js";
 import { decodeEvent, PermanentError, type DomainEvent } from "./events.js";
@@ -81,7 +84,22 @@ export class StreamConsumer {
     return this.running;
   }
 
+  /** Groups re-created after a NOGROUP answer (Redis lost its data). */
+  regroups = 0;
+
   private async pass(): Promise<PollResult> {
+    try {
+      return await this.passOnce();
+    } catch (e) {
+      if (!String((e as Error).message).includes("NOGROUP")) throw e;
+      this.regroups++;
+      this.deps.log({ level: "warn", msg: "consumer group missing (Redis lost its data?): re-creating", group: this.group });
+      await this.init();
+      return { processed: 0, skipped: 0, failed: 0, dead: 0 };
+    }
+  }
+
+  private async passOnce(): Promise<PollResult> {
     const r: PollResult = { processed: 0, skipped: 0, failed: 0, dead: 0 };
     for (const stream of this.streams) {
       const claimed = await this.deps.streams.claimIdle(stream, this.group, this.opts.consumer, this.claimIdleMs, this.batch);

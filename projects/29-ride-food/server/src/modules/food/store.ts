@@ -58,6 +58,13 @@ export interface FoodStore {
   listOrdersByCourier(courierId: string, limit: number): Promise<Order[]>;
   /** Orders the workflow may owe work: moving states, and settled orders whose payment is still held. */
   listWorkCandidates(limit: number): Promise<Order[]>;
+  /**
+   * Stage 4 (S3-25): sets the attention flag (`since` = when contact was lost) on an order that has none, or clears it
+   * (`since` = null) on an order that has one. No state change; bumps the version. Null when nothing changed.
+   */
+  setAttention(id: string, since: number | null, at: number): Promise<Order | null>;
+  /** Ops: orders placed at or after `since`, newest first. */
+  listRecentOrders(since: number, limit: number): Promise<Order[]>;
 }
 
 export const WORK_STATES: readonly OrderState[] = ["PLACED", "AUTHORISED", "ACCEPTED", "PREPARING", "READY", "PICKED_UP"];

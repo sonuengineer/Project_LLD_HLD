@@ -95,4 +95,12 @@ export class MemoryRideStore implements RideStore {
       .slice(0, limit)
       .map(copy);
   }
+
+  async listRecentTrips(since: number, limit: number) {
+    return [...this.trips.values()]
+      .filter((t) => t.requestedAt >= since)
+      .sort((a, b) => b.requestedAt - a.requestedAt || (a.id < b.id ? 1 : -1))
+      .slice(0, limit)
+      .map(copy);
+  }
 }

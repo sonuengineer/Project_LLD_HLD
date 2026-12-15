@@ -15,6 +15,9 @@ export const orderEvents = {
   },
   payment: (o: Order, at: number): DomainEvent => newEvent("order", o.id, o.cityId, `order.payment.${o.paymentState.toLowerCase()}`, brief(o), at),
   courier: (o: Order, at: number): DomainEvent => newEvent("order", o.id, o.cityId, "order.courier_assigned", { ...brief(o), courierName: o.courierName }, at),
+  /** Stage 4: the courier holding the food lost contact (or is back: attentionSince null). */
+  attention: (o: Order, at: number): DomainEvent =>
+    newEvent("order", o.id, o.cityId, o.attentionSince === null ? "order.attention_cleared" : "order.attention", { ...brief(o), attentionSince: o.attentionSince }, at),
 };
 
 export const menuEvents = {
@@ -91,5 +94,13 @@ export class OutboxFoodStore implements FoodStore {
   }
   listWorkCandidates(limit: number) {
     return this.inner.listWorkCandidates(limit);
+  }
+  async setAttention(id: string, since: number | null, at: number) {
+    const o = await this.inner.setAttention(id, since, at);
+    if (o) await this.sink.append([orderEvents.attention(o, at)]);
+    return o;
+  }
+  listRecentOrders(since: number, limit: number) {
+    return this.inner.listRecentOrders(since, limit);
   }
 }

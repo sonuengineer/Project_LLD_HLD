@@ -8,6 +8,7 @@ import { ApiError, errorHandler, type Logger } from "./platform/errors.js";
 import { authenticate, securityHeaders } from "./platform/gateway.js";
 import { idempotent, type IdempotencyStore } from "./platform/idempotency.js";
 import { requestId } from "./platform/request-id.js";
+import type { HttpStats } from "./platform/metrics.js";
 import "./platform/express-types.js";
 import { identityRoutes, type IdentityService } from "./modules/identity/index.js";
 import { foodRoutes, type FoodService } from "./modules/food/index.js";
@@ -34,6 +35,8 @@ export interface AppDeps {
   routes?: Router[];
   /** Runs after authentication, before every route (the rate limiter). */
   limiter?: RequestHandler;
+  /** Stage 4: counts every API answer per minute (SLOs, /ops/metrics). */
+  httpStats?: HttpStats;
 }
 
 const CSP = [
@@ -58,6 +61,7 @@ export function createApp(deps: AppDeps): Express {
   app.use(requestId, securityHeaders);
 
   const api = express.Router();
+  if (deps.httpStats) api.use(deps.httpStats.middleware(() => deps.clock.now()));
   api.use(express.json({ limit: "32kb" }));
   api.use(authenticate(deps.identity.authenticate));
   if (deps.limiter) api.use(deps.limiter);

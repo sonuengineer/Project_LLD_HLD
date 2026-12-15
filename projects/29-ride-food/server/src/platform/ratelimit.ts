@@ -35,7 +35,9 @@ export function rateLimiter(store: Store, cfg: RateLimitConfig, log: Logger, pre
   const writes = new RateLimiter({ algorithm: tokenBucket({ capacity: cfg.writeCapacity, refillPerSec: cfg.writePerSec }), store, prefix: `${prefix}w:` });
   return (req, res, next) => {
     if (req.path === "/health") return next();
-    const who = req.account ? `a:${req.account.id}` : `ip:${req.ip ?? "unknown"}`;
+    // the ops console has its own per-IP bucket (S4-15): on one box the simulator and the operator share 127.0.0.1,
+    // and a busy simulator must not lock the operator out of the chaos and drill controls
+    const who = req.path.startsWith("/ops/") ? `ops:${req.ip ?? "unknown"}` : req.account ? `a:${req.account.id}` : `ip:${req.ip ?? "unknown"}`;
     const limiter = req.method === "GET" || req.method === "HEAD" ? reads : writes;
     limiter.consume(who).then(
       (d) => {

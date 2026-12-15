@@ -36,6 +36,12 @@ export interface JobOwner {
   onNoWorkers(job: Job): Promise<void>;
   /** The topic where the owner's live updates go (trip:<id>, order:<id>). */
   topic(job: Job): string;
+  /**
+   * Stage 4 (S3-25): the assigned worker's presence ran out (phone silent for the presence TTL) / came back. The job
+   * stays assigned either way; the owner decides what to flag and whom to alert.
+   */
+  onWorkerLost?(job: Job, workerId: string): Promise<void>;
+  onWorkerBack?(job: Job, workerId: string): Promise<void>;
 }
 
 export interface NewJob {

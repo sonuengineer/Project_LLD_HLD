@@ -8,21 +8,9 @@
 // answers 404 and the proxy only passes traffic.
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
+import { ChaosState, type ChaosSettings, type ChaosSettingsPatch } from "./settings.js";
 
-export type ChaosMode = "pass" | "down" | "blackhole";
-
-export interface ChaosSettings {
-  mode: ChaosMode;
-  /** Added before forwarding, per request. */
-  latencyMs: number;
-  /** Share of requests answered 503 without forwarding, 0..1. */
-  errorRate: number;
-  /** Epoch ms; past it the settings revert to pass-through. null = until changed. */
-  until: number | null;
-}
-
-export const PASS: ChaosSettings = { mode: "pass", latencyMs: 0, errorRate: 0, until: null };
-const MAX_TTL_MS = 30 * 60_000;
+export { PASS, type ChaosMode, type ChaosSettings } from "./settings.js";
 
 export interface ChaosProxyOptions {
   target: string;
@@ -32,37 +20,25 @@ export interface ChaosProxyOptions {
 }
 
 export class ChaosProxy {
-  private settings: ChaosSettings = { ...PASS };
+  private readonly state: ChaosState;
   readonly counts = { forwarded: 0, failed: 0, dropped: 0, held: 0 };
-  private readonly now: () => number;
-  private readonly random: () => number;
   private readonly target: URL;
   private readonly held = new Set<ServerResponse>();
   server: http.Server | null = null;
 
   constructor(private readonly o: ChaosProxyOptions) {
-    this.now = o.now ?? Date.now;
-    this.random = o.random ?? Math.random;
+    this.state = new ChaosState(o.now ?? Date.now, o.random ?? Math.random);
     this.target = new URL(o.target);
   }
 
   current(): ChaosSettings {
-    if (this.settings.until !== null && this.now() >= this.settings.until) this.settings = { ...PASS };
-    return { ...this.settings };
+    return this.state.current();
   }
 
-  set(patch: Partial<Omit<ChaosSettings, "until">> & { ttlMs?: number | null }): ChaosSettings {
-    const mode = patch.mode ?? "pass";
-    if (!["pass", "down", "blackhole"].includes(mode)) throw new Error("mode must be pass, down or blackhole");
-    const latencyMs = patch.latencyMs ?? 0;
-    const errorRate = patch.errorRate ?? 0;
-    if (!Number.isInteger(latencyMs) || latencyMs < 0 || latencyMs > 60_000) throw new Error("latencyMs must be 0..60000");
-    if (typeof errorRate !== "number" || !(errorRate >= 0 && errorRate <= 1)) throw new Error("errorRate must be 0..1");
-    const ttl = patch.ttlMs ?? null;
-    if (ttl !== null && (!Number.isInteger(ttl) || ttl < 1 || ttl > MAX_TTL_MS)) throw new Error(`ttlMs must be 1..${MAX_TTL_MS}`);
-    this.settings = { mode, latencyMs, errorRate, until: ttl === null ? null : this.now() + ttl };
-    if (mode !== "blackhole") this.releaseHeld();
-    return this.current();
+  set(patch: ChaosSettingsPatch): ChaosSettings {
+    const s = this.state.set(patch);
+    if (s.mode !== "blackhole") this.releaseHeld();
+    return s;
   }
 
   private releaseHeld() {
@@ -95,7 +71,7 @@ export class ChaosProxy {
     req.on("end", () => {
       try {
         const b = JSON.parse(raw || "{}") as Record<string, unknown>;
-        send(200, { settings: this.set(b as Parameters<ChaosProxy["set"]>[0]) });
+        send(200, { settings: this.set(b as ChaosSettingsPatch) });
       } catch (e) {
         send(400, { error: { code: "BAD_REQUEST", message: (e as Error).message } });
       }
@@ -104,19 +80,19 @@ export class ChaosProxy {
 
   handle = (req: IncomingMessage, res: ServerResponse) => {
     if (req.url?.startsWith("/__chaos")) return this.control(req, res);
-    const s = this.current();
-    if (s.mode === "down") {
+    const v = this.state.verdict();
+    if (v.act === "drop") {
       this.counts.dropped++;
       req.socket.destroy();
       return;
     }
-    if (s.mode === "blackhole") {
+    if (v.act === "hold") {
       this.counts.held++;
       this.held.add(res);
       res.on("close", () => this.held.delete(res));
       return;
     }
-    if (s.errorRate > 0 && this.random() < s.errorRate) {
+    if (v.act === "fail") {
       this.counts.failed++;
       res.writeHead(503, { "content-type": "application/json", "retry-after": "1" });
       res.end(JSON.stringify({ error: { code: "chaos", message: "injected failure" } }));
@@ -137,7 +113,7 @@ export class ChaosProxy {
       });
       req.pipe(up);
     };
-    if (s.latencyMs > 0) setTimeout(forward, s.latencyMs);
+    if (v.delayMs > 0) setTimeout(forward, v.delayMs);
     else forward();
   };
 

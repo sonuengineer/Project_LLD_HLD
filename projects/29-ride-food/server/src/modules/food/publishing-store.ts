@@ -73,4 +73,10 @@ export class PublishingFoodStore implements FoodStore {
   listWorkCandidates(limit: number) {
     return this.inner.listWorkCandidates(limit);
   }
+  async setAttention(id: string, since: number | null, at: number) {
+    return this.announce(await this.inner.setAttention(id, since, at));
+  }
+  listRecentOrders(since: number, limit: number) {
+    return this.inner.listRecentOrders(since, limit);
+  }
 }

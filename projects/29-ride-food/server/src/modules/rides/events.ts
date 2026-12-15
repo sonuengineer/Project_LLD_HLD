@@ -56,4 +56,7 @@ export class OutboxRideStore implements RideStore {
   listWorkCandidates(limit: number) {
     return this.inner.listWorkCandidates(limit);
   }
+  listRecentTrips(since: number, limit: number) {
+    return this.inner.listRecentTrips(since, limit);
+  }
 }

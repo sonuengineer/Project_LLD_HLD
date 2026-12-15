@@ -18,7 +18,9 @@ describe("random order life cycles against a model (postgres)", () => {
     it(`seed ${seed}: 220 steps`, async () => {
       await resetData(pool);
       await runOrderInvariants(seed, 220, async (opts) => pgSystem(pool, opts));
-    }, 120_000);
+      // Measured 2026-12-15 on a shared PC: 82 to 120 s per seed when it passed, cut off at 120 s in several runs (the
+      // stage 3 code was as slow side by side). Same steps and same checks, only more time to finish them.
+    }, 240_000);
   }
 
   afterAll(() => {

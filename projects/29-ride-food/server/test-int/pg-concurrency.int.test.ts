@@ -50,6 +50,7 @@ function order(eaterId: string, key: string, over: Partial<Order> = {}): Order {
     updatedAt: T0,
     readyBy: null,
     deliveredAt: null,
+    attentionSince: null,
     ...over,
   };
 }

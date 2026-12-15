@@ -1,10 +1,14 @@
 // Process bootstrap shared by main-api.ts and main-worker.ts: config -> Redis (optional) -> payments provider ->
 // System -> stage 3 modules. Memory mode (no DATABASE_URL) is the single-process demo: in-memory stores, streams,
-// bus and cache, the fake payment provider unless PAYMENTS_URL is set.
+// bus and cache, the fake payment provider unless PAYMENTS_URL is set. Stage 4: the fake provider is wrapped in the
+// in-process chaos twin (ChaosPayments) so the payment drills work in memory mode too; with PAYMENTS_URL the drills
+// drive the chaos-proxy in front of 09 (CHAOS_URL + CHAOS_TOKEN).
 import type { Redis } from "ioredis";
 import { loadConfig, type Config } from "./config.js";
 import { memorySystem, postgresSystem, type System, type SystemOptions } from "./compose.js";
-import { FakePayments, Payments09, createMerchant09, type PaymentsPort } from "./modules/payments/index.js";
+import { ChaosPayments, FakePayments, Payments09, createMerchant09, type PaymentsPort } from "./modules/payments/index.js";
+import { HttpChaosControl, LocalChaosControl, type ChaosControl } from "./modules/ops/index.js";
+import { MemorySimControl, RedisSimControl, type SimControl } from "./simulator/control.js";
 import type { Pool } from "./platform/db.js";
 import { jsonLogger, type Logger } from "./platform/errors.js";
 import { RedisBus, createRedis, redisReady } from "./platform/redis.js";
@@ -16,8 +20,13 @@ export interface Booted {
   system: System;
   s3: Stage3;
   redis: Redis | null;
+  /** The simulator's control channel (Redis when there is one, else in-process; null when no simulator can run). */
+  sim: SimControl | null;
   close(): Promise<void>;
 }
+
+/** The Redis flag a split-mode worker checks on each heartbeat (worker-kill drill). */
+export const KILL_WORKER_KEY = "drill:kill-worker";
 
 async function setting(pool: Pool, key: string): Promise<string | null> {
   const r = await pool.query<{ value: string }>("SELECT value FROM platform.settings WHERE key = $1", [key]);
@@ -60,9 +69,11 @@ export async function boot(name: string, env: NodeJS.ProcessEnv = process.env, l
     await (opts.bus as RedisBus).whenReady();
   }
   let system: System;
+  // the provider actually in use (postgres mode resolves it late, through the holder)
+  let current: () => PaymentsPort;
   if (config.databaseUrl) {
     // payments needs the pool for its merchant settings, the pool needs migrations: build in two steps
-    const holder: { p: PaymentsPort } = { p: new FakePayments() };
+    const holder: { p: PaymentsPort } = { p: new ChaosPayments(new FakePayments()) };
     const lazy: PaymentsPort = {
       authorise: (i) => holder.p.authorise(i),
       lookup: (i) => holder.p.lookup(i),
@@ -71,6 +82,7 @@ export async function boot(name: string, env: NodeJS.ProcessEnv = process.env, l
       refund: (i) => holder.p.refund(i),
     };
     system = await postgresSystem(config.databaseUrl, { ...opts, payments: lazy });
+    current = () => holder.p;
     if (config.paymentsUrl) {
       const m = await merchant(config, system.pool, log);
       holder.p = new Payments09({ baseUrl: config.paymentsUrl, apiKey: m.apiKey, merchantId: m.merchantId, log });
@@ -78,14 +90,41 @@ export async function boot(name: string, env: NodeJS.ProcessEnv = process.env, l
       log({ level: "warn", msg: "PAYMENTS_URL not set: using the in-memory fake payment provider" });
     }
   } else {
-    let payments: PaymentsPort | undefined;
+    let payments: PaymentsPort = new ChaosPayments(new FakePayments());
     if (config.paymentsUrl) {
       const m = await merchant(config, null, log);
       payments = new Payments09({ baseUrl: config.paymentsUrl, apiKey: m.apiKey, merchantId: m.merchantId, log });
     }
     system = memorySystem({ ...opts, payments });
+    current = () => payments;
   }
-  const s3 = stage3(system, { redis, opsToken: config.opsToken, rateLimits: config.rateLimits });
+  let chaos: ChaosControl | null = null;
+  if (config.chaosUrl && config.chaosToken) chaos = new HttpChaosControl(config.chaosUrl, config.chaosToken);
+  else if (!config.databaseUrl || config.roles === "all") {
+    // the in-process twin only steers this process; a split worker has its own, so split mode needs the proxy
+    const p = current();
+    if (p instanceof ChaosPayments) chaos = new LocalChaosControl(p);
+  }
+  const sim: SimControl | null = redis
+    ? new RedisSimControl(redis, { paused: config.sim.paused, rate: config.sim.rate })
+    : config.simulator
+      ? new MemorySimControl({ paused: config.sim.paused, rate: config.sim.rate }, () => system.clock.now())
+      : null;
+  const s3 = stage3(system, {
+    redis,
+    opsToken: config.opsToken,
+    rateLimits: config.rateLimits,
+    chaos,
+    sim,
+    drillCooldownMs: config.drillCooldownMs,
+    payments: () => {
+      const p = current();
+      if (p instanceof Payments09) return { provider: "09-payments", breaker: p.breaker.state };
+      if (p instanceof ChaosPayments) return { provider: "fake", breaker: p.breakerState() };
+      return { provider: "fake", breaker: null };
+    },
+    killWorker: redis && config.databaseUrl && config.roles !== "all" ? () => redis!.set(`mirvo:${KILL_WORKER_KEY}`, String(Date.now()), "PX", 30_000).then(() => undefined) : null,
+  });
   if (system.pool) {
     const n = await system.pool.query<{ n: string }>("SELECT count(*) AS n FROM food.search_docs");
     if (n.rows[0]?.n === "0") await s3.search.reindexAll();
@@ -95,6 +134,7 @@ export async function boot(name: string, env: NodeJS.ProcessEnv = process.env, l
     system,
     s3,
     redis,
+    sim,
     async close() {
       await s3.catalog.close().catch(() => undefined);
       await system.pool?.end().catch(() => undefined);

@@ -134,6 +134,23 @@ export class MemoryFoodStore implements FoodStore {
       .map(copy);
   }
 
+  async setAttention(id: string, since: number | null, at: number): Promise<Order | null> {
+    const o = this.orders.get(id);
+    if (!o || (since === null) === (o.attentionSince === null)) return null;
+    o.attentionSince = since;
+    o.version++;
+    o.updatedAt = at;
+    return copy(o);
+  }
+
+  async listRecentOrders(since: number, limit: number): Promise<Order[]> {
+    return [...this.orders.values()]
+      .filter((o) => o.placedAt >= since)
+      .sort((a, b) => b.placedAt - a.placedAt || (a.id < b.id ? 1 : -1))
+      .slice(0, limit)
+      .map(copy);
+  }
+
   async listWorkCandidates(limit: number): Promise<Order[]> {
     return [...this.orders.values()]
       .filter((o) => WORK_STATES.includes(o.state) || o.paymentState === "AUTHORISED" || o.paymentState === "PENDING")

@@ -57,6 +57,12 @@ export interface Order {
   /** Estimate set when the kitchen accepts (accepted + prep minutes). */
   readyBy: number | null;
   deliveredAt: number | null;
+  /**
+   * Stage 4 (S3-25): set while the courier who picked the food up has lost contact (presence expired). The food is
+   * with the courier, so the order is not re-dispatched; ops gets an alert. Cleared when the courier is back or
+   * delivers. Null otherwise.
+   */
+  attentionSince: number | null;
 }
 
 export interface OrderEventRecord {
