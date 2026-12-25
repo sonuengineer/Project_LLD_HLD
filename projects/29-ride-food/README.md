@@ -40,6 +40,17 @@ Both cities are synthetic and kept moving by the simulator; payments run against
 its mock provider, no real money. Runs on one free Oracle A1 server next to another app, inside fixed memory limits
 (PLAN 4.1, S6-1..S6-5). How it is deployed and operated: `deploy/` and `../../deployment/09-mirvo-on-a1.md`.
 
+Checked live with `npm run test:live` (PLAN S6-6, S6-7): a food order delivered on a phone screen, a ride matched,
+driven and paid, a worker-kill drill recovered in Mirvo Ops, and the abuse limits (headers, ops token, body size, rate
+limits that a forged X-Forwarded-For cannot dodge, WebSocket hello timeout and message size). Not built yet: the guest
+caps and the guest cleanup job of PLAN 7.3 (S6-8).
+
+| Food: home | Food: delivered | Ride: driver matched | Ride: receipt | Ops: drill recovered |
+|---|---|---|---|---|
+| ![Food home](docs/screenshots/food-home.png) | ![Order delivered](docs/screenshots/food-delivered.png) | ![Driver on the way](docs/screenshots/ride-matched.png) | ![Receipt and rating](docs/screenshots/ride-receipt.png) | ![Drill recovered](docs/screenshots/ops-drill-recovered.png) |
+
+All screenshots: `docs/screenshots/` (taken by the live suite with `MIRVO_LIVE_SHOTS`).
+
 ## What is built
 
 - `packages/core` -- pure domain: money in integer paise, order / payment / trip / dispatch state machines, cart

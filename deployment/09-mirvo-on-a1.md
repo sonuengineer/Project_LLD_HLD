@@ -84,7 +84,21 @@ sudo grep OPS_TOKEN a1.env                                            # the toke
 
 Mirvo in use: about 445 MB (limits 1.5 GB). Server: 2.8 GB used, 9.1 GB available (was 2.2 / 9.7 before).
 
-## 9.6 Remove it again
+## 9.6 Live smoke and abuse limits (2026-12-25)
+
+From the PC, in `projects/29-ride-food` (the token is read from the server into a variable, never printed):
+
+```bash
+export MIRVO_LIVE_OPS_TOKEN=$(ssh -i ~/.ssh/oracle_portfolio ubuntu@<A1_IP> 'grep ^OPS_TOKEN= /srv/apps/mirvo/projects/29-ride-food/deploy/a1.env | cut -d= -f2')
+MIRVO_LIVE_SHOTS="$(pwd)/docs/screenshots" npm run test:live
+```
+
+Result: food order delivered on a 390 px screen (about 2 minutes), ride matched by a simulated driver, driven, paid and
+rated, worker-kill drill "Recovered" (the worker container's RestartCount went to 1; api and NeoCBS untouched), all
+abuse-limit checks green (PLAN S6-7). From the internet, ports 4290, 4299, 5432, 6379 and 8000 are closed.
+Not built yet (PLAN S6-8): guest caps per address and in total, the guest cleanup job, WebSockets per address.
+
+## 9.7 Remove it again
 
 ```bash
 cd /srv/apps/mirvo/projects/29-ride-food/deploy && docker compose -f a1.compose.yml --env-file a1.env down -v
