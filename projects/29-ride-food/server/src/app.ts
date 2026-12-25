@@ -38,6 +38,8 @@ export interface AppDeps {
   routes?: Router[];
   /** Runs after authentication, before every route (the rate limiter). */
   limiter?: RequestHandler;
+  /** Public demo: caps on new guest sessions per address and in total (platform/guest-gate.ts). */
+  guestAdmit?: (ip: string | undefined) => Promise<void>;
   /** Stage 4: counts every API answer per minute (SLOs, /ops/metrics). */
   httpStats?: HttpStats;
 }
@@ -71,7 +73,7 @@ export function createApp(deps: AppDeps): Express {
   api.get("/health", (_req, res) => {
     res.json({ ok: true });
   });
-  api.use(identityRoutes(deps.identity, (id) => deps.food.restaurantExists(id)));
+  api.use(identityRoutes(deps.identity, (id) => deps.food.restaurantExists(id), deps.guestAdmit));
   const guard = idempotent(deps.idempotency, deps.clock, deps.log);
   api.use(geoRoutes());
   api.use(pricingRoutes(deps.pricing));

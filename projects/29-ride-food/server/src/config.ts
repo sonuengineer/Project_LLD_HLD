@@ -1,6 +1,7 @@
 // Environment -> config, validated once at startup.
 import { DEFAULT_TIMINGS, type WorkflowTimings } from "./modules/food/index.js";
 import { DEFAULT_RATE_LIMITS, type RateLimitConfig } from "./platform/ratelimit.js";
+import { DEFAULT_GUEST_LIMITS, type GuestLimitConfig } from "./platform/guest-gate.js";
 import { SIM_RATE } from "@mirvo/core";
 import { DEFAULT_SIM } from "./simulator/planner.js";
 
@@ -33,6 +34,7 @@ export interface Config {
   paymentsAdminToken: string | null;
   opsToken: string | null;
   rateLimits: RateLimitConfig;
+  guestLimits: GuestLimitConfig;
   /** Worker: stream poll interval. */
   pollMs: number;
   // ---- stage 4 ----
@@ -103,6 +105,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       readPerSec: num(env, "RATE_READ_PER_SEC", DEFAULT_RATE_LIMITS.readPerSec, 1, 100_000),
       writeCapacity: num(env, "RATE_WRITE_BURST", DEFAULT_RATE_LIMITS.writeCapacity, 1, 100_000),
       writePerSec: num(env, "RATE_WRITE_PER_SEC", DEFAULT_RATE_LIMITS.writePerSec, 1, 100_000),
+    },
+    guestLimits: {
+      perAddressPerHour: num(env, "GUEST_PER_ADDRESS_PER_HOUR", DEFAULT_GUEST_LIMITS.perAddressPerHour, 1, 100_000),
+      activeCap: num(env, "GUEST_ACTIVE_CAP", DEFAULT_GUEST_LIMITS.activeCap, 1, 1_000_000),
+      exempt: env.GUEST_EXEMPT_CIDRS ? env.GUEST_EXEMPT_CIDRS.split(",").map((c) => c.trim()).filter((c) => c.length > 0) : DEFAULT_GUEST_LIMITS.exempt,
     },
     pollMs: num(env, "STREAM_POLL_MS", 250, 20, 60_000),
     chaosUrl: opt(env.CHAOS_URL),

@@ -197,6 +197,11 @@ const MUTANTS = [
   ["K2", CORE + "ops.ts", 'const gaveUp = recentTrips.filter((t) => t.state === "NO_DRIVERS");', "const gaveUp: Trip[] = [];", "match rate ignores trips that found no driver"],
   ["SM1", SRV + "simulator/control.ts", "patch.rate < SIM_RATE.min || ", "", "a negative simulator rate is accepted"],
   ["SM2", SRV + "simulator/simulator.ts", "    rider.busyUntil = this.now() + 5_000;\n  }\n\n  private runCancels", "  }\n\n  private runCancels", "a rider stays busy after the trip: the pool size caps the rides whatever the rate knob says"],
+  // ---- guest caps (S6-9)
+  ["GG1", SRV + "platform/guest-gate.ts", "    if (this.isExempt(addr)) return;\n", "", "exempt networks are counted like visitors: the simulator would lock the demo"],
+  ["GG2", SRV + "platform/guest-gate.ts", 'const addr = ip ?? "unknown";', 'const addr = ip ?? "127.0.0.1";', "a request without an address is treated as exempt"],
+  ["GG3", SRV + "platform/guest-gate.ts", "      if (!all.allowed) {", "      if (false) {", "no total cap: any number of visitors"],
+  ["GG4", SRV + "modules/identity/routes.ts", "      const body = objectBody(req.body);", "      if (admit) await admit(req.ip);\n      const body = objectBody(req.body);", "invalid sign-ups use up the visitor's allowance"],
   ["OW1", OPSW + "lib/ops.ts", "if (res.status === 401 && token !== null && token === getToken()) setToken(null);", "if (false) setToken(null);", "a 401 no longer drops the ops token"],
   ["OW2", OPSW + "screens/SignInScreen.tsx", "await ops.whoami(token);", "", "sign-in stores a token without checking it"],
   ["OW3", OPSW + "screens/ActivityScreen.tsx", "{r.attentionSince !== null && (", "{r.attentionSince === null && (", "attention badge on the wrong orders"],

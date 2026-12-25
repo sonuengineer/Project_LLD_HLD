@@ -18,6 +18,8 @@ import type { SimControl } from "./simulator/control.js";
 import type { BreakerState } from "@mirvo/core";
 import { streamFor } from "./platform/events.js";
 import { DEFAULT_RATE_LIMITS, rateLimitStore, rateLimiter, type RateLimitConfig } from "./platform/ratelimit.js";
+import { DEFAULT_GUEST_LIMITS, GuestGate, type GuestLimitConfig } from "./platform/guest-gate.js";
+import { GUEST_SESSION_TTL_MS } from "./modules/identity/index.js";
 import { sagaConsumers, type ConsumerSpec } from "./worker.js";
 
 export interface Stage3Options {
@@ -25,6 +27,8 @@ export interface Stage3Options {
   opsToken?: string | null;
   /** null = no rate limiting (unit tests); undefined = the defaults. */
   rateLimits?: RateLimitConfig | null;
+  /** null = no guest caps (unit tests); undefined = the defaults (loopback exempt). */
+  guestLimits?: GuestLimitConfig | null;
   /** Prefix for every Redis key this process writes (tests use a per-run prefix). */
   redisPrefix?: string;
   // ---- stage 4
@@ -55,7 +59,7 @@ export interface Stage3 {
   ops: OpsDeps;
   limiter: RequestHandler | undefined;
   /** The extra AppDeps for createApp. */
-  appDeps: Pick<AppDeps, "routes" | "ops" | "limiter" | "httpStats">;
+  appDeps: Pick<AppDeps, "routes" | "ops" | "limiter" | "httpStats" | "guestAdmit">;
   // ---- stage 4
   alerts: AlertStore;
   processes: ProcessRegistry;
@@ -167,7 +171,10 @@ export function stage3(system: System, o: Stage3Options = {}): Stage3 {
     metrics,
     now: () => system.clock.now(),
   };
-  const limiter = o.rateLimits === null ? undefined : rateLimiter(rateLimitStore(redis, system.log), o.rateLimits ?? DEFAULT_RATE_LIMITS, system.log, `${prefix}rl:`);
+  const limitStore = o.rateLimits === null && o.guestLimits === null ? null : rateLimitStore(redis, system.log);
+  const limiter = o.rateLimits === null || !limitStore ? undefined : rateLimiter(limitStore, o.rateLimits ?? DEFAULT_RATE_LIMITS, system.log, `${prefix}rl:`);
+  const gate = o.guestLimits === null || !limitStore ? null : new GuestGate(limitStore, o.guestLimits ?? DEFAULT_GUEST_LIMITS, GUEST_SESSION_TTL_MS, system.log, `${prefix}guest:`);
+  const guestAdmit = gate ? (ip: string | undefined) => gate.admit(ip) : undefined;
   const routes = [searchRoutes(search, catalog), inboxRoutes(notifications, inboxStore, system.clock)];
   return {
     search,
@@ -178,7 +185,7 @@ export function stage3(system: System, o: Stage3Options = {}): Stage3 {
     routes,
     ops,
     limiter,
-    appDeps: { routes, ops, limiter, httpStats: http },
+    appDeps: { routes, ops, limiter, httpStats: http, guestAdmit },
     alerts,
     processes,
     http,

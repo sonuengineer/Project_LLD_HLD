@@ -4,6 +4,8 @@ import { ApiError } from "@mirvo/sdk";
 export function errorMessage(e: unknown): string {
   if (e instanceof ApiError) {
     if (e.status === 0) return "We could not reach Mirvo. Check your connection and try again.";
+    // the public demo's guest caps: the server's sentence already says why and when to come back
+    if (e.code === "GUEST_LIMIT" || e.code === "DEMO_BUSY") return e.message;
     if (e.status === 429 || e.code === "RATE_LIMITED") return rateLimitedMessage(e);
     if (e.status >= 500) return "Our servers had a problem. Please try again in a moment.";
     return e.message;

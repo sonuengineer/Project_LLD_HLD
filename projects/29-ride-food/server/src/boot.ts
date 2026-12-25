@@ -114,6 +114,7 @@ export async function boot(name: string, env: NodeJS.ProcessEnv = process.env, l
     redis,
     opsToken: config.opsToken,
     rateLimits: config.rateLimits,
+    guestLimits: config.guestLimits,
     chaos,
     sim,
     drillCooldownMs: config.drillCooldownMs,

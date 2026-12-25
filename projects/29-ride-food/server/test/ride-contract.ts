@@ -165,7 +165,10 @@ export function defineRideContract(label: string, setup: () => Promise<RideEnv>,
       const [body, mac] = t.split(".") as [string, string];
       const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
       const cheaper = Buffer.from(JSON.stringify({ ...payload, fare: 100, upper: 100 })).toString("base64url");
-      for (const forged of [`${cheaper}.${mac}`, `${body}.${mac.slice(0, -2)}AA`, "garbage", `${body}`]) {
+      // a changed MAC: the FIRST character carries 6 full bits, so the bytes always differ (replacing the last two with
+      // "AA" gave the real MAC back whenever it already ended in "AA", about 1 run in 4096)
+      const otherMac = `${mac[0] === "A" ? "B" : "A"}${mac.slice(1)}`;
+      for (const forged of [`${cheaper}.${mac}`, `${body}.${otherMac}`, "garbage", `${body}`]) {
         const r = await h.req("POST", "/rides", { token: rider.token, headers: { "Idempotency-Key": key() }, body: { quoteToken: forged, paymentMethod: "demo_card" } });
         expect(r.status).toBe(400);
         expect(r.json.error.code).toBe("QUOTE_INVALID");
