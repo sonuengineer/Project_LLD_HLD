@@ -1,0 +1,94 @@
+# 09 -- Mirvo (projects/29-ride-food) live on portfolio-a1 (2026-12-25)
+
+What this is: the Mirvo ride + food platform deployed next to NeoCBS on `portfolio-a1`, behind the host's Caddy.
+Decisions: `projects/29-ride-food/PLAN.md` S6-1..S6-5. Files: `projects/29-ride-food/Dockerfile`, `deploy/`.
+
+`<A1_IP>` is the A1's public IP (Oracle console). Real addresses and secrets are never written into this repo.
+
+## 9.1 Live addresses
+
+| App | URL |
+|---|---|
+| Mirvo Food (customer, courier, kitchen) | https://food.mirvo-demo.duckdns.org |
+| Mirvo Ride (rider, driver) | https://ride.mirvo-demo.duckdns.org |
+| Mirvo Ops (operator console, needs OPS_TOKEN) | https://ops.mirvo-demo.duckdns.org |
+
+DNS: ONE DuckDNS name, `mirvo-demo` -> `<A1_IP>`. DuckDNS answers every sub-name (`food.`, `ride.`, `ops.`) with the
+same address; the free account allows only 5 names. When creating a DuckDNS name, DuckDNS fills in the IP of the
+browser you use: change it to `<A1_IP>` and press "update ip", then check with
+`curl -s -H "accept: application/dns-json" "https://dns.google/resolve?name=food.mirvo-demo.duckdns.org&type=A"`.
+
+## 9.2 Look before you touch (2026-12-25, before the deploy)
+
+- Memory: 11.9 GB total, 2.2 GB used, 9.7 GB available; swap 4 GB almost unused; load 0.05; disk 76 GB free.
+- NeoCBS containers (in use / limit): clamav 970 MB / 2 GB, api 187 MB / 1 GB, seaweedfs 35 MB / 512 MB,
+  web 12 MB / 128 MB. All healthy.
+- Caddy (systemd) with one site, the NeoCBS DuckDNS name -> 127.0.0.1:8081.
+
+## 9.3 Deploy
+
+From the PC, repo root, after committing:
+
+```bash
+MIRVO_A1=ubuntu@<A1_IP> bash projects/29-ride-food/deploy/deploy-a1.sh          # later deploys
+MIRVO_A1=ubuntu@<A1_IP> bash projects/29-ride-food/deploy/deploy-a1.sh --seed   # first deploy only
+```
+
+What it does, step by step: NeoCBS health and memory; `git archive` of projects 09, 18-21, 29 and `shared` into
+`/srv/apps/mirvo`; `a1.env` made once on the server with `openssl rand` (mode 600, never printed, kept on later
+deploys); build both images on the A1 (ARM64); `docker compose up -d --wait` (migrations run as one-off jobs first);
+optional seed; the three built apps copied out of the image into `/srv/mirvo/www/{food,ride,ops}`; Caddy: backup of
+the Caddyfile, `/etc/caddy/mirvo.caddy`, one `import` line, validate, reload; NeoCBS and Mirvo health after.
+
+Operating it on the A1:
+
+```bash
+cd /srv/apps/mirvo/projects/29-ride-food/deploy
+docker compose -f a1.compose.yml --env-file a1.env ps
+docker compose -f a1.compose.yml --env-file a1.env logs -f api worker
+docker compose -f a1.compose.yml --env-file a1.env stop simulator     # quiet the cities
+sudo grep OPS_TOKEN a1.env                                            # the token for Mirvo Ops (do not paste it anywhere public)
+```
+
+## 9.4 What happened on 2026-12-25
+
+1. Deploy run with `--seed` at commit 0067318: images built, all 9 long-running containers healthy, migrations
+   done, 20 restaurants and 160 dishes seeded, apps copied.
+2. Caddy reload REFUSED: `opening log writer ... /var/log/caddy/mirvo-ride.log` (the A1 Caddy cannot write files
+   there). `caddy validate` had passed, because it does not open log files. Caddy kept running the OLD config; NeoCBS
+   answered 200 throughout.
+3. Fix (commit f3e7e23): the Mirvo sites log to Caddy's own output (journald), like the NeoCBS site. The new
+   `mirvo.caddy` installed, validated, reloaded: active.
+4. Checks after:
+   - NeoCBS: 200, all 4 containers healthy, uptimes unchanged (api 9 days, clamav 5 weeks).
+   - The three Mirvo sites: 200, Let's Encrypt certificates valid, `/api/v1/health` `{"ok":true}` on each,
+     Content-Security-Policy header present.
+   - WebSocket upgrade through Caddy to `/api/v1/ws`: 101.
+   - Headless Chromium on each app (390 px food and ride, 1280 px ops): page loads, no console errors.
+   - Simulator running: within minutes food orders reached DELIVERED, trips COMPLETED, payments captured and voided
+     in the 09 database; 0 error lines in the Mirvo logs over 10 minutes.
+
+## 9.5 Memory on the A1 after the deploy
+
+| Container | In use / limit |
+|---|---|
+| mirvo-postgres | 78 MB / 320 MB |
+| mirvo-api | 69 MB / 256 MB |
+| mirvo-payments-api | 63 MB / 160 MB |
+| mirvo-payments-worker | 61 MB / 128 MB |
+| mirvo-payments-provider | 58 MB / 96 MB |
+| mirvo-worker | 52 MB / 192 MB |
+| mirvo-simulator | 49 MB / 160 MB |
+| mirvo-chaos-proxy | 10 MB / 64 MB |
+| mirvo-redis | 5 MB / 160 MB |
+
+Mirvo in use: about 445 MB (limits 1.5 GB). Server: 2.8 GB used, 9.1 GB available (was 2.2 / 9.7 before).
+
+## 9.6 Remove it again
+
+```bash
+cd /srv/apps/mirvo/projects/29-ride-food/deploy && docker compose -f a1.compose.yml --env-file a1.env down -v
+sudo sed -i '/^import \/etc\/caddy\/mirvo.caddy$/d' /etc/caddy/Caddyfile && sudo rm /etc/caddy/mirvo.caddy
+sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
+sudo rm -rf /srv/apps/mirvo /srv/mirvo
+```

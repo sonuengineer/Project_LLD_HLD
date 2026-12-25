@@ -28,6 +28,18 @@ cache, search, notifications) is underneath. Cut or open: Prometheus / Jaeger / 
 instead), the demo boost, the landing mini-map, the 2-hour unattended run (a shorter one was run), and the A1 deploy
 rehearsal (PLAN S2-20). See [PLAN.md](PLAN.md) for scope, design and the decisions log (section 10: S1-* .. S4-*).
 
+## Live demo (since 2026-12-25)
+
+| App | URL |
+|---|---|
+| Mirvo Food | https://food.mirvo-demo.duckdns.org |
+| Mirvo Ride | https://ride.mirvo-demo.duckdns.org |
+| Mirvo Ops | https://ops.mirvo-demo.duckdns.org (needs the operator token) |
+
+Both cities are synthetic and kept moving by the simulator; payments run against the repo's own payments service with
+its mock provider, no real money. Runs on one free Oracle A1 server next to another app, inside fixed memory limits
+(PLAN 4.1, S6-1..S6-5). How it is deployed and operated: `deploy/` and `../../deployment/09-mirvo-on-a1.md`.
+
 ## What is built
 
 - `packages/core` -- pure domain: money in integer paise, order / payment / trip / dispatch state machines, cart
