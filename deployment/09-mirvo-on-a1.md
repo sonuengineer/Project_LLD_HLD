@@ -98,7 +98,20 @@ rated, worker-kill drill "Recovered" (the worker container's RestartCount went t
 abuse-limit checks green (PLAN S6-7). From the internet, ports 4290, 4299, 5432, 6379 and 8000 are closed.
 Not built yet (PLAN S6-8): guest caps per address and in total, the guest cleanup job, WebSockets per address.
 
-## 9.7 Remove it again
+## 9.7 Redeploy with the guest caps (2026-12-25, commit fc1e651)
+
+`deploy-a1.sh` without `--seed`: images rebuilt, containers recreated, healthy; Caddy unchanged (validated, reloaded);
+NeoCBS 4 containers healthy, uptimes unchanged; 9.2 GB available afterwards.
+
+- The api has `GUEST_EXEMPT_CIDRS` with the private ranges; the simulator re-signed its whole population (923 guest
+  accounts in 5 minutes) without one refusal; 0 error lines.
+- Live suite 8/8 again.
+- Cap check from the PC: after the suite's 2 guests, 8 more sign-ups 201, the next 429 GUEST_LIMIT with Retry-After
+  and the sentence the apps show. The address is then limited for up to an hour (sliding-window counter, approximate
+  around the clock hour: PLAN S6-9), so `npm run test:live` from the same address can fail during that time.
+- Seen: every simulator restart adds about 900 guest rows; the guest cleanup job (PLAN S6-8) is still open.
+
+## 9.8 Remove it again
 
 ```bash
 cd /srv/apps/mirvo/projects/29-ride-food/deploy && docker compose -f a1.compose.yml --env-file a1.env down -v
