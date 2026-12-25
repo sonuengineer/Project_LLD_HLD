@@ -67,6 +67,16 @@ describe("search", () => {
     const after = await h.req("GET", "/cities/harbourline/search?q=paneer%20tikka");
     expect(after.json.items.some((i: { itemId: string }) => i.itemId === item.id)).toBe(false);
   });
+
+  it("each hit carries its picture: the dish's from the menu, the kitchen's cover", async () => {
+    const { h, sys } = await setup();
+    const r = await h.req("GET", "/cities/harbourline/search?q=paneer");
+    const dish = r.json.items.find((x: { kind: string }) => x.kind === "dish");
+    const menu = await sys.foodStore.getMenu(dish.restaurantId);
+    expect(dish.imageKey).toBe(menu!.items.find((i) => i.id === dish.itemId)!.imageKey);
+    const kitchen = (await h.req("GET", "/cities/harbourline/search?q=clay")).json.items.find((x: { kind: string }) => x.kind === "restaurant");
+    expect(kitchen.imageKey).toMatch(/^art:/);
+  });
 });
 
 describe("catalogue cache", () => {

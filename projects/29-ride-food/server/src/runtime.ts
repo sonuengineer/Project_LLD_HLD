@@ -168,7 +168,7 @@ export function stage3(system: System, o: Stage3Options = {}): Stage3 {
     now: () => system.clock.now(),
   };
   const limiter = o.rateLimits === null ? undefined : rateLimiter(rateLimitStore(redis, system.log), o.rateLimits ?? DEFAULT_RATE_LIMITS, system.log, `${prefix}rl:`);
-  const routes = [searchRoutes(search), inboxRoutes(notifications, inboxStore, system.clock)];
+  const routes = [searchRoutes(search, catalog), inboxRoutes(notifications, inboxStore, system.clock)];
   return {
     search,
     catalog,

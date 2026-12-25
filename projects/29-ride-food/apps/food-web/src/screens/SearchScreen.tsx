@@ -38,8 +38,8 @@ function HitRow({ h, card, onPick }: { h: SearchHit; card?: RestaurantCard; onPi
         data-kind={h.kind}
         className="group flex min-h-16 items-center gap-3 rounded-xl px-2 py-3 hover:bg-white hover:shadow-e1"
       >
-        {h.kind === "restaurant" && card ? (
-          <FoodArt imageKey={card.imageKey} rounded="rounded-xl" className={cn("h-14 w-14 shrink-0", !h.isOpen && "grayscale")} />
+        {h.imageKey || (h.kind === "restaurant" && card) ? (
+          <FoodArt imageKey={h.imageKey ?? card!.imageKey} rounded="rounded-xl" className={cn("h-14 w-14 shrink-0", !h.isOpen && "grayscale")} />
         ) : (
           <span
             className={cn(

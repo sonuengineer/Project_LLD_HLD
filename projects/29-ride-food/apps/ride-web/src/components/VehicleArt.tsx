@@ -1,5 +1,6 @@
 // Our own drawings of the three car types (side view) and of a driver. Drawn in code: no brand badges, no photos of
 // real people. A driver's portrait is derived from the name, so the same driver always looks the same.
+import { useId } from "react";
 import { hashString, type RideProduct } from "@mirvo/core";
 import { cn } from "@mirvo/ui";
 
@@ -29,7 +30,8 @@ const BODY: Record<RideProduct, { body: string; glass: string; paint: string; sh
 
 export function VehicleArt({ product, className }: { product: RideProduct; className?: string }) {
   const b = BODY[product];
-  const id = `veh-${product}`;
+  // one gradient id per drawing: two drawings of the same car on a page must not share an id
+  const id = `veh-${product}-${useId().replace(/:/g, "")}`;
   return (
     <svg viewBox="0 0 120 62" className={cn("block", className)} aria-hidden="true">
       <defs>

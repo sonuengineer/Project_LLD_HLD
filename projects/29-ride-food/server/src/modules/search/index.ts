@@ -15,6 +15,7 @@ import {
   type PlannedQuery,
   type Restaurant,
   type SearchDoc,
+  type SearchHit,
   type SearchResponse,
 } from "@mirvo/core";
 import { withTx, type Pool } from "../../platform/db.js";
@@ -188,7 +189,27 @@ export class PgSearchIndex implements SearchIndex {
 /** Keeps the alternatives in step with core's alternativesFor (used by the parity test). */
 export const jsAlternatives = alternativesFor;
 
-export function searchRoutes(index: SearchIndex): Router {
+/** The catalogue reads search needs for pictures; menus and restaurants come from the catalog cache. */
+export interface PictureSource {
+  getMenu(restaurantId: string): Promise<Menu | null>;
+  getRestaurant(id: string): Promise<Restaurant | null>;
+}
+
+/** Adds each hit's picture key: the dish's from its menu, the kitchen's cover otherwise. One cached read per kitchen. */
+export async function withPictures(items: SearchHit[], catalog: PictureSource): Promise<SearchHit[]> {
+  const ids = [...new Set(items.map((h) => h.restaurantId))];
+  const [menus, restaurants] = await Promise.all([Promise.all(ids.map((id) => catalog.getMenu(id))), Promise.all(ids.map((id) => catalog.getRestaurant(id)))]);
+  const dishKey = new Map<string, string>();
+  const coverKey = new Map<string, string>();
+  ids.forEach((id, i) => {
+    for (const item of menus[i]?.items ?? []) dishKey.set(item.id, item.imageKey);
+    const r = restaurants[i];
+    if (r) coverKey.set(id, r.imageKey);
+  });
+  return items.map((h) => ({ ...h, imageKey: (h.itemId ? dishKey.get(h.itemId) : coverKey.get(h.restaurantId)) ?? null }));
+}
+
+export function searchRoutes(index: SearchIndex, catalog?: PictureSource): Router {
   const r = Router();
   r.get("/cities/:cityId/search", async (req, res, next) => {
     try {
@@ -198,7 +219,8 @@ export function searchRoutes(index: SearchIndex): Router {
       if (q.trim().length === 0 || q.length > SEARCH_LIMITS.maxQueryLength) {
         throw badRequest("BAD_REQUEST", `"q" must be 1 to ${SEARCH_LIMITS.maxQueryLength} characters`);
       }
-      res.json(await index.search(cityId, q));
+      const found = await index.search(cityId, q);
+      res.json(catalog ? { ...found, items: await withPictures(found.items, catalog) } : found);
     } catch (e) {
       next(e);
     }

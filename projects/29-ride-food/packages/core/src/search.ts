@@ -40,6 +40,8 @@ export interface SearchHit {
   isOpen: boolean;
   price: Minor | null;
   score: number;
+  /** The dish's or the kitchen's picture key, added by the API from the catalogue (not stored in the index). */
+  imageKey?: string | null;
 }
 
 export interface SearchResponse {

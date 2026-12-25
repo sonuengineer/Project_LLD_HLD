@@ -166,3 +166,14 @@ export async function expectAccessible(page: Page, what: string): Promise<void> 
   const summary = res.violations.map((v) => `${v.id} (${v.impact}): ${v.help}\n    ${v.nodes.slice(0, 3).map((n) => n.target.join(" ")).join("\n    ")}`);
   expect(summary, `axe violations on ${what}`).toEqual([]);
 }
+
+/** Places the order from the checkout page. The busy-time fee follows demand, and earlier specs place orders on the
+ * same server, so it can move between pricing and placing: the API answers PRICE_CHANGED and the page shows the new
+ * total. A user then taps again; so does this, once. */
+export async function placeFromCheckout(page: Page): Promise<void> {
+  const place = page.getByRole("button", { name: /Place order/ });
+  const changed = page.getByText("Prices changed while you were checking out");
+  await place.click();
+  await Promise.race([page.waitForURL(/\/eat\/orders\/[0-9a-f-]+$/, { timeout: 10_000 }), changed.waitFor({ timeout: 10_000 })]).catch(() => undefined);
+  if (await changed.isVisible()) await place.click();
+}

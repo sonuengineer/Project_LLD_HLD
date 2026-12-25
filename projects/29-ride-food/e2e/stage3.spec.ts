@@ -2,7 +2,7 @@
 // recent searches, the inbox fed by the notify consumer, live menu updates through the cache invalidation and the
 // menu topic, the slow-bank card resolving by lookup, and axe on the new screens.
 import { expect, test } from "@playwright/test";
-import { as, asEater, asKitchen, expectAccessible, placeOrder } from "./support";
+import { as, asEater, asKitchen, expectAccessible, placeFromCheckout, placeOrder } from "./support";
 
 test("search: typo corrected, a dish opens its restaurant, recent searches are kept", async ({ page, request }) => {
   await asEater(page, request);
@@ -68,7 +68,7 @@ test("the slow bank card: the order confirms by lookup, one payment, payment sta
   const eater = await asEater(page, request, { cart: true });
   await page.goto("/eat/checkout");
   await page.getByTestId("pay-demo_card_slow").check();
-  await page.getByRole("button", { name: /Place order/ }).click();
+  await placeFromCheckout(page);
   await expect(page).toHaveURL(/\/eat\/orders\/[0-9a-f-]+$/);
   const id = page.url().split("/").pop()!;
   await expect(page.getByTestId("payment-status")).toHaveAttribute("data-payment", "held", { timeout: 15_000 });
