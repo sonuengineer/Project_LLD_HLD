@@ -5,4 +5,5 @@ export { Fleet } from "./fleet.js";
 export { MemoryDispatchStore } from "./store-memory.js";
 export { PgDispatchStore } from "./store-pg.js";
 export { dispatchRoutes } from "./routes.js";
+export { nearbyRoutes } from "./public-routes.js";
 export type { DispatchStore, Job, Offer, Worker, AcceptResult } from "./store.js";

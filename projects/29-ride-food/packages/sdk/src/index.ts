@@ -15,6 +15,7 @@ import type {
   RequestRideBody,
   RouteView,
   SurgeResponse,
+  NearbyVehiclesResponse,
   Trip,
   TripView,
   WorkerView,
@@ -176,6 +177,7 @@ export function createApiClient(opts: ClientOptions = {}) {
     cityMap: (cityId: string) => call<CityMapResponse>("GET", `/cities/${enc(cityId)}/map`),
     places: async (cityId: string, q: string) => (await call<{ items: GazetteerPlace[] }>("GET", `/cities/${enc(cityId)}/places?q=${enc(q)}`)).items,
     surge: (cityId: string, market: "ride" | "delivery" = "ride") => call<SurgeResponse>("GET", `/cities/${enc(cityId)}/surge?market=${market}`),
+    nearbyVehicles: async (cityId: string) => (await call<NearbyVehiclesResponse>("GET", `/cities/${enc(cityId)}/vehicles`)).vehicles,
 
     // ---- rider
     quote: (body: QuoteBody) => call<QuoteResponse>("POST", "/rides/quotes", body),

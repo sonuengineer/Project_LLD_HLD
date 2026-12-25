@@ -1,8 +1,9 @@
-// Generated illustrations: every restaurant and dish image is drawn from its image key ("dish:curry:3",
-// "art:pizza:104") as a small flat SVG. Deterministic, tiny, no image files, no external requests, nothing that
-// looks like a photo of a real dish or brand.
+// Food pictures: a licensed photo when there is one (public/photos), else a generated illustration. The illustration is drawn from its image key ("dish:curry:3",
+// "art:pizza:104") as a small flat SVG: deterministic and tiny. Nothing is requested from another site.
+import { useState } from "react";
 import { hashString } from "@mirvo/core";
 import { cn } from "@mirvo/ui";
+import { PHOTO_FILES } from "../lib/photo-list";
 
 type Motif = "curry" | "dosa" | "biryani" | "noodles" | "pizza" | "bowl" | "burger" | "salad" | "cake" | "cup";
 
@@ -128,7 +129,20 @@ function Dish({ motif, hue, variant }: { motif: Motif; hue: number; variant: num
   }
 }
 
-export function FoodArt({ imageKey, className, rounded = "rounded-lg" }: { imageKey: string; className?: string; rounded?: string }) {
+/** The photo for an image key, or null: "dish:curry:3" has one per dish, "art:pizza:104" one cover per cuisine. */
+export function photoFor(imageKey: string): string | null {
+  const [kind, motif, n] = imageKey.split(":");
+  const file = kind === "dish" ? `dish-${motif}-${n}` : `cover-${motif}`;
+  return PHOTO_FILES.has(file) ? `/photos/${file}.webp` : null;
+}
+
+/** A photo where we have one; the drawing is the fallback (no photo, or it did not load). */
+export function FoodArt({ imageKey, className, rounded = "rounded-lg", eager }: { imageKey: string; className?: string; rounded?: string; eager?: boolean }) {
+  const [failed, setFailed] = useState(false);
+  const photo = photoFor(imageKey);
+  if (photo && !failed) {
+    return <img src={photo} alt="" loading={eager ? "eager" : "lazy"} decoding="async" onError={() => setFailed(true)} className={cn(rounded, "block bg-slate-100 object-cover", className)} />;
+  }
   const p = parse(imageKey);
   return (
     <svg viewBox="0 0 100 100" preserveAspectRatio="xMidYMid slice" className={cn(rounded, "block", className)} aria-hidden="true">

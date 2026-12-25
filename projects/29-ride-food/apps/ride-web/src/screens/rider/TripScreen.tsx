@@ -3,7 +3,7 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
-import { Car, CircleUserRound, Star, WifiOff } from "lucide-react";
+import { Car, Star, WifiOff } from "lucide-react";
 import { DRIVER_TRIP_STATES, FARE_RULES, FEE_CANCEL_STATES, isTripTerminal, type TripState, type TripView } from "@mirvo/core";
 import {
   Badge,
@@ -24,6 +24,7 @@ import {
   type TimelineStep,
 } from "@mirvo/ui";
 import { RiderShell } from "../../components/Shells";
+import { DriverPortrait } from "../../components/VehicleArt";
 import { api } from "../../lib/api";
 import { errorMessage, isApiError } from "../../lib/errors";
 import { PAYMENT_LABEL, PRODUCT_LABEL, TRIP_LABEL, clockTime, km, shortId, tripHeadline } from "../../lib/format";
@@ -265,9 +266,7 @@ export function TripScreen() {
 
           {t.driverName && DRIVER_TRIP_STATES.has(t.state) && (
             <Card className="flex items-center gap-3 p-4" role="region" aria-label="Your driver">
-              <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-accent-50 text-accent-700">
-                <CircleUserRound className="h-6 w-6" aria-hidden="true" />
-              </span>
+              <DriverPortrait name={t.driverName} className="h-14 w-14 shrink-0 ring-2 ring-accent-200" />
               <div className="min-w-0 flex-1">
                 <p className="text-label font-semibold text-ink">{t.driverName}</p>
                 {t.vehicle && (

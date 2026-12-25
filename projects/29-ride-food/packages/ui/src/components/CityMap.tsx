@@ -36,6 +36,12 @@ export interface MapMarker extends MapPoint {
   heading?: number | null;
 }
 
+/** A name on the map: a landmark with a dot, or a district in larger faint capitals. */
+export interface MapLabel extends MapPoint {
+  text: string;
+  kind: "landmark" | "district";
+}
+
 export interface MapZone {
   bounds: MapBounds;
   surge10: number;
@@ -47,11 +53,15 @@ export interface CityMapProps {
   /** [lng, lat] pairs. */
   route?: [number, number][];
   zones?: MapZone[];
+  /** Place names drawn on the map (decoration; not in the accessible list). */
+  labels?: MapLabel[];
   onPick?: (p: MapPoint) => void;
   /** Fit the view to these points whenever they change (else to the whole city). */
   focus?: MapPoint[];
   label: string;
   className?: string;
+  /** Pixels covered by panels on top of the map, so the focus stays in the visible part. */
+  insets?: { top?: number; right?: number; bottom?: number; left?: number };
   /** "svg" forces the light renderer (tests, low-power mode). */
   renderer?: "auto" | "svg";
 }
@@ -76,8 +86,27 @@ const MARKER_GLYPH: Record<MarkerKind, string> = {
   me: '<circle cx="12" cy="12" r="3.5" fill="white"/>',
 };
 
+/** A car seen from above, nose up (rotated by its heading). */
+const CAR_SVG = `<svg viewBox="0 0 24 44" width="22" height="40" aria-hidden="true" style="display:block;filter:drop-shadow(0 3px 3px rgb(15 23 42 / .4));transition:transform .8s linear">
+  <rect x="1.2" y="9" width="3" height="7" rx="1.4" fill="#0f172a"/><rect x="19.8" y="9" width="3" height="7" rx="1.4" fill="#0f172a"/>
+  <rect x="1.2" y="29" width="3" height="7" rx="1.4" fill="#0f172a"/><rect x="19.8" y="29" width="3" height="7" rx="1.4" fill="#0f172a"/>
+  <path d="M12 1.5c5.4 0 8.6 2.6 9 7.6.3 4 .4 21-.1 26.6-.4 4.600-3.300 6.800-8.900 6.800s-8.500-2.200-8.900-6.800C2.600 30.100 2.700 13.100 3 9.100c.4-5 3.600-7.600 9-7.600z" fill="#ffffff" stroke="var(--map-accent)" stroke-width="1.6"/>
+  <path d="M5.400 14.500c2-2.300 11.200-2.300 13.200 0l-1.300 5c-2.600-1-8-1-10.600 0z" fill="#1e293b"/>
+  <path d="M6.700 33.500c2.600.9 8 .9 10.600 0l1 3.200c-2.700 1.800-9.900 1.800-12.600 0z" fill="#334155"/>
+  <rect x="7" y="21" width="10" height="11" rx="2.500" fill="var(--map-accent)" opacity=".9"/>
+  <path d="M5.300 5.800l2.600-1.600M18.700 5.800l-2.600-1.600" stroke="#fbbf24" stroke-width="1.500" stroke-linecap="round"/></svg>`;
+
+/** The rider waiting at the pickup: a pin with a person in it and a soft pulse around its foot. */
+const PICKUP_SVG = `<span style="position:relative;display:block;width:40px;height:50px;transform:translateY(-21px)">
+  <span class="map-pulse" style="position:absolute;left:8px;bottom:-8px;width:24px;height:16px;border-radius:50%"></span>
+  <svg viewBox="0 0 40 50" width="40" height="50" aria-hidden="true" style="position:relative;display:block;filter:drop-shadow(0 3px 4px rgb(15 23 42 / .35))">
+  <path d="M20 49C14 40 3 31 3 19a17 17 0 0 1 34 0c0 12-11 21-17 30z" fill="#047857" stroke="#fff" stroke-width="2.500"/>
+  <circle cx="20" cy="14.500" r="5" fill="#fff"/><path d="M10.500 28c.8-5.500 4.400-7.500 9.500-7.500s8.700 2 9.500 7.500z" fill="#fff"/></svg></span>`;
+
 function markerHtml(kind: MarkerKind): string {
-  const rotates = kind === "car" || kind === "courier";
+  if (kind === "car") return CAR_SVG;
+  if (kind === "pickup") return PICKUP_SVG;
+  const rotates = kind === "courier";
   return `<svg viewBox="0 0 24 24" width="${rotates ? 34 : 30}" height="${rotates ? 34 : 30}" aria-hidden="true" style="display:block;filter:drop-shadow(0 2px 3px rgb(15 23 42 / .35))">
     <circle cx="12" cy="12" r="11" fill="${MARKER_COLOURS[kind]}" stroke="white" stroke-width="2"/>${MARKER_GLYPH[kind]}</svg>`;
 }
@@ -129,9 +158,15 @@ function boundsOf(points: MapPoint[]): MapBounds | null {
   };
 }
 
-const zoomWidth = (base: number) => ["interpolate", ["exponential", 1.6], ["zoom"], 11, base * 0.35, 14, base, 17, base * 3.2];
+/** The route stays clearly visible when zoomed out to a whole trip. */
+const routeWidth = (base: number) => ["interpolate", ["linear"], ["zoom"], 11, base * 0.85, 14, base, 17, base * 2.4];
+/** Road width by class. The zoom interpolation has to be the outer expression: MapLibre refuses the whole style when it sits inside a match. */
+const roadWidth = (arterial: number, bridge: number, street: number) => {
+  const at = (k: number) => ["match", ["get", "class"], "arterial", arterial * k, "bridge", bridge * k, street * k];
+  return ["interpolate", ["exponential", 1.6], ["zoom"], 11, at(0.35), 14, at(1), 17, at(3.2)];
+};
 
-function mapStyle(data: MapData, accent: string) {
+export function mapStyle(data: MapData, accent: string) {
   return {
     version: 8,
     sources: {
@@ -140,18 +175,18 @@ function mapStyle(data: MapData, accent: string) {
       route: { type: "geojson", data: EMPTY_FC },
     },
     layers: [
-      { id: "bg", type: "background", paint: { "background-color": "#eef1f5" } },
-      { id: "water", type: "fill", source: "city", filter: ["==", ["get", "kind"], "water"], paint: { "fill-color": "#c9def2" } },
-      { id: "park", type: "fill", source: "city", filter: ["==", ["get", "kind"], "park"], paint: { "fill-color": "#d3ebd1" } },
-      { id: "zones", type: "fill", source: "zones", paint: { "fill-color": accent, "fill-opacity": ["interpolate", ["linear"], ["get", "surge10"], 10, 0.04, 25, 0.32] } },
-      { id: "zones-edge", type: "line", source: "zones", paint: { "line-color": accent, "line-opacity": 0.45, "line-width": 1 } },
+      { id: "bg", type: "background", paint: { "background-color": "#f1efe9" } },
+      { id: "water", type: "fill", source: "city", filter: ["==", ["get", "kind"], "water"], paint: { "fill-color": "#a9d3ee" } },
+      { id: "park", type: "fill", source: "city", filter: ["==", ["get", "kind"], "park"], paint: { "fill-color": "#bfe3b4" } },
+      { id: "zones", type: "fill", source: "zones", paint: { "fill-color": accent, "fill-opacity": ["interpolate", ["linear"], ["get", "surge10"], 10, 0, 25, 0.3] } },
+      { id: "zones-edge", type: "line", source: "zones", paint: { "line-color": accent, "line-opacity": 0.15, "line-width": 1 } },
       {
         id: "road-casing",
         type: "line",
         source: "city",
         filter: ["==", ["get", "kind"], "road"],
         layout: { "line-cap": "round", "line-join": "round" },
-        paint: { "line-color": "#d3d9e2", "line-width": ["match", ["get", "class"], "arterial", zoomWidth(9), "bridge", zoomWidth(8), zoomWidth(5.5)] },
+        paint: { "line-color": "#d9d4c9", "line-width": roadWidth(9, 8, 5.5) },
       },
       {
         id: "road",
@@ -160,12 +195,12 @@ function mapStyle(data: MapData, accent: string) {
         filter: ["==", ["get", "kind"], "road"],
         layout: { "line-cap": "round", "line-join": "round" },
         paint: {
-          "line-color": ["match", ["get", "class"], "arterial", "#ffffff", "bridge", "#fff4dc", "#fbfcfd"],
-          "line-width": ["match", ["get", "class"], "arterial", zoomWidth(6.5), "bridge", zoomWidth(5.5), zoomWidth(3.5)],
+          "line-color": ["match", ["get", "class"], "arterial", "#ffe9a8", "bridge", "#ffe9a8", "#ffffff"],
+          "line-width": roadWidth(6.5, 5.5, 3.5),
         },
       },
-      { id: "route-casing", type: "line", source: "route", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": "#ffffff", "line-width": zoomWidth(9) } },
-      { id: "route", type: "line", source: "route", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": accent, "line-width": zoomWidth(5.5) } },
+      { id: "route-casing", type: "line", source: "route", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": "#ffffff", "line-width": routeWidth(9) } },
+      { id: "route", type: "line", source: "route", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": accent, "line-width": routeWidth(5.5) } },
     ],
   };
 }
@@ -186,7 +221,24 @@ interface Tween {
 
 const TWEEN_MS = 900;
 
-function GlMap({ data, markers, route, zones, onPick, focus, onFail }: CityMapProps & { onFail: () => void }) {
+/** Turns a marker to a heading the short way round (350 to 10 degrees is +20, not -340). */
+function turn(el: HTMLElement, heading: number): void {
+  const at = Number(el.dataset.angle ?? heading);
+  const next = at + ((((heading - at) % 360) + 540) % 360) - 180;
+  el.dataset.angle = String(next);
+  el.style.transform = `rotate(${next}deg)`;
+}
+
+/** MapLibre labels every marker div "Map marker", an ARIA label a plain div may not carry (axe aria-prohibited-attr).
+ * The markers are pictures only: the region lists them as text for screen readers. */
+function decorative(marker: any): any {
+  const el = marker.getElement() as HTMLElement;
+  el.removeAttribute("aria-label");
+  el.setAttribute("aria-hidden", "true");
+  return marker;
+}
+
+function GlMap({ data, markers, route, zones, labels, onPick, focus, insets, onFail, onReady }: CityMapProps & { onFail: () => void; onReady: () => void }) {
   const box = useRef<HTMLDivElement>(null);
   const map = useRef<GL>(null);
   const lib = useRef<GL>(null);
@@ -194,10 +246,12 @@ function GlMap({ data, markers, route, zones, onPick, focus, onFail }: CityMapPr
   const pick = useRef(onPick);
   pick.current = onPick;
   const [ready, setReady] = useState(false);
+  const padded = (n: number) => ({ top: n + (insets?.top ?? 0), right: n + (insets?.right ?? 0), bottom: n + (insets?.bottom ?? 0), left: n + (insets?.left ?? 0) });
 
   // create once per city
   useEffect(() => {
     let cancelled = false;
+    let loaded = false;
     let raf = 0;
     void import("maplibre-gl")
       .then(async (mod) => {
@@ -210,19 +264,27 @@ function GlMap({ data, markers, route, zones, onPick, focus, onFail }: CityMapPr
           container: box.current,
           style: mapStyle(data, accentRgb()),
           bounds: [[b.west, b.south], [b.east, b.north]],
-          fitBoundsOptions: { padding: 16 },
+          fitBoundsOptions: { padding: padded(16) },
           attributionControl: false,
           pitchWithRotate: false,
           dragRotate: false,
-          maxBounds: [[b.west - 0.05, b.south - 0.05], [b.east + 0.05, b.north + 0.05]],
+          // room to move a city-edge route above a panel that covers the lower part of the map
+          maxBounds: [[b.west - 0.2, b.south - 0.2], [b.east + 0.2, b.north + 0.2]],
         });
         m.touchZoomRotate.disableRotation();
         m.addControl(new ml.NavigationControl({ showCompass: false }), "top-right");
         m.on("click", (e: GL) => pick.current?.({ lat: e.lngLat.lat, lng: e.lngLat.lng }));
         m.on("load", () => {
-          if (!cancelled) setReady(true);
+          if (cancelled) return;
+          loaded = true;
+          setReady(true);
+          onReady();
         });
-        m.on("error", () => undefined);
+        // An error before the first frame means this map will never draw: say so and keep the light renderer.
+        m.on("error", (e: GL) => {
+          console.warn("map:", e?.error?.message ?? "unknown error");
+          if (!cancelled && !loaded) onFail();
+        });
         map.current = m;
         const step = (now: number) => {
           for (const t of tweens.current.values()) {
@@ -259,6 +321,23 @@ function GlMap({ data, markers, route, zones, onPick, focus, onFail }: CityMapPr
     map.current.getSource("zones")?.setData(zones && zones.length ? zonesFC(zones) : EMPTY_FC);
   }, [ready, zones]);
 
+  // place names: HTML, because the style has no font server
+  const labelKey = JSON.stringify(labels ?? null);
+  useEffect(() => {
+    if (!ready || !lib.current || !labels) return;
+    const made = labels.map((l) => {
+      const el = document.createElement("div");
+      el.className = l.kind === "district" ? "map-label map-label-district" : "map-label";
+      const name = document.createElement("span");
+      name.textContent = l.text;
+      el.append(name);
+      el.setAttribute("aria-hidden", "true");
+      return decorative(new lib.current.Marker({ element: el, anchor: l.kind === "district" ? "center" : "left" }).setLngLat([l.lng, l.lat]).addTo(map.current));
+    });
+    return () => made.forEach((m: GL) => m.remove());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, labelKey]);
+
   // markers: add, move (tween), remove
   useEffect(() => {
     if (!ready || !lib.current) return;
@@ -272,7 +351,7 @@ function GlMap({ data, markers, route, zones, onPick, focus, onFail }: CityMapPr
         cur.from = { lat: at.lat, lng: at.lng };
         cur.to = { lat: mk.lat, lng: mk.lng };
         cur.start = now;
-        if (mk.heading !== undefined && mk.heading !== null) cur.el.style.transform = `rotate(${mk.heading}deg)`;
+        if (mk.heading !== undefined && mk.heading !== null) turn(cur.el, mk.heading);
         continue;
       }
       cur?.marker.remove();
@@ -280,8 +359,8 @@ function GlMap({ data, markers, route, zones, onPick, focus, onFail }: CityMapPr
       el.innerHTML = markerHtml(mk.kind);
       el.style.setProperty("--map-accent", accentRgb());
       const inner = el.firstElementChild as HTMLElement;
-      if (mk.heading !== undefined && mk.heading !== null) inner.style.transform = `rotate(${mk.heading}deg)`;
-      const marker = new lib.current.Marker({ element: el }).setLngLat([mk.lng, mk.lat]).addTo(map.current);
+      if (mk.heading !== undefined && mk.heading !== null) turn(inner, mk.heading);
+      const marker = decorative(new lib.current.Marker({ element: el }).setLngLat([mk.lng, mk.lat]).addTo(map.current));
       tweens.current.set(mk.id, { marker, el: inner, from: mk, to: mk, start: now, kind: mk.kind });
     }
     for (const [id, t] of tweens.current) {
@@ -293,17 +372,20 @@ function GlMap({ data, markers, route, zones, onPick, focus, onFail }: CityMapPr
   }, [ready, markers]);
 
   // camera
-  const focusKey = JSON.stringify(focus ?? null);
+  const focusKey = JSON.stringify([focus ?? null, insets ?? null]);
   useEffect(() => {
     if (!ready) return;
     const b = boundsOf(focus ?? []);
     if (!b) return;
-    if (b.south === b.north && b.west === b.east) map.current.easeTo({ center: [b.west, b.south], zoom: 15, duration: 600 });
-    else map.current.fitBounds([[b.west, b.south], [b.east, b.north]], { padding: 72, maxZoom: 15.5, duration: 600 });
+    const single = b.south === b.north && b.west === b.east;
+    map.current.fitBounds([[b.west, b.south], [b.east, b.north]], { padding: padded(single ? 24 : 44), maxZoom: single ? 14.6 : 15.5, duration: 600 });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready, focusKey]);
 
-  return <div ref={box} className="absolute inset-0" data-map-renderer="maplibre" data-map-ready={ready ? "true" : "false"} />;
+  // inline on purpose: MapLibre's own stylesheet sets ".maplibregl-map { position: relative }" and loads later, which
+  // beats the utility class and collapses the box to a height of 0 (an empty grey map)
+  // Invisible until its first full frame: before that the canvas is a plain background that would hide the light map.
+  return <div ref={box} style={{ position: "absolute", inset: 0, opacity: ready ? 1 : 0, transition: "opacity 200ms" }} data-map-renderer="maplibre" data-map-ready={ready ? "true" : "false"} />;
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
@@ -316,7 +398,7 @@ interface Feature {
 
 const W = 1000;
 
-function SvgMap({ data, markers, route, zones, onPick, focus }: CityMapProps) {
+function SvgMap({ data, markers, route, zones, onPick, focus, insets }: CityMapProps) {
   const svg = useRef<SVGSVGElement>(null);
   const b = data.bounds;
   const midLat = (b.north + b.south) / 2;
@@ -351,7 +433,9 @@ function SvgMap({ data, markers, route, zones, onPick, focus }: CityMapProps) {
     const x1 = Math.min(W, x(fb.east) + pad);
     const y1 = Math.min(H, y(fb.south) + pad);
     const side = Math.max(x1 - x0, y1 - y0, 360);
-    vb = `${(x0 + x1 - side) / 2} ${(y0 + y1 - side) / 2} ${side} ${side}`;
+    // panels on top of the map push the focus up: show extra city below it
+    const lift = insets?.bottom ? side * 0.45 : 0;
+    vb = `${(x0 + x1 - side) / 2} ${(y0 + y1 - side) / 2 + lift} ${side} ${side}`;
   }
 
   function click(e: React.MouseEvent<SVGSVGElement>) {
@@ -366,9 +450,9 @@ function SvgMap({ data, markers, route, zones, onPick, focus }: CityMapProps) {
   }
 
   return (
-    <svg ref={svg} viewBox={vb} preserveAspectRatio="xMidYMid slice" className="absolute inset-0 h-full w-full bg-[#eef1f5]" aria-hidden="true" onClick={click} data-map-renderer="svg">
-      <path d={paths.water} fill="#c9def2" />
-      <path d={paths.park} fill="#d3ebd1" />
+    <svg ref={svg} viewBox={vb} preserveAspectRatio="xMidYMid slice" className="absolute inset-0 h-full w-full bg-[#f1efe9]" aria-hidden="true" onClick={click} data-map-renderer="svg">
+      <path d={paths.water} fill="#a9d3ee" />
+      <path d={paths.park} fill="#bfe3b4" />
       {(zones ?? []).map((z) => (
         <rect
           key={`${z.bounds.west},${z.bounds.north}`}
@@ -382,12 +466,12 @@ function SvgMap({ data, markers, route, zones, onPick, focus }: CityMapProps) {
         />
       ))}
       <g fill="none" strokeLinecap="round" strokeLinejoin="round">
-        <path d={paths.street} stroke="#d3d9e2" strokeWidth={7} />
-        <path d={paths.arterial} stroke="#d3d9e2" strokeWidth={11} />
-        <path d={paths.bridge} stroke="#d3d9e2" strokeWidth={10} />
-        <path d={paths.street} stroke="#fbfcfd" strokeWidth={4.5} />
-        <path d={paths.arterial} stroke="#ffffff" strokeWidth={8} />
-        <path d={paths.bridge} stroke="#fff4dc" strokeWidth={7} />
+        <path d={paths.street} stroke="#d9d4c9" strokeWidth={7} />
+        <path d={paths.arterial} stroke="#d9d4c9" strokeWidth={11} />
+        <path d={paths.bridge} stroke="#d9d4c9" strokeWidth={10} />
+        <path d={paths.street} stroke="#ffffff" strokeWidth={4.5} />
+        <path d={paths.arterial} stroke="#ffe9a8" strokeWidth={8} />
+        <path d={paths.bridge} stroke="#ffe9a8" strokeWidth={7} />
         {route && route.length > 1 && (
           <>
             <polyline points={route.map(([lng, lat]) => `${x(lng).toFixed(1)},${y(lat).toFixed(1)}`).join(" ")} stroke="#ffffff" strokeWidth={12} />
@@ -396,9 +480,19 @@ function SvgMap({ data, markers, route, zones, onPick, focus }: CityMapProps) {
         )}
       </g>
       {(markers ?? []).map((m) => (
-        <g key={m.id} transform={`translate(${x(m.lng)} ${y(m.lat)})`} className="transition-transform duration-slow ease-standard">
-          <circle r={15} fill={m.kind === "car" || m.kind === "courier" ? "rgb(var(--accent-600))" : MARKER_COLOURS[m.kind]} stroke="white" strokeWidth={3} />
-          <circle r={5} fill="white" />
+        <g key={m.id} transform={`translate(${x(m.lng)} ${y(m.lat)})${m.kind === "car" ? ` rotate(${m.heading ?? 0}) scale(0.8)` : ""}`} className="transition-transform duration-slow ease-standard">
+          {m.kind === "car" ? (
+            <>
+              <path d="M-3 -21h6a8 8 0 0 1 8 8v26a8 8 0 0 1 -8 8h-6a8 8 0 0 1 -8 -8v-26a8 8 0 0 1 8 -8z" fill="white" className="stroke-accent-600" strokeWidth={2.5} />
+              <path d="M-7 -9 q7 -5 14 0 l-1.500 6 h-11z" fill="#1e293b" />
+              <path d="M-2.5 1h5a2.5 2.5 0 0 1 2.5 2.5v6a2.5 2.5 0 0 1 -2.5 2.5h-5a2.5 2.5 0 0 1 -2.5 -2.5v-6a2.5 2.5 0 0 1 2.5 -2.5z" className="fill-accent-600" />
+            </>
+          ) : (
+            <>
+              <circle r={15} fill={m.kind === "courier" ? "rgb(var(--accent-600))" : MARKER_COLOURS[m.kind]} stroke="white" strokeWidth={3} />
+              <circle r={5} fill="white" />
+            </>
+          )}
         </g>
       ))}
     </svg>
@@ -410,12 +504,15 @@ function SvgMap({ data, markers, route, zones, onPick, focus }: CityMapProps) {
 export function CityMap(props: CityMapProps) {
   const { label, markers, className, renderer = "auto" } = props;
   const [gl, setGl] = useState(false);
+  const [glReady, setGlReady] = useState(false);
   useEffect(() => {
     setGl(renderer === "auto" && hasWebGL());
   }, [renderer]);
   return (
-    <div role="region" aria-label={label} className={cn("relative isolate overflow-hidden bg-[#eef1f5]", className)}>
-      {gl ? <GlMap {...props} onFail={() => setGl(false)} /> : <SvgMap {...props} />}
+    <div role="region" aria-label={label} className={cn("relative isolate overflow-hidden bg-[#f1efe9]", className)}>
+      {/* the light map stays on screen until MapLibre has drawn its first frame, so the box is never an empty grey */}
+      {!(gl && glReady) && <SvgMap {...props} />}
+      {gl && <GlMap {...props} onFail={() => setGl(false)} onReady={() => setGlReady(true)} />}
       {markers && markers.length > 0 && (
         <ul className="sr-only">
           {markers.map((m) => (

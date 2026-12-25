@@ -11,7 +11,7 @@ const renderLink = (item: NavItem, className: string, children: ReactNode) => (
   </Link>
 );
 
-export function RiderShell({ title, back, actions, children, wide }: { title: string; back?: string; actions?: ReactNode; children: ReactNode; wide?: boolean }) {
+export function RiderShell({ title, back, actions, children, wide, bleed }: { title: string; back?: string; actions?: ReactNode; children: ReactNode; wide?: boolean; bleed?: boolean }) {
   const { pathname } = useLocation();
   const navigate = useNavigate();
   const status = useConnection("rider");
@@ -38,6 +38,7 @@ export function RiderShell({ title, back, actions, children, wide }: { title: st
       renderLink={renderLink}
       banner={<ConnectionBanner status={status} />}
       wide={wide}
+      bleed={bleed}
     >
       {children}
     </AppShell>

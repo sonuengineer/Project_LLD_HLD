@@ -9,6 +9,6 @@ export { Dialog, BottomSheet, ToastProvider, useToast } from "./components/Overl
 export { Tabs, type TabItem } from "./components/Tabs.js";
 export { AppShell, type NavItem, type AppShellProps } from "./components/AppShell.js";
 export { ConnectionBanner, CountdownRing, DEMO_STEP_M, useAutoDrive, useSecondsLeft, type ConnectionStatus, type DrivePosition, type DriveState } from "./components/Live.js";
-export { CityMap, type CityMapProps, type MapData, type MapMarker, type MapZone, type MapPoint, type MapBounds, type MarkerKind } from "./components/CityMap.js";
+export { CityMap, type CityMapProps, type MapData, type MapMarker, type MapZone, type MapLabel, type MapPoint, type MapBounds, type MarkerKind } from "./components/CityMap.js";
 export { PaymentStatus, describePayment, type PaymentKind, type PaymentView, type PaymentStatusProps, type DescribePaymentOptions } from "./components/Payment.js";
 export { InboxBell, inboxTime, type InboxBellProps } from "./components/Inbox.js";

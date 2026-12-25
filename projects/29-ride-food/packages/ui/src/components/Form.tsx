@@ -10,15 +10,17 @@ interface FieldProps {
 
 export interface InputProps extends InputHTMLAttributes<HTMLInputElement>, FieldProps {
   leading?: ReactNode;
+  /** Keep the label for screen readers only (the placeholder and icon say it visually). */
+  hideLabel?: boolean;
 }
 
-export const Input = forwardRef<HTMLInputElement, InputProps>(function Input({ label, hint, error, leading, className, id, ...rest }, ref) {
+export const Input = forwardRef<HTMLInputElement, InputProps>(function Input({ label, hint, error, leading, hideLabel, className, id, ...rest }, ref) {
   const auto = useId();
   const inputId = id ?? auto;
   const describedBy = error ? `${inputId}-error` : hint ? `${inputId}-hint` : undefined;
   return (
     <div className={cn("flex flex-col gap-1.5", className)}>
-      <label htmlFor={inputId} className="text-label text-ink">
+      <label htmlFor={inputId} className={hideLabel ? "sr-only" : "text-label text-ink"}>
         {label}
       </label>
       <div

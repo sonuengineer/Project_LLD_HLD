@@ -125,6 +125,16 @@ export class Fleet {
     return this.index(cityId, kind).countByCell(SURGE.precision);
   }
 
+  /** Free, present drivers of a city with a position, at most `limit` (the public "cars near you" view). */
+  freeDrivers(cityId: string, now: number, limit: number): { accountId: string; position: Position }[] {
+    const out: { accountId: string; position: Position }[] = [];
+    for (const [accountId, l] of this.live) {
+      if (out.length >= limit) break;
+      if (l.kind === "driver" && l.cityId === cityId && l.state === "IDLE" && l.position && now - l.lastSeen < DISPATCH.presenceTtlMs) out.push({ accountId, position: l.position });
+    }
+    return out;
+  }
+
   availableCount(cityId: string, kind: WorkerKind): number {
     return this.index(cityId, kind).size;
   }

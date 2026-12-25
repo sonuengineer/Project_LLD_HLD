@@ -201,6 +201,18 @@ export interface SurgeResponse {
   cells: SurgeCellView[];
 }
 
+/** A free car as any visitor may see it: where it is, nothing about who drives it. */
+export interface NearbyVehicle extends LatLng {
+  /** Opaque and only stable while the server process runs; it is not the driver's id. */
+  id: string;
+  heading: number | null;
+}
+
+export interface NearbyVehiclesResponse {
+  cityId: string;
+  vehicles: NearbyVehicle[];
+}
+
 export interface GazetteerPlace extends LatLng {
   id: string;
   cityId: string;

@@ -14,7 +14,7 @@ import { identityRoutes, type IdentityService } from "./modules/identity/index.j
 import { foodRoutes, type FoodService } from "./modules/food/index.js";
 import { geoRoutes } from "./modules/geo/index.js";
 import { pricingRoutes, type PricingService } from "./modules/pricing/index.js";
-import { dispatchRoutes, type DispatchService } from "./modules/dispatch/index.js";
+import { dispatchRoutes, nearbyRoutes, type DispatchService } from "./modules/dispatch/index.js";
 import { rideRoutes, type RideService } from "./modules/rides/index.js";
 import { opsRoutes, type OpsDeps } from "./modules/ops/index.js";
 
@@ -72,6 +72,7 @@ export function createApp(deps: AppDeps): Express {
   const guard = idempotent(deps.idempotency, deps.clock, deps.log);
   api.use(geoRoutes());
   api.use(pricingRoutes(deps.pricing));
+  api.use(nearbyRoutes(deps.dispatch.fleet, deps.clock));
   api.use(foodRoutes(deps.food, guard));
   api.use(dispatchRoutes(deps.dispatch, guard));
   api.use(rideRoutes(deps.rides, guard));

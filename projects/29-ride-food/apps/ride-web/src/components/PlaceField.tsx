@@ -51,12 +51,12 @@ export function PlaceField({
   if (value) {
     return (
       <div
-        className={cn("flex items-center gap-3 rounded-lg border bg-white px-3 py-2", active ? "border-accent-500 ring-1 ring-accent-500" : "border-line-strong")}
+        className={cn("flex items-center gap-3 rounded-lg border bg-white px-3 py-0.5", active ? "border-accent-500 ring-1 ring-accent-500" : "border-line-strong")}
         onClick={onActivate}
       >
         <span className={cn("h-3 w-3 shrink-0 rounded-full", tone === "pickup" ? "bg-green-600" : "bg-accent-700")} aria-hidden="true" />
         <div className="min-w-0 flex-1">
-          <p className="text-caption text-ink-muted">{label}</p>
+          <p className="text-[0.75rem] leading-4 text-ink-muted">{label}</p>
           <p className="truncate text-label text-ink">{value.label}</p>
         </div>
         <IconButton label={`Change ${label.toLowerCase()}`} onClick={() => onChange(null)} variant="ghost">
@@ -70,9 +70,9 @@ export function PlaceField({
     <div className="relative">
       <Input
         label={label}
+        hideLabel
         value={text}
-        placeholder={tone === "pickup" ? "Search a street or landmark" : "Where to?"}
-        hint={active ? "Or tap the map to drop a pin" : undefined}
+        placeholder={tone === "pickup" ? "Pickup: search or tap the map" : "Where to?"}
         onChange={(e) => {
           setText(e.target.value);
           setOpen(true);

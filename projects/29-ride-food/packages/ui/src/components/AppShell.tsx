@@ -23,13 +23,15 @@ export interface AppShellProps {
   /** The router's link component, so the shell stays router-agnostic. */
   renderLink: (item: NavItem, className: string, children: ReactNode) => ReactNode;
   wide?: boolean;
+  /** Full-bleed content (a map screen): no padding and no maximum width; the page fills the space between header and nav. */
+  bleed?: boolean;
   children: ReactNode;
   footer?: ReactNode;
   /** Under the header, sticky with it (the live-connection banner). */
   banner?: ReactNode;
 }
 
-export function AppShell({ brand, title, onBack, actions, nav, renderLink, wide, children, footer, banner }: AppShellProps) {
+export function AppShell({ brand, title, onBack, actions, nav, renderLink, wide, bleed, children, footer, banner }: AppShellProps) {
   const hasNav = nav !== undefined && nav.length > 0;
   return (
     <div className="min-h-dvh bg-surface-sunken">
@@ -37,7 +39,7 @@ export function AppShell({ brand, title, onBack, actions, nav, renderLink, wide,
         Skip to content
       </a>
       <header className="sticky top-0 z-30 border-b border-line bg-white/90 backdrop-blur supports-[backdrop-filter]:bg-white/80">
-        <div className={cn("mx-auto flex h-14 items-center gap-2 px-3 sm:px-4", wide ? "max-w-7xl" : "max-w-5xl")}>
+        <div className={cn("mx-auto flex h-14 items-center gap-2 px-3 sm:px-4", bleed ? "max-w-none lg:px-6" : wide ? "max-w-7xl" : "max-w-5xl")}>
           {onBack ? (
             <IconButton label="Back" onClick={onBack} size="sm">
               <ArrowLeft className="h-5 w-5" aria-hidden="true" />
@@ -52,7 +54,7 @@ export function AppShell({ brand, title, onBack, actions, nav, renderLink, wide,
         </div>
         {banner}
       </header>
-      <div className={cn("mx-auto flex gap-6", wide ? "max-w-7xl" : "max-w-5xl")}>
+      <div className={cn("mx-auto flex", bleed ? "" : "gap-6", bleed ? "max-w-none" : wide ? "max-w-7xl" : "max-w-5xl")}>
         {hasNav && (
           <nav aria-label="Main" className="sticky top-14 hidden h-[calc(100dvh-3.5rem)] w-56 shrink-0 flex-col gap-1 px-3 py-4 lg:flex">
             {nav.map((item) =>
@@ -71,7 +73,7 @@ export function AppShell({ brand, title, onBack, actions, nav, renderLink, wide,
             )}
           </nav>
         )}
-        <main id="main" className={cn("min-w-0 flex-1 px-4 pb-28 pt-4 sm:px-6 lg:pb-10", !wide && "mx-auto max-w-2xl")}>
+        <main id="main" className={bleed ? "min-w-0 flex-1" : cn("min-w-0 flex-1 px-4 pb-28 pt-4 sm:px-6 lg:pb-10", !wide && "mx-auto max-w-2xl")}>
           {children}
         </main>
       </div>
