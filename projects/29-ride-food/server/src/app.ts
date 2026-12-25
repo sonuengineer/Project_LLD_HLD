@@ -29,6 +29,9 @@ export interface AppDeps {
   log: Logger;
   /** A built web app (apps/food-web or apps/ride-web) to serve: local run and the Playwright run. In production Caddy serves them. */
   staticDir?: string;
+  /** Express "trust proxy": whose X-Forwarded-For names the client (rate limits key on it). Default "loopback" (Caddy on
+   * the same host). In Docker, Caddy reaches the published port from the bridge network, so A1 sets "loopback, uniquelocal". */
+  trustProxy?: string;
   /** Stage 3 ops endpoints (DLQ, outbox, refunds); absent -> not mounted. */
   ops?: OpsDeps;
   /** More module routes mounted under /api/v1 (search, inbox). */
@@ -57,7 +60,7 @@ const CSP = [
 export function createApp(deps: AppDeps): Express {
   const app = express();
   app.disable("x-powered-by");
-  app.set("trust proxy", "loopback");
+  app.set("trust proxy", deps.trustProxy ?? "loopback");
   app.use(requestId, securityHeaders);
 
   const api = express.Router();

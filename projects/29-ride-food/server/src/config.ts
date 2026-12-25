@@ -9,6 +9,8 @@ export interface Config {
   port: number;
   databaseUrl: string | null;
   staticDir: string | undefined;
+  /** TRUST_PROXY: Express trust proxy value (default "loopback"); see AppDeps.trustProxy. */
+  trustProxy: string;
   timings: WorkflowTimings;
   /** Order and trip workflows. */
   tickMs: number;
@@ -81,6 +83,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     port: num(env, "PORT", 4290, 1, 65535),
     databaseUrl: env.DATABASE_URL && env.DATABASE_URL.length > 0 ? env.DATABASE_URL : null,
     staticDir: env.STATIC_DIR && env.STATIC_DIR.length > 0 ? env.STATIC_DIR : undefined,
+    trustProxy: env.TRUST_PROXY && env.TRUST_PROXY.length > 0 ? env.TRUST_PROXY : "loopback",
     timings: {
       kitchenTimeoutMs: num(env, "KITCHEN_TIMEOUT_MS", DEFAULT_TIMINGS.kitchenTimeoutMs, 1000, 3_600_000),
     },

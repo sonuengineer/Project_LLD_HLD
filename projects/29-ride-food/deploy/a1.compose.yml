@@ -1,0 +1,177 @@
+# Mirvo on portfolio-a1 (Oracle A1, ARM64), next to NeoCBS. PLAN.md section 4.1: every container has a memory and CPU
+# limit, Mirvo's total stays under 3 GB; nothing is published except the api on 127.0.0.1 for the host's Caddy, which
+# also serves the three built web apps from /srv/mirvo/www. 09-payments runs with its MOCK provider only.
+# Prometheus and Jaeger are cut (PLAN S4-7).
+#
+#   cd /srv/apps/mirvo/projects/29-ride-food/deploy
+#   docker compose -f a1.compose.yml --env-file a1.env build
+#   docker compose -f a1.compose.yml --env-file a1.env up -d --wait
+#   (first deploy only) docker compose -f a1.compose.yml --env-file a1.env run --rm migrate node server/dist/cli/seed.js
+#
+# a1.env (never in git; made by deploy-a1.sh with openssl rand): MIRVO_DB_PASSWORD, PAY_DB_PASSWORD, PAY_ADMIN_TOKEN,
+# OPS_TOKEN, CHAOS_TOKEN, QUOTE_SECRET, POSTGRES_PASSWORD.
+name: mirvo
+
+x-mirvo-image: &mirvo-image
+  image: mirvo:a1
+  build: {context: ../../.., dockerfile: projects/29-ride-food/Dockerfile}
+  restart: unless-stopped
+  logging: &logging {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+
+x-mirvo-env: &mirvo-env
+  DATABASE_URL: postgres://mirvo:${MIRVO_DB_PASSWORD:?}@postgres:5432/mirvo
+  REDIS_URL: redis://redis:6379
+  ROLES: api
+  PAYMENTS_URL: http://chaos-proxy:4299
+  PAYMENTS_ADMIN_TOKEN: ${PAY_ADMIN_TOKEN:?}
+  CHAOS_URL: http://chaos-proxy:4299
+  CHAOS_TOKEN: ${CHAOS_TOKEN:?}
+  OPS_TOKEN: ${OPS_TOKEN:?}
+  QUOTE_SECRET: ${QUOTE_SECRET:?}
+
+x-pay-env: &pay-env
+  PAY_DATABASE_URL: postgresql+asyncpg://pay:${PAY_DB_PASSWORD:?}@postgres:5432/payments
+  PAY_PROVIDER_URL: http://payments-provider:8000
+  PAY_PROVIDER_API_KEY: mock_provider_key
+  PAY_PROVIDER_WEBHOOK_SECRET: whsec_mock_provider
+  PAY_ADMIN_TOKEN: ${PAY_ADMIN_TOKEN:?}
+
+x-pay-image: &pay-image
+  image: p09-payments:a1
+  build: {context: ../../.., dockerfile: projects/09-payments/Dockerfile}
+  restart: unless-stopped
+  logging: *logging
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    logging: *logging
+    command: ["postgres", "-c", "shared_buffers=96MB", "-c", "max_connections=40", "-c", "work_mem=2MB"]
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      MIRVO_DB_PASSWORD: ${MIRVO_DB_PASSWORD:?}
+      PAY_DB_PASSWORD: ${PAY_DB_PASSWORD:?}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./a1-postgres-init.sh:/docker-entrypoint-initdb.d/10-mirvo.sh:ro
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U postgres"], interval: 5s, retries: 30}
+    mem_limit: 320m
+    cpus: 0.75
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    logging: *logging
+    command: ["redis-server", "--maxmemory", "112mb", "--maxmemory-policy", "volatile-lru", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes: [redisdata:/data]
+    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 5s, retries: 30}
+    mem_limit: 160m
+    cpus: 0.25
+
+  # ---- 09-payments (mock provider only) ----
+  payments-migrate:
+    <<: *pay-image
+    restart: "no"
+    environment: *pay-env
+    command: ["alembic", "upgrade", "head"]
+    depends_on: {postgres: {condition: service_healthy}}
+    mem_limit: 160m
+
+  payments-provider:
+    <<: *pay-image
+    command: ["uvicorn", "mockprovider.app:app_from_env", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    environment:
+      PROVIDER_DATABASE_URL: postgresql+asyncpg://pay:${PAY_DB_PASSWORD:?}@postgres:5432/payments
+      PROVIDER_API_KEY: mock_provider_key
+      PROVIDER_WEBHOOK_URL: http://payments-api:8000/webhooks/provider
+      PROVIDER_WEBHOOK_SECRET: whsec_mock_provider
+    depends_on: {payments-migrate: {condition: service_completed_successfully}}
+    mem_limit: 96m
+    cpus: 0.1
+
+  payments-api:
+    <<: *pay-image
+    environment: *pay-env
+    depends_on: {payments-migrate: {condition: service_completed_successfully}, payments-provider: {condition: service_started}}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/docs', timeout=2)"]
+      interval: 5s
+      retries: 30
+    mem_limit: 160m
+    cpus: 0.25
+
+  payments-worker:
+    <<: *pay-image
+    environment: *pay-env
+    command: ["python", "-m", "payments.worker"]
+    depends_on: {payments-migrate: {condition: service_completed_successfully}}
+    mem_limit: 128m
+    cpus: 0.1
+
+  # ---- Mirvo ----
+  chaos-proxy:
+    <<: *mirvo-image
+    command: ["node", "--max-old-space-size=48", "server/dist/main-chaos-proxy.js"]
+    environment:
+      CHAOS_TARGET: http://payments-api:8000
+      CHAOS_PORT: "4299"
+      CHAOS_HOST: 0.0.0.0
+      CHAOS_TOKEN: ${CHAOS_TOKEN:?}
+    depends_on: {payments-api: {condition: service_healthy}}
+    mem_limit: 64m
+    cpus: 0.1
+
+  migrate:
+    <<: *mirvo-image
+    restart: "no"
+    command: ["node", "server/dist/cli/migrate.js"]
+    environment:
+      DATABASE_URL: postgres://mirvo:${MIRVO_DB_PASSWORD:?}@postgres:5432/mirvo
+    depends_on: {postgres: {condition: service_healthy}}
+    mem_limit: 192m
+
+  api:
+    <<: *mirvo-image
+    command: ["node", "--max-old-space-size=192", "server/dist/main-api.js"]
+    environment:
+      <<: *mirvo-env
+      HOST: 0.0.0.0
+      PORT: "4290"
+      # Caddy reaches the published port from the Docker bridge, so its X-Forwarded-For is trusted from private ranges;
+      # the port is bound to 127.0.0.1, so nothing else can reach it.
+      TRUST_PROXY: loopback, uniquelocal
+    ports: ["127.0.0.1:4290:4290"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+      chaos-proxy: {condition: service_started}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4290/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      retries: 12
+    mem_limit: 256m
+    cpus: 0.75
+
+  worker:
+    <<: *mirvo-image
+    command: ["node", "--max-old-space-size=144", "server/dist/main-worker.js"]
+    environment: *mirvo-env
+    depends_on: {api: {condition: service_healthy}}
+    mem_limit: 192m
+    cpus: 0.5
+
+  simulator:
+    <<: *mirvo-image
+    command: ["node", "--max-old-space-size=112", "server/dist/main-simulator.js"]
+    environment:
+      SIM_API_URL: http://api:4290
+      REDIS_URL: redis://redis:6379
+      SIM_RATE: ${SIM_RATE:-0.25}
+    depends_on: {api: {condition: service_healthy}}
+    mem_limit: 160m
+    cpus: 0.25
+
+volumes:
+  pgdata:
+  redisdata:

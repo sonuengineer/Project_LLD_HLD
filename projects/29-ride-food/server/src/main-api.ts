@@ -13,7 +13,7 @@ import { WorkerRole } from "./worker.js";
 
 const { config, system, s3, sim, close } = await boot("mirvo-api");
 
-const app = createApp({ ...system, ...s3.appDeps, staticDir: config.staticDir });
+const app = createApp({ ...system, ...s3.appDeps, staticDir: config.staticDir, trustProxy: config.trustProxy });
 const server = app.listen(config.port, config.host, () => {
   system.log({
     level: "info",

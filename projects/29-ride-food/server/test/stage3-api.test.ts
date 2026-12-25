@@ -225,4 +225,21 @@ describe("rate limits", () => {
     expect((await h.req("GET", "/orders", { token: eater.token })).status).toBe(200);
     for (let i = 0; i < 10; i++) expect((await h.req("GET", "/health")).status).toBe(200);
   });
+
+  it("anonymous buckets follow X-Forwarded-For only from a trusted proxy (TRUST_PROXY)", async () => {
+    const limits = { readCapacity: 50, readPerSec: 1, writeCapacity: 1, writePerSec: 1 };
+    const start = async (trustProxy?: string) => {
+      const sys = memorySystem({ clock: new ManualClock(T0), payments: new FakePayments(), log: () => undefined, seed: 9 });
+      const h = await startHttp(sys, { ...stage3(sys, { rateLimits: limits }).appDeps, trustProxy });
+      open.push(h);
+      return (ip: string) => h.req("POST", "/guests", { body: { role: "eater" }, headers: { "X-Forwarded-For": ip } });
+    };
+    // the test client is 127.0.0.1: trusted by default, so two clients behind the proxy get one bucket each
+    const trusted = await start();
+    expect([(await trusted("203.0.113.1")).status, (await trusted("203.0.113.2")).status]).toEqual([201, 201]);
+    expect((await trusted("203.0.113.1")).status).toBe(429);
+    // a proxy we do not trust: the header is ignored and everyone shares the connection's bucket
+    const untrusted = await start("10.9.9.9");
+    expect([(await untrusted("203.0.113.1")).status, (await untrusted("203.0.113.2")).status]).toEqual([201, 429]);
+  });
 });
