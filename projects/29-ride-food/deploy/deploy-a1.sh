@@ -46,6 +46,6 @@ step "7. Caddy"
 
 step "8. after"
 "${SSH[@]}" 'free -m | sed -n 2p; docker ps --filter name=neocbs --format "{{.Names}} {{.Status}}"; docker stats --no-stream --format "{{.Name}} {{.MemUsage}} {{.CPUPerc}}" | grep mirvo'
-for h in mirvo-food mirvo-ride mirvo-ops; do
+for h in food.mirvo-demo ride.mirvo-demo ops.mirvo-demo; do
   printf '%s ' "$h"; curl -s -o /dev/null -m 20 -w '%{http_code} ' "https://$h.duckdns.org/"; curl -s -m 20 "https://$h.duckdns.org/api/v1/health"; echo
 done
