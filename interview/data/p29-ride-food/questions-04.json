@@ -1,0 +1,1022 @@
+[
+ {
+  "id": "MIRVO-064",
+  "project_slug": "p29-ride-food",
+  "category": "Failure Scenarios",
+  "difficulty": "Advanced",
+  "question": "Capture keeps failing after delivery. What does the saga do, and how does an operator fix it?",
+  "answer_hinglish": "Food already deliver ho chuka hai, toh yeh cancellation nahi, reconciliation item hai (PLAN 3.4). Demo card \"capture fails\" (tok_capture_fails) yahi dikhata hai.\n\n1. Order DELIVERED + payment AUTHORISED -> pendingPaymentAction = capture. settle('capture') key mirvo-capture-<orderId>-r<round>.\n2. Provider ka jawab teen tarah ka: CAPTURED (done), UNKNOWN (timeout etc. -> same key, backoff -- provider replay karega), REFUSED (definite no, kuch nahi badla).\n3. REFUSED par attempts + 1, round + 1 (nayi key safe hai kyunki provider ne bola \"nahi hua\"), backoff. SAGA_RETRY.maxDefiniteFailures = 4 -- chauthi refusal par attention(): payment ATTENTION, saga ATTENTION, aur ek saga.attention event DLQ mein park (stream mirvo:order:<city>, group food_order-saga) with payload { sagaId, round, step }. Order view \"needs attention\" dikhata hai. Provider \"not_found\" bole (payment hi nahi jaanta) toh retries ke bina turant ATTENTION.\n4. Operator Mirvo Ops Queues page par DLQ entry dekhta hai, cause theek karta hai, Replay dabata hai -> POST /ops/dlq/:id/replay. DLQ replay event ko original stream par same event id ke saath dobara daalta hai; worker ka handler roundOf(payload) padh ke runner.resume(ownerId, round) call karta hai.\n5. resume sirf tab chalta hai jab saga abhi bhi ATTENTION mein hai AUR parked round match karta hai -- naye round ke saath ek baar. Doosra replay ya purani parking ka stale replay kuch nahi karta (mutant SG4 isi ke liye; pehle survive kiya, test \"a stale replay (the event of an EARLIER parking) does not resume a saga parked again at a later round\" se close).\n\nTest: \"capture refused 4 times: new round each time, then ATTENTION + one DLQ entry; replay resumes and captures once\".",
+  "why_needed": "Paisa capture na ho toh business ka nuksaan hai, aur blind infinite retries provider ko hammer karte hain. Kahin na kahin insaan ko decide karna hai.",
+  "real_world_analogy": "Cheque baar baar bounce ho raha hai: chaar baar ke baad accountant file 'problem' tray (DLQ) mein daalta hai; manager customer se baat karke ek baar dobara jama karta hai.",
+  "how_it_works": "ATTENTION saga ko sweep skip karta hai (run() return karta hai). resume() attempts 0 aur round + 1 set karke run(ownerId, ignoreBackoff=true).",
+  "in_this_project": "server/src/modules/payments/saga.ts::PaymentSagaRunner (settle, attention, resume), core saga.ts::SAGA_RETRY, server/src/worker.ts (roundOf, saga.attention handler), server/src/platform/dlq.ts::DeadLetters; README demo card tok_capture_fails; tests saga.test.ts.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/payments/saga.ts::PaymentSagaRunner",
+   "projects/29-ride-food/packages/core/src/saga.ts::SAGA_RETRY",
+   "projects/29-ride-food/server/src/worker.ts",
+   "projects/29-ride-food/server/src/platform/dlq.ts::DeadLetters",
+   "projects/29-ride-food/server/test/saga.test.ts"
+  ],
+  "code_example": "// real, server/src/modules/payments/saga.ts resume (trimmed)\nasync resume(ownerId: string, round: number): Promise<boolean> {\n  const saga = await this.deps.sagas.get(`${this.owner.kind}:${ownerId}`);\n  if (!saga || saga.state !== \"ATTENTION\" || saga.round !== round) return false;\n  if (saga.step === \"done\") return false;\n  const resumed = await this.save(saga, { state: sagaStateFor(saga.step), attempts: 0, round: saga.round + 1, nextRunAt: null, lastError: null });\n  if (!resumed) return false;\n  await this.run(ownerId, true);\n  return true;\n}",
+  "code_language": "typescript",
+  "advantages": [
+   "Bounded retries",
+   "Ek hi jagah (DLQ) operator dekhta hai",
+   "Replay exactly once"
+  ],
+  "disadvantages": [
+   "Manual step chahiye",
+   "4 refusals ka number tuned nahi"
+  ],
+  "common_mistakes": [
+   "Infinite retry",
+   "Refusal ke baad same key (provider same 'no' replay karega)",
+   "Replay jo har click par resume kare"
+  ],
+  "follow_up_questions": [
+   "Why is a new key safe after a definite refusal but not after an unknown outcome?",
+   "What stops two operators replaying at once?",
+   "What should the operator check before replaying?"
+  ],
+  "concepts": [
+   "DLQ",
+   "manual intervention",
+   "retry rounds"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Auto-retry forever vs human-in-the-loop: Mirvo 4 definite refusals ke baad insaan ko deta hai -- provider ko spam nahi, par ops load. Unknown outcomes kabhi ATTENTION nahi jaate sirf count se (woh lookup se resolve).",
+   "failure_scenarios": "Replay ke dauraan provider phir refuse: naya round, phir 4 tak, phir ATTENTION + nayi DLQ entry (round alag). Do replays: conditional markReplayed + round check.",
+   "alternatives": "Automatic retry schedule over days, dunning flow, write-off after N days.",
+   "scale_10x_100x": "Scale par DLQ entries ko kind se group karna aur bulk replay (rounds ke saath safe).",
+   "production_improvements": "ATTENTION count alert, DLQ age SLO, aur replay ke pehle reason dikhana (last_error already DLQ record mein)."
+  }
+ },
+ {
+  "id": "MIRVO-065",
+  "project_slug": "p29-ride-food",
+  "category": "Failure Scenarios",
+  "difficulty": "Beginner",
+  "question": "The outbox relay crashes right after a commit. Is the event lost?",
+  "answer_hinglish": "Nahi. Yahi outbox ka poora point hai.\n\nScenario: food service ne order ACCEPTED likha, aur usi transaction mein outbox row (order.accepted event) insert hui. Commit ho gaya. Ab relay (worker process ka hissa) mar jaata hai -- chahe XADD se pehle, ya XADD ke baad aur published_at mark karne se pehle.\n\n- XADD se pehle mara: row abhi bhi published_at IS NULL. Worker restart (ya doosra worker) agle pass mein usse uthata hai aur bhejta hai. Event thoda late, lost nahi.\n- XADD ke baad, mark se pehle mara: relay ki transaction commit nahi hui, toh row unpublished hi hai (lock bhi chhoot gaya). Agla pass dobara XADD karta hai -- stream mein duplicate entry. Consumers inbox (group, event_id) se dekhte hain ki yeh event pehle process hua, ack karke skip.\n\nDual write mein (commit, phir publish) yahi crash event hamesha ke liye kho deta -- payment saga ko kabhi pata nahi chalta ki order place hua.\n\nTest: reliability.test.ts randomized crashes inject karta hai (\"crash before publish\", \"crash after publish\", \"crash after handling, before ack\") aur prove karta hai: koi event lost nahi, har event handled aur recorded once. test:int yahi Postgres + Redis par repeat karta hai.",
+  "why_needed": "Process crash commit ke turant baad kabhi bhi ho sakta hai; event lose hona = order atka hua.",
+  "real_world_analogy": "Register mein entry ho gayi par peon parcel le jaane se pehle chala gaya -- agla peon register dekh ke le jaayega. Do baar le gaya toh receiver dekh lega ki yeh parcel pehle aa chuka.",
+  "how_it_works": "Relay ek transaction: lock rows -> XADD -> mark -> commit. Crash = rollback = rows unpublished.",
+  "in_this_project": "server/src/platform/outbox.ts::OutboxRelay, RelayFaults (beforePublish, afterPublish); server/test/reliability.test.ts; server/test-int/reliability.int.test.ts; PLAN 3.4 'Outbox relay dies after commit'.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/platform/outbox.ts::OutboxRelay",
+   "projects/29-ride-food/server/src/platform/outbox.ts::RelayFaults",
+   "projects/29-ride-food/server/test/reliability.test.ts",
+   "projects/29-ride-food/server/test-int/reliability.int.test.ts"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "No lost events",
+   "Self-healing on restart",
+   "Proven with injected crashes"
+  ],
+  "disadvantages": [
+   "Duplicates aate hain",
+   "Recovery latency = restart time"
+  ],
+  "common_mistakes": [
+   "Event ko commit ke baad alag se publish karna",
+   "Duplicates ko consumer mein handle na karna"
+  ],
+  "follow_up_questions": [
+   "How do consumers recognise the duplicate?",
+   "What if the relay never comes back?",
+   "How do you see a relay backlog in ops?"
+  ],
+  "concepts": [
+   "outbox",
+   "crash recovery",
+   "at-least-once"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-066",
+  "project_slug": "p29-ride-food",
+  "category": "Failure Scenarios",
+  "difficulty": "Senior/System Design",
+  "question": "Redis restarts without persistence and loses all streams and consumer groups. What breaks and how does Mirvo recover?",
+  "answer_hinglish": "Redis Mirvo mein streams, cache L2, rate-limit buckets, bus pub/sub, drill state, simulator control, heartbeats sab rakhta hai. Plan mein AOF everysec hai, par yeh scenario (S4-12) worst case hai: Redis bina data ke wapas.\n\nPehle (bug): har consumer XREADGROUP par NOGROUP error paata aur har poll fail karta -- restart tak sab consumers dead. Design karte waqt pakda gaya (Redis-restart drill soch rahe the).\n\nAb: StreamConsumer.pass() NOGROUP pakadta hai -> regroups++ -> warn log \"consumer group missing (Redis lost its data?)\" -> init() se groups id 0 par re-create -> agla poll normal. Integration test \"consumer recovery after its stream and group vanished\".\n\nData ka kya?\n- Unpublished outbox events: Postgres mein hain, relay unhe naye streams mein bhejta hai. Safe.\n- Jo published the par consume nahi hue: Redis ke saath gaye. Recovery: POST /ops/outbox/republish ek time window (max 24 h) ke rows ko published_at = NULL karta hai, relay dobara bhejta hai, aur inbox duplicates (jo pehle process ho chuke) drop karta hai. Isliye published rows 7 din rakhi jaati hain aur inbox 14 din.\n- Cache L2: khaali, store se reload (stampede single-flight se bounded).\n- Rate limits: buckets reset (thoda generous).\n- Drill state: running drill key gayi -- fault apni jagah TTL se revert hota hai.\nTruth Postgres hai; Redis sab kuch rebuildable state hai. Yeh drill console mein nahi hai (drills Postgres/Redis ko nahi chhoote, section 7.2); S4-21 split run mein haath se Redis restart karke dekha -- saare consumers resume.",
+  "why_needed": "'Redis sirf cache hai' kehna aasaan hai; yahan Redis queues bhi hai, toh uska data loss ek real failure mode hai jiska recovery path chahiye.",
+  "real_world_analogy": "Office ka whiteboard (Redis) kisi ne mita diya: tasks ki asli list register (Postgres) mein hai -- board dobara likh lo, aur jo kaam ho chuke the unpar 'done' stamp (inbox) dekh ke skip karo.",
+  "how_it_works": "NOGROUP message string match; re-create at id 0 taaki group creation ke baad add hue entries miss na hon (\"a group created after entries were added starts at the beginning\").",
+  "in_this_project": "server/src/platform/consumer.ts::StreamConsumer (pass, regroups), server/src/platform/outbox.ts::PgOutboxStore (republish), server/src/worker.ts::RETENTION, server/test-int/redis.int.test.ts, server/test-int/stage4.int.test.ts; PLAN S4-12, S4-21.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/platform/consumer.ts::StreamConsumer",
+   "projects/29-ride-food/server/src/platform/outbox.ts::PgOutboxStore",
+   "projects/29-ride-food/server/src/worker.ts::RETENTION",
+   "projects/29-ride-food/server/test-int/redis.int.test.ts",
+   "projects/29-ride-food/server/test-int/stage4.int.test.ts"
+  ],
+  "code_example": "// real, server/src/platform/consumer.ts\nprivate async pass(): Promise<PollResult> {\n  try {\n    return await this.passOnce();\n  } catch (e) {\n    if (!String((e as Error).message).includes(\"NOGROUP\")) throw e;\n    this.regroups++;\n    this.deps.log({ level: \"warn\", msg: \"consumer group missing (Redis lost its data?): re-creating\", group: this.group });\n    await this.init();\n    return { processed: 0, skipped: 0, failed: 0, dead: 0 };\n  }\n}",
+  "code_language": "typescript",
+  "advantages": [
+   "Consumers self-heal",
+   "Postgres truth se republish",
+   "Inbox duplicates safe banata hai"
+  ],
+  "disadvantages": [
+   "Republish manual (operator window choose karta hai)",
+   "Consumed-nahi-hue events ka exact window pata karna mushkil"
+  ],
+  "common_mistakes": [
+   "Redis ko source of truth banana",
+   "Published outbox rows turant delete karna",
+   "NOGROUP par crash loop"
+  ],
+  "follow_up_questions": [
+   "How would you pick the republish window?",
+   "What else in Redis is lost and does it matter?",
+   "Would AOF always prevent this?"
+  ],
+  "concepts": [
+   "Redis persistence",
+   "disaster recovery",
+   "replay"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Redis ko rebuildable rakhna (truth Postgres mein) is failure ko survivable banata hai. Cost: outbox retention storage aur manual republish step. Kafka jaise durable log mein yeh problem kam, par RAM aur ops cost zyada.",
+   "failure_scenarios": "AOF everysec: last ~1 s kho sakta. No persistence: sab. Republish window chhota chuna: kuch events miss -- consumer groups ke last processed ids ya inbox se gap estimate. Bahut bada window: sirf duplicates (cheap).",
+   "alternatives": "Redis AOF always/replica, Kafka/NATS JetStream durable logs, consumers jo apna offset Postgres mein rakhein.",
+   "scale_10x_100x": "10x par republish window bada aur duplicates mehenge -- per-consumer checkpoint (last event seq) Postgres mein. 100x par durable log (Kafka) with replication.",
+   "production_improvements": "Automatic republish since last consumer checkpoint, Redis replica + AOF, aur alert on regroups > 0."
+  }
+ },
+ {
+  "id": "MIRVO-067",
+  "project_slug": "p29-ride-food",
+  "category": "Failure Scenarios",
+  "difficulty": "Intermediate",
+  "question": "A courier's phone goes silent after picking up the food. What does Mirvo do, and why not re-dispatch?",
+  "answer_hinglish": "S3-25 / S4-5 rule. Detection: courier ka presence TTL (15 s) khatam, dispatcher ka sweepPresence dekhta hai worker ASSIGNED hai -> lost map mein daalta hai aur food ka JobOwner.onWorkerLost(job, workerId) call karta hai.\n\nFood module:\n- Order PICKED_UP hai (khana courier ke paas): order par FLAG attentionSince = now (migration 010 column, state nahi badalta), outbox event order.attention, aur critical alert COURIER_LOST_AFTER_PICKUP (platform.alerts, ek open per order). Ops Activity page par order ATTENTION badge ke saath.\n- Pickup se pehle (courier kitchen ja raha tha): sirf warning COURIER_LOST, order flag nahi.\n- Ride mein driver lost: DRIVER_LOST warning.\nRider/eater ko job topic par presence false jaata hai.\n\nRe-dispatch kyun nahi? Khana courier ke haath mein hai. Naya courier bhejne se kuch nahi hoga -- kitchen ko dobara banana padega, payment ka sawaal, aur pehla courier 30 s baad wapas aa sakta hai (tunnel). Yeh human decision hai: ops courier se contact kare, eater ko refund de (ops refund endpoint), ya wait kare. PLAN isse \"honest limit, documented\" kehta hai.\n\nRecovery: courier ka ping wapas aaya -> checkReturns -> onWorkerBack -> flag clear, alert resolve. Ya deliver kar diya -> flag clear, alert resolve (test \"delivering while flagged clears the flag and resolves the alert\"). Courier-drop drill simulator se ek courier silence karke yahi dikhata hai; recovery rule: drill ke dauraan raise hue saare COURIER_LOST_AFTER_PICKUP alerts resolved.",
+  "why_needed": "Har failure automatic fix nahi hota; system ka kaam hai sahi insaan ko sahi waqt batana aur galat automation na karna.",
+  "real_world_analogy": "Dabbawala dabba le ke gaayab -- doosra dabbawala bhejne se dabba nahi aayega. Supervisor ko batao, woh phone karega.",
+  "how_it_works": "lost map (memory) -> owner hooks -> FoodService flag + alert sink. Alert raise idempotent (one open per kind + subject).",
+  "in_this_project": "server/src/modules/dispatch/dispatcher.ts::Dispatcher (sweepPresence, checkReturns), food/service.ts::FoodService (attention), platform/alerts.ts::AlertSink, migrations/010_ops.sql, test stage4.test.ts \"courier lost after pickup (S3-25)\".",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/dispatch/dispatcher.ts::Dispatcher",
+   "projects/29-ride-food/server/src/modules/food/service.ts::FoodService",
+   "projects/29-ride-food/server/src/platform/alerts.ts::AlertSink",
+   "projects/29-ride-food/migrations/010_ops.sql",
+   "projects/29-ride-food/server/test/stage4.test.ts"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Galat automation nahi",
+   "Ops ko critical alert turant",
+   "Auto-clear when courier returns"
+  ],
+  "disadvantages": [
+   "Manual handling",
+   "Lost set memory mein -- api restart par flag delivery/ops resolve tak"
+  ],
+  "common_mistakes": [
+   "Silent courier ka order auto-reassign",
+   "Har drop par alert spam (dedupe zaroori)"
+  ],
+  "follow_up_questions": [
+   "What would you automate after N minutes of silence?",
+   "How does the eater see this?",
+   "Why is the attention flag not cleared on api restart?"
+  ],
+  "concepts": [
+   "human in the loop",
+   "alerting",
+   "presence loss"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-068",
+  "project_slug": "p29-ride-food",
+  "category": "Failure Scenarios",
+  "difficulty": "Beginner",
+  "question": "What happens if the kitchen never answers an order?",
+  "answer_hinglish": "Order AUTHORISED hai (paisa hold), kitchen board par dikh raha hai, par koi accept ya reject nahi karta. Stage 1 mein koi automatic kitchen nahi tha, aur hold card par hamesha nahi reh sakta (S1-5).\n\nRule: OrderWorkflow tick har order dekhta hai -- state AUTHORISED aur now - updatedAt >= kitchenTimeoutMs (DEFAULT_TIMINGS 90 s) -> applyOrderEvent(AUTHORISED, KITCHEN_TIMEOUT, \"system\") -> REJECTED, closeReason KITCHEN_TIMEOUT. Transition version check ke saath (expectedVersion), toh agar kitchen ne usi second accept kiya toh ek hi jeetega.\n\nPhir saga: pendingPaymentAction(REJECTED, AUTHORISED) = void -> hold release (key mirvo-void-<id>-r1). Eater ko notification aur order screen par apology state (\"try another restaurant\"). Kitchen ke inbox mein bhi.\n\nActor \"system\" hai -- transition table mein KITCHEN_TIMEOUT ka actor system hai, KITCHEN_REJECT ka kitchen. Isliye kitchen account timeout fire nahi kar sakta aur system reject nahi kar sakta (WRONG_ACTOR). Mutant C5 (rejected order keeps the hold -- void sirf CANCELLED par) caught. Stage 4 simulator ke kitchens accept karte hain, toh demo mein yeh rarely hota hai, par kisi visitor ka kitchen tab khula chhod dena yahi trigger karta hai.",
+  "why_needed": "Bina timeout ke customer ka paisa aur order dono latke rehte; har wait ka ek deadline hona chahiye.",
+  "real_world_analogy": "Restaurant mein order diya aur 90 second mein waiter confirm nahi karta -- aap order cancel karke paisa wapas le lete ho.",
+  "how_it_works": "Workflow tick timer WORKFLOW_TICK_MS se. Store transition: WHERE id AND version = expected AND state = from.",
+  "in_this_project": "server/src/modules/food/workflow.ts::OrderWorkflow, DEFAULT_TIMINGS; packages/core/src/order-state.ts::ORDER_TRANSITIONS (KITCHEN_TIMEOUT actor system); PLAN S1-5; scripts/mutate.mjs C5; server/test/workflow.test.ts.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/food/workflow.ts::OrderWorkflow",
+   "projects/29-ride-food/server/src/modules/food/workflow.ts::DEFAULT_TIMINGS",
+   "projects/29-ride-food/packages/core/src/order-state.ts::ORDER_TRANSITIONS",
+   "projects/29-ride-food/server/test/workflow.test.ts"
+  ],
+  "code_example": "// real, server/src/modules/food/workflow.ts (trimmed)\nif (cur.state === \"AUTHORISED\" && now - cur.updatedAt >= this.timings.kitchenTimeoutMs) {\n  const t = applyOrderEvent(cur.state, \"KITCHEN_TIMEOUT\", \"system\");\n  ... await this.store.transition({ id: cur.id, expectedVersion: cur.version, from: cur.state, to: t.to,\n        actor: \"system\", at: now, patch: { closeReason: \"KITCHEN_TIMEOUT\" } })\n}",
+  "code_language": "typescript",
+  "advantages": [
+   "Hold kabhi latka nahi",
+   "Race-safe with kitchen accept",
+   "Clear reason code"
+  ],
+  "disadvantages": [
+   "90 s fixed; slow kitchens ke liye tight ho sakta hai",
+   "Tick-based: up to one tick late"
+  ],
+  "common_mistakes": [
+   "Timeout ko setTimeout per order (restart par lost)",
+   "Timeout ke baad void bhool jaana"
+  ],
+  "follow_up_questions": [
+   "Why does the timeout use updatedAt and not placedAt?",
+   "What if the kitchen accepts at second 90?",
+   "Should the restaurant be closed after repeated timeouts?"
+  ],
+  "concepts": [
+   "timeouts",
+   "compensation",
+   "state machine"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-069",
+  "project_slug": "p29-ride-food",
+  "category": "Failure Scenarios",
+  "difficulty": "Beginner",
+  "question": "What happens when no driver or no courier is found?",
+  "answer_hinglish": "Ride aur delivery ke rules alag hain, kyunki unki situation alag hai.\n\nRide (S2-7): job radius 2 km se shuru, har khaali round x1.5, max 8 km. rideGiveUpMs = 60 s mein koi accept nahi -> dispatcher failJob (conditional) -> rides owner onNoWorkers -> trip SEARCHING -> NO_DRIVERS (GIVE_UP, actor system). Saga: pendingTripPaymentAction(NO_DRIVERS, AUTHORISED) = void -> hold release. Rider ko \"no cars right now, try again\" with surge hint. 60 s isliye ki rider khada wait kar raha hai -- lamba search bura UX.\n\nDelivery (S2-6, S3-21): delivery ka koi chhota give-up nahi, kyunki khana ban raha hai aur kitchen ka kaam ho chuka. Job notBefore = readyBy - 5 min se search karta hai. Couriers ko permanent exclude nahi karta (sirf cooldown), warna kam couriers wale shift mein order strand ho jaata. Ready time ke 10 min baad tak courier nahi -> eater ko \"courier delayed\" (deliveryDelayedAfterReadyMs). 30 min baad (deliveryGiveUpAfterReadyMs) -> COURIER_GIVE_UP (system) -> CANCELLED, close reason NO_COURIER, hold void. Stage 2 mein delivery hamesha search karti thi; stage 3 ne yeh limit jodi kyunki hold card par indefinitely nahi reh sakta.\n\nDono mein payment compensation (void) automatic hai aur invariant tests check karte hain: NO_DRIVERS ka payment NONE ya VOIDED, CANCELLED order ka NONE ya VOIDED.",
+  "why_needed": "Supply hamesha nahi hoti; system ko clear limit chahiye jiske baad user ko sach bataye aur paisa chhode.",
+  "real_world_analogy": "Auto stand par 1 minute koi auto nahi -- aap bus le lete ho (ride). Par tiffin ban chuka hai toh delivery boy ka thoda zyada wait karte ho, phir bhi aadhe ghante baad cancel.",
+  "how_it_works": "DISPATCH constants core mein; dispatcher matchOne give-up check; food workflow delayed/give-up check.",
+  "in_this_project": "packages/core/src/dispatch-state.ts::DISPATCH (rideGiveUpMs, deliveryDelayedAfterReadyMs, deliveryGiveUpAfterReadyMs), server/src/modules/dispatch/dispatcher.ts::Dispatcher, food/workflow.ts::OrderWorkflow, core trip-state.ts::requiredTripPaymentOutcome.",
+  "implementation_files": [
+   "projects/29-ride-food/packages/core/src/dispatch-state.ts::DISPATCH",
+   "projects/29-ride-food/server/src/modules/dispatch/dispatcher.ts::Dispatcher",
+   "projects/29-ride-food/server/src/modules/food/workflow.ts::OrderWorkflow",
+   "projects/29-ride-food/packages/core/src/trip-state.ts::requiredTripPaymentOutcome"
+  ],
+  "code_example": "// real, packages/core/src/dispatch-state.ts (trimmed)\nrideGiveUpMs: 60_000,\nstartRadiusM: 2_000, radiusGrowth: 1.5, maxRadiusM: 8_000,\ndeliveryGiveUpAfterReadyMs: 30 * 60_000,\ndeliveryDelayedAfterReadyMs: 10 * 60_000,",
+  "code_language": "typescript",
+  "advantages": [
+   "Clear deadlines",
+   "Automatic void",
+   "Product-appropriate limits"
+  ],
+  "disadvantages": [
+   "Fixed numbers, demand ke hisaab se adapt nahi",
+   "Delivery cancel par kitchen ka khana waste"
+  ],
+  "common_mistakes": [
+   "Search forever",
+   "Give up par hold chhod dena bhool jaana"
+  ],
+  "follow_up_questions": [
+   "Why does a ride exclude decliners but a delivery does not?",
+   "How would you use surge to avoid NO_DRIVERS?",
+   "What should the kitchen be told when a delivery gives up?"
+  ],
+  "concepts": [
+   "give-up rules",
+   "compensation",
+   "supply shortage"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-070",
+  "project_slug": "p29-ride-food",
+  "category": "Failure Scenarios",
+  "difficulty": "Advanced",
+  "question": "The worker-kill drill: how is the worker killed without Docker socket access, and what proves it recovered?",
+  "answer_hinglish": "Drill catalogue ka \"worker kill\" (S4-11). Rule: drills Docker socket, Postgres ya Redis ko nahi chhoote (PLAN 7.2) -- toh process ko apne aap marna hota hai.\n\nDo modes:\n- In-process worker (memory mode / ROLES=all): api apna worker role bina drain kiye stop karta hai, aur ek supervisor 5 s baad naye consumer name ke saath fresh worker start karta hai. Naya naam important hai: purane consumer ki pending entries ab \"kisi mare hue consumer ki\" hain, aur XAUTOCLAIM unhe claimIdleMs (30 s) ke baad reclaim karta hai -- bilkul crashed process jaisa.\n- Split mode: api Redis flag set karta hai (mirvo:drill:kill-worker = now, PX 30 s). Worker har 2 s heartbeat par flag padhta hai; flag uske apne start time se naya ho toh process.exit(1). Docker / process manager restart karta hai. Shutdown mein bhi 10 s ka hard exit timer.\n\nRecovery kaise measure (S4-10)? DrillRunner har 2 s snapshot leta hai. Worker-kill ka rule: ek worker jo drill start ke BAAD start hua (workerStartedAt >= run.startedAt, process heartbeats se) AUR stream lag 0, pending 0, outbox waiting 0. Sab true -> \"recovered\" with timeline; deadline par nahi -> \"not recovered\". Recovery path real hai: XAUTOCLAIM reclaim, inbox dedupe (jo entries pehle process ho chuki thin), saga sweep (due sagas).\n\nS4-20 lesson: split mode mein fake provider worker ki memory mein holds rakhta hai; worker mara = holds bhool gaya = captures ATTENTION (\"amount outside the hold\"). Isliye split mode mein real 09 use karo.",
+  "why_needed": "Resilience code jo kabhi exercise nahi hua, untested hai. Worker kill sabse common real failure (OOM, deploy) ko reproduce karta hai.",
+  "real_world_analogy": "Fire drill mein building jalaate nahi -- alarm bajta hai, log bahar nikalte hain, aur supervisor ginta hai sab bahar aaye ya nahi. Yahan worker 'khud' bahar nikalta hai aur supervisor ginta hai backlog khaali hua ya nahi.",
+  "how_it_works": "KILL_WORKER_KEY boot.ts mein; main-worker.ts flag check aur exit(1); drills.ts recovered() rule per kind.",
+  "in_this_project": "server/src/boot.ts::KILL_WORKER_KEY, server/src/main-worker.ts, server/src/modules/ops/drills.ts::DrillRunner, server/src/platform/metrics.ts::RedisProcessRegistry (heartbeats), server/test/stage4.test.ts (every drill on a manual clock).",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/boot.ts::KILL_WORKER_KEY",
+   "projects/29-ride-food/server/src/main-worker.ts",
+   "projects/29-ride-food/server/src/modules/ops/drills.ts::DrillRunner",
+   "projects/29-ride-food/server/src/platform/metrics.ts::RedisProcessRegistry",
+   "projects/29-ride-food/server/test/stage4.test.ts"
+  ],
+  "code_example": "// real, server/src/modules/ops/drills.ts recovered() (trimmed)\nif (run.kind === \"worker-kill\") return s.workerStartedAt !== null && s.workerStartedAt >= run.startedAt\n  && s.streamLag === 0 && s.streamPending === 0 && s.outboxWaiting === 0;",
+  "code_language": "typescript",
+  "advantages": [
+   "No Docker socket (safe on a shared box)",
+   "Real recovery path",
+   "Recovery measured, not assumed"
+  ],
+  "disadvantages": [
+   "Split mode supervisor par depend (Docker restart policy)",
+   "In-process mode ka 'kill' real OS crash nahi"
+  ],
+  "common_mistakes": [
+   "Drill ke liye Docker socket mount karna",
+   "Recovery ko 'process up' se measure karna instead of backlog drained"
+  ],
+  "follow_up_questions": [
+   "Why must the restarted worker use a new consumer name?",
+   "What if the supervisor never restarts the worker?",
+   "How long can recovery take, and why?"
+  ],
+  "concepts": [
+   "chaos engineering",
+   "process crash",
+   "XAUTOCLAIM"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Self-exit via flag: koi privileged access nahi, par worker ko cooperate karna padta (agar worker hung hai toh flag nahi padhega -- tab 10 s hard exit timer bhi nahi chalega). Real kill -9 zyada realistic par Docker socket chahiye.",
+   "failure_scenarios": "Worker restart loop (crash on start): drill not recovered at deadline, ops dekhta hai. Pending entries 5 se zyada deliveries: DLQ. Fake provider memory loss: ATTENTION (S4-20).",
+   "alternatives": "kill -9 via sidecar, Chaos Mesh / Litmus (Kubernetes), systemd restart tests.",
+   "scale_10x_100x": "Multiple workers par ek ko kill karna -- baaki uska kaam reclaim karein; partition-aware.",
+   "production_improvements": "Restart count aur time-to-drain metrics, aur hung-worker detection (heartbeat stale) with external kill."
+  }
+ },
+ {
+  "id": "MIRVO-071",
+  "project_slug": "p29-ride-food",
+  "category": "Failure Scenarios",
+  "difficulty": "Beginner",
+  "question": "The kitchen changes a price while the eater has the item in the cart. What happens at checkout?",
+  "answer_hinglish": "Mirvo ka rule: cart device par sirf ids rakhta hai (item, options, quantity), prices nahi (S1-12). Cart aur checkout screen par jo price dikhta hai woh POST /carts/price se aata hai -- server current menu se priced. Place order par client expectedTotal bhejta hai -- \"maine yeh total dekha tha\".\n\nServer order transaction mein cart ko CURRENT menu se dobara price karta hai (priceCart), client ke prices ignore. Agar cart.total !== expectedTotal: 409 PRICE_CHANGED, details mein naya priced cart. App naya total dikhata hai aur user se dobara \"Place order\" tap karwata hai. Kabhi bhi silent different charge nahi (PLAN 3.4 food failure row 1). Item sold out ho gaya: 409 ITEM_UNAVAILABLE with item ids, cart page unhe mark karta hai.\n\nIdempotency ke saath kaise? 409 ek non-2xx hai, toh idempotency key release hoti hai (S1-10), aur naya total = naya body = nayi key (S1-11). Cache ka role: menu browse cache se dikhta hai, par checkout kabhi cache se price nahi hota.\n\nReal example (UI-13): e2e slow-bank spec flaky hua kyunki busy-time fee (courier surge) pricing aur placing ke beech badal gaya -- pehle specs ne same server par orders place kiye the. Trace mein 409 PRICE_CHANGED. Fix test helper mein: page naya total dikhaye toh ek baar dobara tap, jaise user karta -- koi assertion nahi badla.",
+  "why_needed": "Price aur availability live badalte hain; customer ko wahi charge hona chahiye jo usne dekha, ya clearly naya price dikhana chahiye.",
+  "real_world_analogy": "Dukaan par bill banate waqt rate badal gaya -- dukaandar bolta hai \"rate badal gaya, ab itna hua, lena hai?\" -- chupke se zyada nahi kaat-ta.",
+  "how_it_works": "priceCart options aur quantities ke saath minor units mein; CartError reasons (UNKNOWN_ITEM, ITEM_UNAVAILABLE, option rules) conflict codes mein map.",
+  "in_this_project": "server/src/modules/food/service.ts::FoodService (PRICE_CHANGED), packages/core/src/cart.ts::priceCart, apps/food-web/src/lib/cart.ts, e2e/support.ts (placeFromCheckout, UI-13), tests stage3-api.test.ts (stale cache cannot price an order).",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/food/service.ts::FoodService",
+   "projects/29-ride-food/packages/core/src/cart.ts::priceCart",
+   "projects/29-ride-food/apps/food-web/src/lib/cart.ts",
+   "projects/29-ride-food/e2e/support.ts"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "No silent price change",
+   "Server-side truth",
+   "Retry-safe with idempotency"
+  ],
+  "disadvantages": [
+   "Ek extra tap jab price badle",
+   "Busy fee volatility checkout friction laati hai"
+  ],
+  "common_mistakes": [
+   "Client ka price trust karna",
+   "Price badalne par silently naya total charge"
+  ],
+  "follow_up_questions": [
+   "Why send expectedTotal instead of the full priced cart?",
+   "Why does a 409 release the idempotency key?",
+   "How would you lock a price for a few minutes like the ride quote?"
+  ],
+  "concepts": [
+   "server-side pricing",
+   "optimistic check",
+   "409 conflict"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-072",
+  "project_slug": "p29-ride-food",
+  "category": "Debugging & Troubleshooting",
+  "difficulty": "Intermediate",
+  "question": "During the redesign the map was grey on every screen. How was it debugged and fixed?",
+  "answer_hinglish": "Symptom: stages 2-4 mein map screens par grey box -- markers ki text list aur SVG fallback kaam kar rahe the, par MapLibre GL map kabhi render nahi hua. Tests green the kyunki jsdom mein WebGL nahi, toh tests hamesha SVG renderer dekhte the.\n\nInvestigation (UI-5): real browser mein devtools -- map container ki computed height 0 thi. Do causes nikle:\n1. MapLibre ka apna CSS container ko position/size deta hai; humari layout mein box ki height 0 ho rahi thi, toh canvas 0 px.\n2. Style mein ek invalid zoom expression tha, aur uska error swallow ho raha tha (catch bina log), toh map load fail chupchaap.\n\nFix: container ko explicit height, aur style ko validate karne wala test -- packages/ui/test/map-style.test.tsx \"is a valid MapLibre style\" (MapLibre ke style spec validator se). Ab invalid style CI mein fail hota hai.\n\nPhir do follow-ups: UI-7 -- jab GL map sach mein render hone laga toh axe ne aria-prohibited-attr pakda (MapLibre ka \"Map marker\" label); markers decorative (aria-hidden) kiye, map region ki text list rakhi. Aur slow start par blank canvas SVG map ko cover kar raha tha -- GL map ab pehle full frame tak invisible. Lesson: swallowed errors aur environment-specific rendering (jsdom vs browser) bugs chhupaate hain; screenshot review aur e2e in real Chromium ne pakda.",
+  "why_needed": "Jo bug tests mein nahi dikhta (environment difference) woh production mein dikhta hai; debugging method batana interview mein value hai.",
+  "real_world_analogy": "TV par picture nahi, par awaaz aa rahi -- cable sahi, toh screen settings (height 0) aur ek chhupi hui error light (swallowed error) check karo.",
+  "how_it_works": "hasWebGL() renderer choose karta hai; GL path real browser mein hi chalta hai. Style object mapStyle() se banta hai.",
+  "in_this_project": "packages/ui/src/components/CityMap.tsx, packages/ui/test/map-style.test.tsx, e2e/ride-a11y.spec.ts; PLAN UI-5, UI-7.",
+  "implementation_files": [
+   "projects/29-ride-food/packages/ui/src/components/CityMap.tsx",
+   "projects/29-ride-food/packages/ui/test/map-style.test.tsx",
+   "projects/29-ride-food/e2e/ride-a11y.spec.ts",
+   "projects/29-ride-food/PLAN.md"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Style validation test ab regression rokta hai",
+   "a11y fix bhi saath mila"
+  ],
+  "disadvantages": [
+   "jsdom tests GL path cover nahi karte (e2e par depend)"
+  ],
+  "common_mistakes": [
+   "catch {} bina log",
+   "Sirf jsdom tests par bharosa for visual components"
+  ],
+  "follow_up_questions": [
+   "How would you catch rendering bugs automatically?",
+   "Why were the unit tests green?",
+   "What does aria-hidden on markers lose, and how is it compensated?"
+  ],
+  "concepts": [
+   "debugging",
+   "swallowed errors",
+   "visual regression"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-073",
+  "project_slug": "p29-ride-food",
+  "category": "Debugging & Troubleshooting",
+  "difficulty": "Intermediate",
+  "question": "The drill cooldown test failed. What was wrong with the cooldown design?",
+  "answer_hinglish": "Context: drills ek waqt mein ek, aur ek global cooldown (default 60 s, DRILL_COOLDOWN_MS) taaki public demo par koi drills spam na kare.\n\nSymptom: cooldown test fail -- ek drill khatam hote hi doosra turant start ho gaya, jabki cooldown chahiye tha.\n\nCause (S4-10): cooldown pehle drill ke BEGIN par start hota tha (begin ke time cooldown key set). Drills 40-45 s ke hain aur cooldown 60 s -- toh drill khatam hone ke sirf 15-20 s baad cooldown khatam, aur recovery tracking ke saath drill ka \"end\" (recovered ya not recovered) aksar cooldown ke baad aata. Matlab cooldown practically meaningless tha.\n\nFix: cooldown drill ke END par start hota hai -- DrillStore.finish(run, cooldownMs) run ko history mein daalta hai aur tab cooldown key set karta hai (Redis: SET cooldown PX cooldownMs). BEGIN_LUA atomic hai: current key exist kare -> 'busy', cooldown key exist kare -> 'cooldown', warna SET current PX ttl -> 'ok'. API: 409 busy / unavailable, 429 cooling down with Retry-After.\n\nLesson: time windows ka anchor (start vs end) explicitly decide aur test karna; test ne galat assumption pakdi kyunki usne sequence chalaya, sirf ek drill nahi. Test manual clock ke saath \"every drill on a manual clock incl. busy / cooldown / deadline\".",
+  "why_needed": "Rate-limit jaise rules ka anchor galat ho toh rule kaagaz par hai, kaam nahi karta.",
+  "real_world_analogy": "Gym mein \"do sets ke beech 1 minute rest\" -- agar timer set shuru karte hi chalu karo aur set 50 second ka hai, toh rest sirf 10 second.",
+  "how_it_works": "MemoryDrillStore aur RedisDrillStore same semantics; cooldownUntil() Retry-After ke liye.",
+  "in_this_project": "server/src/modules/ops/drills.ts::RedisDrillStore, MemoryDrillStore, DrillStore (finish), server/test/stage4.test.ts; PLAN S4-10.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/ops/drills.ts::RedisDrillStore",
+   "projects/29-ride-food/server/src/modules/ops/drills.ts::MemoryDrillStore",
+   "projects/29-ride-food/server/src/modules/ops/drills.ts::DrillStore",
+   "projects/29-ride-food/server/test/stage4.test.ts"
+  ],
+  "code_example": "// real, server/src/modules/ops/drills.ts\nconst BEGIN_LUA = `\nif redis.call('EXISTS', KEYS[1]) == 1 then return 'busy' end\nif redis.call('EXISTS', KEYS[2]) == 1 then return 'cooldown' end\nredis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])\nreturn 'ok'`;",
+  "code_language": "lua",
+  "advantages": [
+   "Cooldown ab drills ko actually separate karta hai",
+   "Atomic begin",
+   "Retry-After for clients"
+  ],
+  "disadvantages": [
+   "End ka time recovery par depend -- lamba recovery = lamba gap"
+  ],
+  "common_mistakes": [
+   "Cooldown begin par anchor",
+   "Non-atomic check-then-set for 'one at a time'"
+  ],
+  "follow_up_questions": [
+   "Why is begin a Lua script and not two commands?",
+   "What happens to the cooldown if the api dies mid-drill?",
+   "Should the cooldown be per drill kind?"
+  ],
+  "concepts": [
+   "debugging",
+   "time windows",
+   "atomic Lua"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-074",
+  "project_slug": "p29-ride-food",
+  "category": "Debugging & Troubleshooting",
+  "difficulty": "Advanced",
+  "question": "A soak run marked payments-down 'not recovered' although every queue drained. What was the cause?",
+  "answer_hinglish": "Symptom: soak mein payments-down drill \"not recovered\", par queues, outbox, DLQ sab khaali the -- system theek dikh raha tha.\n\nInvestigation: drill ka recovery rule dekha -- payments drills ke liye: sagasRetrying === 0 AND paymentsPending === 0 AND breaker !== open, deadline (recoverWithinMs) tak. Snapshot timeline mein dikha ki kuch payments PENDING the deadline ke baad tak. Woh kaun? Orders/rides jo outage ke dauraan unknown authorisation ke saath cancel hue the.\n\nCause (S4-19): saga ka design hi aisa hai -- closed owner + provider NOT_FOUND ho toh saga unknownGraceMs (120 s) wait karta hai, phir payment NONE. Upar se retry backoff max 30 s tak jaata hai. Toh worst case recovery = grace + backoff. Drill ka deadline (pehle 90 s) saga ke apne grace window se chhota tha. System sahi tha, drill ka expectation galat.\n\nFix: PAYMENTS_RECOVER_MS = SAGA_RETRY.unknownGraceMs + 2 x SAGA_RETRY.maxMs = 180 s, drill catalogue mein. Unit test se reproduce kiya. Mutant DR5 (PAYMENTS_RECOVER_MS = unknownGraceMs / 2, \"payment drills give up before the saga's own grace window is over\") ab caught (--only se run, S4 notes).\n\nLesson: monitoring ka threshold system ke apne timeouts se derive karo, guess se nahi -- warna false alarms. Same principle SLO alerts par.",
+  "why_needed": "False 'not recovered' ops ka trust todta hai; aur debugging dikhati hai ki rule aur system ke timers ko jodna kitna important hai.",
+  "real_world_analogy": "Doctor ne bola \"dawai 3 din mein asar karegi\", aur aapne 2 din baad bola \"kaam nahi kiya\" -- galti dawai ki nahi, aapki expectation ki.",
+  "how_it_works": "DRILLS catalogue core ops.ts mein recoverWithinMs per kind; DrillRunner deadline = revert + recoverWithinMs.",
+  "in_this_project": "packages/core/src/ops.ts::DRILLS (PAYMENTS_RECOVER_MS), core saga.ts::SAGA_RETRY, server/src/modules/ops/drills.ts::DrillRunner (recovered), scripts/mutate.mjs DR5, scripts/soak.mjs; PLAN S4-19.",
+  "implementation_files": [
+   "projects/29-ride-food/packages/core/src/ops.ts::DRILLS",
+   "projects/29-ride-food/packages/core/src/saga.ts::SAGA_RETRY",
+   "projects/29-ride-food/server/src/modules/ops/drills.ts::DrillRunner",
+   "projects/29-ride-food/scripts/mutate.mjs",
+   "projects/29-ride-food/scripts/soak.mjs"
+  ],
+  "code_example": "// real, packages/core/src/ops.ts\nconst PAYMENTS_RECOVER_MS = SAGA_RETRY.unknownGraceMs + 2 * SAGA_RETRY.maxMs;",
+  "code_language": "typescript",
+  "advantages": [
+   "Threshold system timers se derived",
+   "Mutant se protected",
+   "Unit test reproduction"
+  ],
+  "disadvantages": [
+   "180 s recovery window demo mein lamba lagta hai"
+  ],
+  "common_mistakes": [
+   "Threshold ko 'feel' se set karna",
+   "False alarm par system ko 'fix' karna jo sahi tha"
+  ],
+  "follow_up_questions": [
+   "Could the grace window be shorter? What is the risk?",
+   "How do you debug a 'not recovered' drill from its timeline?",
+   "Where else should thresholds be derived from config?"
+  ],
+  "concepts": [
+   "debugging",
+   "derived thresholds",
+   "false alarms"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Grace window chhota karo toh drill jaldi recover, par provider ke slow record ko galat NONE maanne ka risk. Mirvo ne correctness choose ki aur drill ko adjust kiya.",
+   "failure_scenarios": "Agar deadline phir bhi miss: timeline mein last snapshot batata hai kaunsa condition false -- sagasRetrying, pending, ya breaker.",
+   "alternatives": "Per-order recovery tracking instead of aggregate counts; drill recovery = 'all orders placed during drill settled'.",
+   "scale_10x_100x": "Scale par aggregate counts noisy (normal traffic bhi PENDING banata) -- drill-scoped tracking chahiye.",
+   "production_improvements": "Drill-tagged traffic (sirf drill window ke orders gino), aur recovery rule ka 'why not yet' explanation console mein."
+  }
+ },
+ {
+  "id": "MIRVO-075",
+  "project_slug": "p29-ride-food",
+  "category": "Debugging & Troubleshooting",
+  "difficulty": "Intermediate",
+  "question": "The Postgres order invariant test failed with 'courier decline ok: expected 0 to be greater than 0'. All invariants held. What happened?",
+  "answer_hinglish": "Randomized order invariant test random interleavings (place, accept, reject, cancel, ready, courier offers, decline, pickup, deliver, payment faults) chalata hai aur har step par invariants check karta hai: koi order do states mein nahi, totals priced snapshot ke barabar, har terminal order ka payment outcome consistent. Saath mein ek MUST_HAPPEN coverage check hai: run mein kuch interesting events kam se kam ek baar hone chahiye (jaise \"courier decline ok\") -- warna test pass ho sakta hai bina us path ko exercise kiye.\n\nSymptom (S3-26): stage 3 ke baad Postgres run fail -- invariants sab held, par coverage: courier decline ok = 0.\n\nCause: stage 3 ne payment faults jode (FakePayments lost request, lost reply, refuse, duplicate). Ab zyada orders PENDING / PAYMENT_FAILED par ruk rahe the, toh 150 steps mein kam orders courier offer stage tak pahunche, aur koi decline hua hi nahi. Test ka path coverage gira, correctness nahi.\n\nFix: steps per seed 150 se 220 -- coverage wapas. Coverage requirement drop NAHI kiya (aasaan raasta), run ko strong kiya. Cost: lagbhag 60 s per seed alone; full parallel run mein 82-120 s measured, isliye limit 240 s per seed (S4-23).\n\nLesson: randomized tests mein coverage assertions zaroori hain, aur jab woh fail hon toh pehle dekho path kyun nahi chala -- yeh system behaviour ka signal hai (payments faults ne funnel chhota kiya).",
+  "why_needed": "Randomized test jo interesting paths exercise na kare, false confidence deta hai; coverage check usse pakadta hai.",
+  "real_world_analogy": "Exam mein sawaal sahi solve hue (invariants), par syllabus ka ek chapter aaya hi nahi (coverage) -- result 'pass' par tayyari adhuri.",
+  "how_it_works": "MUST_HAPPEN counters har labelled branch par increment; end par expect(count).toBeGreaterThan(0).",
+  "in_this_project": "server/test/order-invariants.ts (shared model and checks), server/test/order-invariants.test.ts (memory), server/test-int/order-invariants.int.test.ts (Postgres); PLAN S3-26, S4-23.",
+  "implementation_files": [
+   "projects/29-ride-food/server/test/order-invariants.ts",
+   "projects/29-ride-food/server/test/order-invariants.test.ts",
+   "projects/29-ride-food/server/test-int/order-invariants.int.test.ts",
+   "projects/29-ride-food/PLAN.md"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Coverage drop visible",
+   "Strengthened instead of weakened",
+   "Same model memory and Postgres"
+  ],
+  "disadvantages": [
+   "Lamba runtime (minutes per seed on Postgres)"
+  ],
+  "common_mistakes": [
+   "Coverage check hata dena",
+   "Seeds ko tab tak badalna jab tak pass ho"
+  ],
+  "follow_up_questions": [
+   "What is a MUST_HAPPEN check and why is it needed?",
+   "How do you keep randomized tests reproducible?",
+   "Why did payment faults shrink the courier funnel?"
+  ],
+  "concepts": [
+   "randomized testing",
+   "coverage",
+   "invariants"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-076",
+  "project_slug": "p29-ride-food",
+  "category": "Debugging & Troubleshooting",
+  "difficulty": "Advanced",
+  "question": "In the split deployment, captures started ending in ATTENTION with 'amount outside the hold'. Why?",
+  "answer_hinglish": "Setup: ROLES=api + alag worker process, aur PAYMENTS_URL set nahi -- toh fake provider (FakePayments) use ho raha tha. Worker-kill drill ke baad captures ATTENTION mein jaane lage, error \"amount outside the hold\".\n\nInvestigation: capture saga worker mein chalta hai. Fake provider ka state (holds, captures, ledger) kahan hai? Process memory mein -- har process ka apna FakePayments. Authorise purane worker ne kiya tha, uski memory mein hold tha. Worker mara (drill), naya worker start hua -- uske fake provider ko us hold ka kuch pata nahi. Capture call: provider ke hisaab se koi hold nahi / amount hold ke bahar -> REFUSED / not_found -> saga rules ke hisaab se ATTENTION. Bug fake ka \"durability\" tha, saga ka nahi -- saga ne sahi kiya (unknown payment ko capture nahi, ATTENTION).\n\nCause (S4-20): fake provider ek process ka demo tool hai; split deployment mein woh ek \"real\" provider ki tarah behave nahi karta jo process restarts survive kare.\n\nFix: documented rule -- ROLES=api + separate worker ke saath real 09 use karo (PAYMENTS_URL). README ke stage 3 setup mein yahi hai. Fake memory-mode one-process demo ke liye.\n\nLesson: test doubles ke apne assumptions hote hain (yahan: single process lifetime). Jab topology badle, double ko re-validate karo. Aur saga ka strict behaviour (guess nahi karna) ne yahan ek environment bug ko clearly surface kiya instead of galat capture.",
+  "why_needed": "Fakes aur real dependencies ke beech ka farak production-like setups mein hi dikhta hai; isse samajhna debugging maturity hai.",
+  "real_world_analogy": "Aapne apni diary mein likha ki dost ko Rs 500 udhaar diye; diary kho gayi aur nayi diary se hisaab maango -- dost bolega \"kaunse 500?\".",
+  "how_it_works": "FakePayments ka ledger ProviderViolation record karta hai (double capture etc.); per-process Map stores.",
+  "in_this_project": "server/src/modules/payments/fake.ts::FakePayments, payments/saga.ts::PaymentSagaRunner (settle -> attention on not_found), server/src/boot.ts (provider selection), README stage 3 setup; PLAN S4-20, S4-21.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/payments/fake.ts::FakePayments",
+   "projects/29-ride-food/server/src/modules/payments/saga.ts::PaymentSagaRunner",
+   "projects/29-ride-food/server/src/boot.ts::boot",
+   "projects/29-ride-food/README.md",
+   "projects/29-ride-food/PLAN.md"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Saga ne galat capture nahi kiya",
+   "Clear documented rule"
+  ],
+  "disadvantages": [
+   "Fake provider split mode mein unusable"
+  ],
+  "common_mistakes": [
+   "Fake ko production-like setups mein use karna",
+   "ATTENTION ko saga bug samajh ke rules dheele karna"
+  ],
+  "follow_up_questions": [
+   "How would you make the fake provider durable?",
+   "Why did the saga choose ATTENTION instead of retrying?",
+   "What other in-process state breaks in a split deployment?"
+  ],
+  "concepts": [
+   "test doubles",
+   "process state",
+   "debugging"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Fake ko Redis/Postgres-backed banaya ja sakta tha, par phir woh 'mini 09' ban jaata -- real 09 already hai. Documented rule simplest.",
+   "failure_scenarios": "Doosre in-process states jo split mein toot-te: fleet presence aur odometer (api mein -- restart par quoted distance), surge state (1.0x reset, safe), dispatcher lost map.",
+   "alternatives": "Durable fake, contract tests against real provider in CI, provider sandbox.",
+   "scale_10x_100x": "Scale par har in-process state ek liability -- audit list banana ki kya restart survive nahi karta.",
+   "production_improvements": "Startup check: split mode + fake provider = refuse to start (fail fast instead of docs)."
+  }
+ },
+ {
+  "id": "MIRVO-077",
+  "project_slug": "p29-ride-food",
+  "category": "Debugging & Troubleshooting",
+  "difficulty": "Intermediate",
+  "question": "Running the split deployment, the ride counter stood still while orders kept growing. What was the bug?",
+  "answer_hinglish": "Symptom (S4-18): simulator ka SIM_RATE badhaya, orders badhte rahe, par rides lagbhag 3 per minute par atke -- SIM_RATE 0.3 se upar kuch farak nahi.\n\nInvestigation: planner pure aur seeded hai, toh arrival rate sahi nikal raha tha (Poisson gaps). Par arrival ke baad simulator ek free rider pool se rider uthata hai -- per city 12 riders. Pool khaali toh ride skip. Dekha ki riders \"busy\" kitni der rehte hain: flat 4 minutes, trip kitni bhi chhoti ho (demo trips 60-90 s ki hain).\n\nMath: 12 riders / 4 min = max 3 rides per minute per city. Rate knob us cap ke upar kuch nahi kar sakta tha. Orders ka pool alag tha aur yeh bug wahan nahi tha.\n\nFix: simulated rider trip complete hone par free hota hai (busyUntil = now + 5 s after completion), flat 4 min nahi. Ek ride jo ACTIVE_TRIP se refuse ho (pichli trip abhi chal rahi) uska wait hota hai, error nahi gina jaata. Mutant SM2 (\"a rider stays busy after the trip: the pool size caps the rides whatever the rate knob says\") ab caught (--only se run).\n\nLesson: load generator khud ek system hai jiske apne bottlenecks hain. Agar throughput knob ke saath scale nahi karta, toh pehle generator ke andar ke fixed pools/timeouts dekho (Little's law: concurrency = rate x duration).",
+  "why_needed": "Load generator ka bug system ke bare mein galat conclusion deta hai (\"rides scale nahi karti\").",
+  "real_world_analogy": "Taxi stand par sirf 12 log line mein hain aur har koi 4 minute tak dobara line mein nahi aa sakta -- aap jitni bhi taxis bhejo, 3 per minute se zyada sawari nahi.",
+  "how_it_works": "Little's law: L = lambda x W. 12 = lambda x 4 min -> lambda = 3/min.",
+  "in_this_project": "server/src/simulator/simulator.ts::Simulator (rider pool, busyUntil), server/src/simulator/planner.ts::SimPlanner, scripts/mutate.mjs SM2; PLAN S4-2, S4-18.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/simulator/simulator.ts::Simulator",
+   "projects/29-ride-food/server/src/simulator/planner.ts::SimPlanner",
+   "projects/29-ride-food/scripts/mutate.mjs",
+   "projects/29-ride-food/PLAN.md"
+  ],
+  "code_example": "// real, scripts/mutate.mjs (mutant SM2 find snippet, from simulator.ts)\n    rider.busyUntil = this.now() + 5_000;\n  }\n\n  private runCancels",
+  "code_language": "typescript",
+  "advantages": [
+   "Rate knob ab rides par bhi kaam karta hai",
+   "Mutant se regression protected"
+  ],
+  "disadvantages": [
+   "Pool sizes ab bhi caps hain (12 per city) -- bahut high rates par"
+  ],
+  "common_mistakes": [
+   "Generator ke caps ko system ki capacity samajhna",
+   "Fixed busy durations"
+  ],
+  "follow_up_questions": [
+   "What is Little's law and how did it explain the cap?",
+   "How would you validate a load generator?",
+   "Why is ACTIVE_TRIP not counted as a simulator error?"
+  ],
+  "concepts": [
+   "load generation",
+   "Little's law",
+   "debugging"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-078",
+  "project_slug": "p29-ride-food",
+  "category": "Debugging & Troubleshooting",
+  "difficulty": "Beginner",
+  "question": "Some UI tests failed randomly, only in the full parallel run. How were those flakes handled without weakening tests?",
+  "answer_hinglish": "Teen real flakes, teeno ka method same: measure, cause samjho, test ki wait limit ya cleanup theek karo, assertion kabhi nahi.\n\n1. findBy timeouts (S4-23): screens sign-in ke baad alone 0.26 s mein aate the, par full parallel run mein 0.8-1.7 s, jabki Testing Library ka default asyncUtilTimeout 1 s. Har run mein 1-2 random tests fail. Fix: test-setup/ui.ts mein asyncUtilTimeout 5 s. findBy match hote hi return karta hai, toh fast machine par koi slowdown nahi. Isi tarah Postgres order invariants ko 240 s per seed (82-120 s measured, 120 s limit hit).\n2. Radix toast timer (UI-6): Radix toast unmount par apna close timer clear nahi karta; woh jsdom band hone ke baad fire hua aur run fail. Fix: test-setup/ui.ts file khatam hone par pending timers clear karta hai.\n3. e2e PRICE_CHANGED (UI-13): slow-bank spec mein busy-time fee pricing aur placing ke beech badal gaya kyunki pehle specs ne same server par orders place kiye the (trace mein 409). Fix: helper page ka naya total dekh ke ek baar dobara tap karta hai -- jaise user.\n\nREADME note: busy PC par lazy map screen wali file ka pehla test 1 s wait miss kar sakta hai (\"lands offline\" in courier / driver) -- re-run. Yeh honest documented flake hai.\n\nRule: flake ko retry-until-green se nahi chhupana; numbers ke saath limit set karo, aur app ya assertion ko mat badlo.",
+  "why_needed": "Flaky tests team ka trust khatam karte hain; unhe theek karne ka disciplined tareeka interview mein maturity dikhata hai.",
+  "real_world_analogy": "Cricket mein umpire ka decision galat lag raha -- replay (measurement) dekho, rule mat badlo; agar camera slow tha (timeout), camera theek karo.",
+  "how_it_works": "asyncUtilTimeout global config; afterAll cleanup in setup file; e2e helper retry exactly once on a specific API code.",
+  "in_this_project": "test-setup/ui.ts, e2e/support.ts (placeFromCheckout), README tests table note; PLAN S4-23, UI-6, UI-13.",
+  "implementation_files": [
+   "projects/29-ride-food/test-setup/ui.ts",
+   "projects/29-ride-food/e2e/support.ts",
+   "projects/29-ride-food/README.md",
+   "projects/29-ride-food/PLAN.md"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Flakes fixed at cause",
+   "Assertions unchanged",
+   "Numbers behind every limit"
+  ],
+  "disadvantages": [
+   "Bade timeouts real hangs ko der se pakadte hain"
+  ],
+  "common_mistakes": [
+   "Global retries in test runner",
+   "Assertion dheela karna",
+   "Flaky test skip karna"
+  ],
+  "follow_up_questions": [
+   "How do you tell a flaky test from a real race?",
+   "Why does a findBy timeout increase not slow down passing tests?",
+   "When is a retry in an e2e helper acceptable?"
+  ],
+  "concepts": [
+   "flaky tests",
+   "test hygiene",
+   "measurement"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-079",
+  "project_slug": "p29-ride-food",
+  "category": "Trade-offs & Design Decisions",
+  "difficulty": "Beginner",
+  "question": "Why Redis Streams instead of Kafka or NATS JetStream?",
+  "answer_hinglish": "PLAN section 4 ka seedha jawab: Redis pehle se chahiye tha -- cache L2, rate-limit buckets, pub/sub bus, drill state, presence/heartbeats. Ek chhota Redis process (plan mein 160 MB limit, maxmemory 112 MB) chhe roles cover karta hai, aur repo ke kits (ratelimit-kit, cache-kit) already ioredis se tested hain.\n\nStreams wahi deta hai jo Mirvo ko chahiye: consumer groups (har group ko har entry, group ke andar load sharing), pending entries list with delivery counts (crash recovery aur poison detection), XAUTOCLAIM (dead consumer ka kaam doosre ko), MAXLEN ~ retention (50,000 per stream). At-least-once + idempotent consumers ke liye yeh kaafi hai.\n\nKafka kyun nahi: JVM broker (aur ZooKeeper/KRaft), RAM 1 GB+ realistic, jabki poora Mirvo budget 3 GB hai aur box doosri live app ke saath shared (12 GB, 2 cores). Kafka ke fayde (bahut high throughput, long retention, replay by offset, partitions) is traffic par zaroori nahi. NATS JetStream: halka hai, par ek aur process aur ek aur technology jo Redis already karta hai.\n\nTrade-offs accepted: Redis Streams in-memory hain (AOF everysec se last ~1 s ka risk -- outbox truth hai, republish window); retention chhoti (MAXLEN); partitioning manual (per-city streams). Repo mein 05-mini-kafka aur 13-message-broker hain par live traffic ke liye battle-tested tool use kiya (section 8 rule). Interview line: \"Kafka at real scale -- stage 5 design discussion, not deployed\".",
+  "why_needed": "Har technology ek real problem solve kare; ek aur broker sirf naam ke liye cost hai.",
+  "real_world_analogy": "Ghar mein ek multi-purpose tool kit (Redis) jisme screwdriver bhi hai -- ek alag factory-grade drill machine (Kafka) tab kharido jab roz deewarein todni hon.",
+  "how_it_works": "RedisStreams adapter: XADD MAXLEN ~, XREADGROUP, XAUTOCLAIM, XPENDING, XACK.",
+  "in_this_project": "server/src/platform/streams.ts::RedisStreams, DEFAULT_STREAM_MAXLEN; PLAN section 4 tech choices table, 4.1 RAM budget.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/platform/streams.ts::RedisStreams",
+   "projects/29-ride-food/server/src/platform/streams.ts::DEFAULT_STREAM_MAXLEN",
+   "projects/29-ride-food/PLAN.md"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Ek process, kai roles",
+   "Consumer groups + PEL + XAUTOCLAIM built-in",
+   "Chhota RAM"
+  ],
+  "disadvantages": [
+   "Durability Kafka jaisi nahi",
+   "Long replay ke liye retention nahi"
+  ],
+  "common_mistakes": [
+   "Kafka resume ke liye",
+   "Redis Streams ko durable log maan lena bina outbox ke"
+  ],
+  "follow_up_questions": [
+   "At what point would you move to Kafka?",
+   "How do you handle Redis memory limits with streams?",
+   "What does Kafka give that Mirvo would actually use?"
+  ],
+  "concepts": [
+   "message broker choice",
+   "Redis Streams",
+   "trade-offs"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-080",
+  "project_slug": "p29-ride-food",
+  "category": "Trade-offs & Design Decisions",
+  "difficulty": "Beginner",
+  "question": "Why plain SQL with the pg driver instead of an ORM?",
+  "answer_hinglish": "PLAN section 4: \"No ORM: the interview value is in the SQL (conditional updates, partitions, SKIP LOCKED)\". Mirvo ke important guarantees SQL ke shape mein hain:\n\n- Conditional UPDATEs jo compare-and-set hain: UPDATE dispatch.jobs SET state = 'ASSIGNED' ... WHERE id = $1 AND state = 'OFFERING' AND offer_id = $2 -- rowCount 1 ya 0 hi decision hai.\n- FOR UPDATE SKIP LOCKED outbox relay mein.\n- Partial unique indexes (offers_one_open_per_job ... WHERE state = 'OFFERED').\n- Generated tsvector columns, GIN, pg_trgm similarity, advisory locks.\n- LISTEN / NOTIFY.\n- array_append aur ANY($1::uuid[]) jaise Postgres-specific bits.\n\nORM in sab ko ya toh raw SQL escape hatch mein daalta, ya chhupa deta (jaise save() jo version check bhool jaaye). Aur rowCount based logic ORM mein awkward hai.\n\nMigrations: numbered .sql files (001_platform ... 010_ops) aur ek tiny runner (runMigrations in db.ts) -- koi migration framework nahi. Schema review seedha SQL padh ke.\n\nTrade-offs: type mapping haath se (row interfaces aur toWorker/toJob functions), SQL strings mein typo runtime par pakda jaata (integration tests isliye zaroori -- 87 tests), aur memory adapters mein same logic dobara. Ek project jahan CRUD zyada aur concurrency kam ho, wahan ORM theek choice hota.",
+  "why_needed": "Concurrency guarantees jab SQL ki exact form par depend karein, toh abstraction unhe chhupa ke bugs laata hai.",
+  "real_world_analogy": "Gaadi automatic (ORM) chalana aasaan hai, par race track (concurrency) par manual gear (SQL) se exactly control milta hai.",
+  "how_it_works": "pg Pool + withTx helper (BEGIN / COMMIT / ROLLBACK). Har store method ek ya do parameterised queries.",
+  "in_this_project": "server/src/platform/db.ts::withTx, runMigrations, createPool; server/src/modules/dispatch/store-pg.ts; migrations/*.sql; PLAN section 4.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/platform/db.ts::withTx",
+   "projects/29-ride-food/server/src/platform/db.ts::runMigrations",
+   "projects/29-ride-food/server/src/modules/dispatch/store-pg.ts::PgDispatchStore",
+   "projects/29-ride-food/PLAN.md"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Full control over locking and conditions",
+   "SQL reviewable as is",
+   "No framework dependency"
+  ],
+  "disadvantages": [
+   "Manual row mapping",
+   "SQL errors runtime par",
+   "Boilerplate"
+  ],
+  "common_mistakes": [
+   "ORM ka save() use karke version check bhool jaana",
+   "String concatenation se SQL (injection) -- Mirvo parameterised $1..."
+  ],
+  "follow_up_questions": [
+   "When would an ORM be the better choice?",
+   "How do you keep SQL type-safe without an ORM?",
+   "How are migrations applied and ordered?"
+  ],
+  "concepts": [
+   "ORM vs SQL",
+   "migrations",
+   "trade-offs"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-081",
+  "project_slug": "p29-ride-food",
+  "category": "Trade-offs & Design Decisions",
+  "difficulty": "Senior/System Design",
+  "question": "Why were Prometheus, Jaeger and OpenTelemetry cut, and what replaced them?",
+  "answer_hinglish": "PLAN mein tha: prom-client + Prometheus (48 h), OpenTelemetry manual spans to Jaeger, traces screen in Mirvo Ops. S4-7 ne ise cut kiya -- PLAN 4.1 ki cut order items 1 (Jaeger) aur 4 (Prometheus) -- kyunki A1 par CPU limit hai (R1: sirf 2 cores, doosri live app ke saath). Product features kabhi cut nahi hote, observability extras pehle.\n\nReplacement (zero extra processes):\n- HttpStats: api har answer ko per-minute bucket mein ginta hai (last 60 min): total, errors (5xx), slow (> 500 ms), latency buckets.\n- Do SLOs core mein: availability 99.5% (non-5xx), latency 99% under 500 ms. errorBudget() se budget left aur burn rate; multi-window fast-burn rule (1 h AND 5 min dono burn > 14.4).\n- GET /ops/metrics Prometheus text format mein -- toh baad mein scraper bina code change jod sakte.\n- Process heartbeats: har process har 5 s Redis mein (TTL 15 s) RSS, heap, event-loop p99 lag, CPU, start counter -- Health page restarts aur lag dikhata hai.\n- traceparent (W3C) har HTTP aur stream message mein already travel karta hai (AsyncLocalStorage, S3-2); sirf viewer missing hai. Logs mein trace id.\n\nLimits: SLOs sirf api ke (worker ka HTTP nahi); history 60 min memory mein (restart = reset); per-endpoint breakdown nahi; koi long-term storage nahi.",
+  "why_needed": "Observability bhi resources khaati hai; chhote shared box par uski cost product ke against tolni padti hai.",
+  "real_world_analogy": "Chhoti dukaan mein CCTV control room nahi, par cashier har ghante ka hisaab ek register mein likhta hai aur alarm tab bajta hai jab ghante aur paanch minute dono mein gadbad ho.",
+  "how_it_works": "HttpStats middleware -> MinuteBucket[] -> sloReports(buckets, now). prometheusText metrics ko exposition format mein render karta hai.",
+  "in_this_project": "server/src/platform/metrics.ts::HttpStats, startHeartbeat, prometheusText, BEAT_TTL_MS; packages/core/src/ops.ts::SLOS, errorBudget, FAST_BURN, sloReports; server/src/platform/trace.ts::withTrace; apps/ops-web/src/screens/HealthScreen.tsx; PLAN S4-7.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/platform/metrics.ts::HttpStats",
+   "projects/29-ride-food/server/src/platform/metrics.ts::prometheusText",
+   "projects/29-ride-food/packages/core/src/ops.ts::sloReports",
+   "projects/29-ride-food/server/src/platform/trace.ts::withTrace",
+   "projects/29-ride-food/apps/ops-web/src/screens/HealthScreen.tsx"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Zero extra RAM/CPU",
+   "Scraper-ready endpoint",
+   "SLO math tested in core"
+  ],
+  "disadvantages": [
+   "No traces viewer",
+   "Memory-only, 60 min",
+   "API-only SLOs"
+  ],
+  "common_mistakes": [
+   "Observability ko product se pehle priority dena on a tiny box",
+   "High-cardinality labels (per user) jo Prometheus ko maar dein"
+  ],
+  "follow_up_questions": [
+   "What would you add first if you had 500 MB more RAM?",
+   "How would you trace a slow order across processes today?",
+   "Why is /ops/metrics already in Prometheus format?"
+  ],
+  "concepts": [
+   "observability",
+   "SLO",
+   "trade-offs"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "In-process metrics sasta par fragile (restart = reset) aur single-instance. Prometheus durability aur query power deta par ek process aur RAM. Decision box ke budget par based, reversible (scrape endpoint ready).",
+   "failure_scenarios": "Api restart: SLO history gone -- burn rate jhooth bol sakta hai pehle 5 min. Redis down: heartbeats missing, Health page processes ko stale dikhata hai. Worker issues SLO mein nahi dikhte (queue lag se dikhte hain).",
+   "alternatives": "Prometheus + Grafana, OpenTelemetry collector with tail sampling, hosted free tiers (external dependency), VictoriaMetrics (lighter).",
+   "scale_10x_100x": "10x: Prometheus add (scrape endpoint ready), per-endpoint SLOs. 100x: full tracing with sampling, log aggregation, per-city dashboards.",
+   "production_improvements": "Add a scraper when RAM allows, trace viewer from traceparent, worker SLOs (queue lag based)."
+  }
+ },
+ {
+  "id": "MIRVO-082",
+  "project_slug": "p29-ride-food",
+  "category": "Trade-offs & Design Decisions",
+  "difficulty": "Beginner",
+  "question": "Why does Mirvo Ops poll every 2 seconds instead of using an ops WebSocket?",
+  "answer_hinglish": "S4-13: Mirvo Ops console har 2 s poll karta hai (TanStack Query refetchInterval jaisa), aur tab hidden ho toh poll pause. Ops WebSocket nahi banaya.\n\nKyun:\n1. Ops data chhota hai -- overview (fleet markers, active orders/trips, KPIs, open alerts), queues, drills, health. Ek poll kuch KB.\n2. Operators bahut kam hain (ek do log), product users ki tarah hazaaron nahi. 2 s poll x 2 log = negligible load.\n3. Simple: ek aur WebSocket channel matlab auth, topics, reconnect, backpressure -- sab ops ke liye dobara. Poll mein HTTP ka normal auth (X-Ops-Token), rate limit (alag ops bucket), aur error handling free.\n4. Ops ko \"latest picture\" chahiye, har event nahi -- 2 s freshness drill timelines aur KPIs ke liye kaafi.\n\nProduct apps WebSocket kyun use karti hain? Wahan data high-frequency hai (car ki position har 200 ms flush) aur users bahut, toh polling wasteful.\n\nAuth: OPS_TOKEN sessionStorage mein (tab band = sign out), 401 par drop. Deep teal accent. Ops overview aur lists seedha stores se padhte hain (listRecentOrders / listRecentTrips, migration 010 indexes, KPIs 15 min aur lists 6 h windows) -- read model / CQRS stage 5 scope (S4-14).",
+  "why_needed": "Real-time ka matlab hamesha WebSocket nahi; frequency, audience size aur complexity dekh ke choose karo.",
+  "real_world_analogy": "Ghar ka security guard har 2 minute CCTV screen dekh leta hai -- har camera ke liye alag phone line (WebSocket) nahi lagwaate.",
+  "how_it_works": "Page visibility API se hidden tab par poll ruk jaata hai.",
+  "in_this_project": "apps/ops-web/src/lib/query.ts, apps/ops-web/src/lib/ops.ts, apps/ops-web/src/lib/token.ts, server/src/modules/ops/service.ts::OpsService (OPS_WINDOW_MS, OPS_LIST_MS); PLAN S4-13, S4-14.",
+  "implementation_files": [
+   "projects/29-ride-food/apps/ops-web/src/lib/query.ts",
+   "projects/29-ride-food/apps/ops-web/src/lib/token.ts",
+   "projects/29-ride-food/server/src/modules/ops/service.ts::OpsService",
+   "projects/29-ride-food/server/src/modules/ops/service.ts::OPS_WINDOW_MS"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Simple aur robust",
+   "Normal HTTP auth/limits",
+   "Pause when hidden"
+  ],
+  "disadvantages": [
+   "2 s latency",
+   "Har poll poora overview dobara (no deltas)"
+  ],
+  "common_mistakes": [
+   "Har screen ke liye WebSocket by default",
+   "Hidden tabs ka bhi poll karte rehna"
+  ],
+  "follow_up_questions": [
+   "When would you switch ops to push?",
+   "How expensive is one overview read?",
+   "Why read ops data straight from the stores?"
+  ],
+  "concepts": [
+   "polling vs push",
+   "simplicity",
+   "trade-offs"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-083",
+  "project_slug": "p29-ride-food",
+  "category": "Trade-offs & Design Decisions",
+  "difficulty": "Intermediate",
+  "question": "Why two fictional seeded cities with a local MapLibre style instead of OpenStreetMap or a maps API?",
+  "answer_hinglish": "PLAN 3.6 decision: do fictional cities (Harbourline, Kestrel Valley) ek seed se ek baar generate, data ki tarah committed: districts, road graph (nodes, edges with speeds aur one-ways, bridges over a river), landmarks, restaurant sites, gazetteer places -- ek khaali lat/lng area mein, taaki real geohash math lage. Map MapLibre GL JS se, city ke apne GeoJSON aur local style se -- koi tile server, API key ya external request nahi.\n\nKyun:\n1. Synthetic only: real streets \"kya yeh kisi ka ghar hai?\" wale sawaal laate; fictional cities mein privacy issue hi nahi.\n2. Zero external dependency aur cost: third-party map API = keys, quotas, billing, aur demo ka uptime unke haath mein.\n3. Deterministic tests: same seed = same city; A* vs Dijkstra, nearest-K vs brute force random graphs aur points par chal sakte hain. Test \"generated city road networks\" connectivity check karta hai (stronglyConnected -- one-way traps detect).\n4. Do cities = city partitioning real (streams, surge, dispatch per city).\n5. Licence clean: MapLibre BSD, data apna.\n\nRejected: real OSM extract + self-hosted PMTiles + routing engine (OSRM prepare/serve ke liye bahut RAM, aur real address questions -- open point); third-party map API.\n\nTrade-off: map real jaisa nahi dikhta (simple roads, river, parks), aur routing ka realism (traffic, turn costs) nahi. Interview mein yeh honestly bolna: ETA service real scale par OSRM/Valhalla type.",
+  "why_needed": "Demo ko 24x7 free aur safe chalana hai, aur tests deterministic chahiye -- dono real-map setups ke saath mushkil.",
+  "real_world_analogy": "Driving school ka practice ground: asli shehar nahi, par signals, one-ways aur pul sab hain -- seekhne aur test karne ke liye perfect, aur kisi ka ghar beech mein nahi.",
+  "how_it_works": "generateCityGeo(seed) road classes (arterials, streets), one-way edges, bridges; cityMap GeoJSON [lng, lat] order; snapToRoad nearest node.",
+  "in_this_project": "server/src/modules/geo/road-graph.ts::generateCityGeo, geo/cities.ts::CITIES, geo/service.ts::cityMap, packages/core/src/routing.ts::stronglyConnected, server/test/geo-pricing.test.ts \"generated city road networks\"; PLAN 3.6, S2-4, S2-15.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/geo/road-graph.ts::generateCityGeo",
+   "projects/29-ride-food/server/src/modules/geo/cities.ts::CITIES",
+   "projects/29-ride-food/server/src/modules/geo/service.ts::cityMap",
+   "projects/29-ride-food/packages/core/src/routing.ts::stronglyConnected",
+   "projects/29-ride-food/server/test/geo-pricing.test.ts"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "No keys, no costs, no privacy issues",
+   "Deterministic",
+   "Two cities = real partitioning"
+  ],
+  "disadvantages": [
+   "Unrealistic map and traffic",
+   "Real-world geo edge cases (dense cities) untested"
+  ],
+  "common_mistakes": [
+   "Demo mein real addresses use karna",
+   "Third-party API key client bundle mein"
+  ],
+  "follow_up_questions": [
+   "How would you move to real maps later?",
+   "What does stronglyConnected protect against?",
+   "Why place fictional cities in an empty lat/lng area?"
+  ],
+  "concepts": [
+   "synthetic data",
+   "maps",
+   "trade-offs"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-084",
+  "project_slug": "p29-ride-food",
+  "category": "Trade-offs & Design Decisions",
+  "difficulty": "Senior/System Design",
+  "question": "Why an own geohash grid instead of H3, a quadtree, or PostGIS?",
+  "answer_hinglish": "Mirvo ka geo index: apna geohash as an integer grid (S2-3), precision 6 cells, in-memory per city per worker kind, ring search with a proven stopping rule. Alternatives:\n\n- PostGIS (ST_DWithin + GiST index): powerful aur exact, par har location ping (har 2-3 s per moving worker) aur har dispatch tick DB query ban jaata. Positions high-rate, lossy, eventual data hain (consistency table: last-write-wins, old pings dropped) -- unhe DB mein likhna I/O waste. Plan DB mein sirf sampled breadcrumbs ka tha.\n- Quadtree / k-d tree: adaptive (dense area mein chhote nodes), nearest-K natural. Par moving points ke liye har update par rebalance/re-insert, aur implementation complex.\n- H3 (hexagons): equal-ish area cells, sab neighbours equidistant (hexagon ke 6), k-ring natural -- real ride-hailing mein popular. Par library dependency (native/WASM), aur cell edges ka issue wahi rehta hai; Mirvo ka randomized test approach same lagta.\n- Geohash: simple, string prefix = hierarchy, aur integer grid trick se neighbours/rings arithmetic. Weakness: cells rectangular aur latitude ke saath shrink (east-west), aur edge discontinuities -- coveredRadiusM aur ring search isi ko handle karte hain, aur brute-force equality test prove karta hai.\n\nDecision factors: zero dependency, interview value (khud likha aur explain kar sakte), proven correct, do chhoti cities ke liye performance koi issue nahi. Real scale par H3 + in-memory per-region index ya Redis GEO commands (GEOSEARCH) consider karta -- Redis GEO multi-instance dispatchers ke liye shared index bhi deta.",
+  "why_needed": "Spatial index ka choice update rate, query pattern aur operational cost par depend karta hai; 'best' nahi, 'fit' poocha jaata hai.",
+  "real_world_analogy": "Shehar ka naksha square grid (geohash) mein ya shahad ke chhatte (H3) jaise hexagons mein -- dono se ghar dhoondh sakte ho; hexagon mein padosi barabar door, grid ko khud banana aasaan.",
+  "how_it_works": "Integer grid: x = lng column, y = lat row; cellRing(center, r) Chebyshev ring; coveredRadiusM conservative bound.",
+  "in_this_project": "packages/core/src/geo.ts::geohashToCell, cellToGeohash, cellRing; geo-index.ts::GeoIndex; packages/core/test/geo.test.ts; PLAN section 2 'Geo indexing' row, S2-3.",
+  "implementation_files": [
+   "projects/29-ride-food/packages/core/src/geo.ts::geohashToCell",
+   "projects/29-ride-food/packages/core/src/geo.ts::cellRing",
+   "projects/29-ride-food/packages/core/src/geo-index.ts::GeoIndex",
+   "projects/29-ride-food/packages/core/test/geo.test.ts",
+   "projects/29-ride-food/PLAN.md"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "No dependency, fully understood",
+   "Proven equal to brute force",
+   "Fast in-memory updates"
+  ],
+  "disadvantages": [
+   "Rectangular distortion",
+   "Per-process (no shared index)",
+   "Not adaptive to density"
+  ],
+  "common_mistakes": [
+   "Location pings DB mein likhna",
+   "Geohash prefix ko proximity maan lena"
+  ],
+  "follow_up_questions": [
+   "How would H3 change the ring search?",
+   "When would Redis GEOSEARCH be better?",
+   "What breaks near the poles or the antimeridian?"
+  ],
+  "concepts": [
+   "spatial indexing",
+   "geohash vs H3",
+   "trade-offs"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Own implementation interview value aur control deta, par maintenance aur edge cases khud. H3 production-grade aur hexagonal uniformity deta. PostGIS exact par high-rate updates ke liye galat jagah.",
+   "failure_scenarios": "Cell boundary bug (classic): ring search + covered radius se solved. Antimeridian / poles: tests cover. Index stale (missed presence sweep): 15 s TTL.",
+   "alternatives": "H3 k-ring, S2 cells, quadtree, Redis GEO (geohash internally), PostGIS for analytics.",
+   "scale_10x_100x": "10x workers par bhi in-memory index fine (thousands). 100x / multi-instance: Redis GEO ya sharded per-region index services.",
+   "production_improvements": "Benchmark index ops (not measured), H3 for surge cells (equal area pricing), shared index for multiple dispatchers."
+  }
+ },
+ {
+  "id": "MIRVO-085",
+  "project_slug": "p29-ride-food",
+  "category": "Trade-offs & Design Decisions",
+  "difficulty": "Advanced",
+  "question": "Why is the dispatcher not driven by a stream of ride.requested events like the plan said?",
+  "answer_hinglish": "PLAN section 2 mein dispatch process \"per-city loop consumes ride.requested / delivery.requested\" tha, aur failure row \"dispatch process dies mid-offer -> XAUTOCLAIM\". Build karte waqt S3-24 decision: dispatcher stream se driven NAHI hai.\n\nKaise kaam karta hai: jobs aur offers DB rows hain with deadline columns (not_before, give_up_at, expires_at). Har dispatch tick (default 1 s): expired offers sweep, SEARCHING jobs list, match, reconcile. Job ko kisi ne event nahi diya -- owner (rides/food) jab authorise ke baad job create karta hai, row ban jaati hai, aur agla tick usse dekhta hai.\n\nKyun?\n1. Dispatcher ko fleet presence aur positions chahiye jo api process mein hain (S3-20). Stream consumer worker mein hota; dispatcher api mein hai.\n2. Stream ek extra hop jodta: event -> consumer -> job, bina safety badhaaye. Safety already conditional writes aur DB deadlines se hai. Crash mid-offer: offer ka expires_at DB mein hai, agla tick (ya restart) expire kar deta hai -- XAUTOCLAIM ki zaroorat hi nahi. \"Dispatch process dies mid-offer\" row deadline sweep se meet hota hai (stage 2 tests).\n3. Polling deterministic aur testable (manual clock ke saath tick()).\n\nCost: up to ek tick latency (1 s) per step; har tick DB queries chahe kaam na ho (listJobs, listExpiredOffers -- partial indexes jobs_active aur offers_open_deadline se sasti). Multi-city ownership (stage 5) ke liye lease + filter by city tick mein.",
+  "why_needed": "Plan ka design build ke time reality se takraaye toh change karna aur record karna (decisions log) senior behaviour hai.",
+  "real_world_analogy": "Kitchen mein har order ki ghanti (event) bajne ki jagah chef har minute order board (DB) dekhta hai -- ghanti miss ho jaaye toh bhi order board par hai.",
+  "how_it_works": "Deadline-column pattern: state + deadline in row; sweep WHERE deadline <= now with partial index. Restart-safe by construction.",
+  "in_this_project": "server/src/modules/dispatch/dispatcher.ts::Dispatcher, dispatch/store.ts::DispatchStore (listJobs, listExpiredOffers), migrations/004_dispatch.sql (jobs_active, offers_open_deadline); PLAN S3-24, S3-20.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/dispatch/dispatcher.ts::Dispatcher",
+   "projects/29-ride-food/server/src/modules/dispatch/store.ts::DispatchStore",
+   "projects/29-ride-food/migrations/004_dispatch.sql",
+   "projects/29-ride-food/PLAN.md"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Restart-safe without stream machinery",
+   "No extra hop",
+   "Simple to test"
+  ],
+  "disadvantages": [
+   "Tick latency",
+   "Constant polling queries"
+  ],
+  "common_mistakes": [
+   "Timers in memory for deadlines",
+   "Adding a queue 'because the plan said so'"
+  ],
+  "follow_up_questions": [
+   "When would a stream-driven dispatcher be better?",
+   "How do partial indexes keep the polling cheap?",
+   "How does a new job get noticed within a second?"
+  ],
+  "concepts": [
+   "polling vs events",
+   "deadline columns",
+   "design change"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Polling + deadlines: correctness simple, latency bounded by tick. Event-driven: lower latency, par crash recovery ke liye phir bhi deadline sweep chahiye -- toh dono ka cost.",
+   "failure_scenarios": "Tick slow (bahut jobs): latency badhti; tick re-entrancy guard overlap rokta hai. DB slow: tick slow, offers deadline ke baad expire.",
+   "alternatives": "Stream-driven with consumer group, DB queue (SKIP LOCKED jobs), timer wheel in memory + DB backstop.",
+   "scale_10x_100x": "10x: tick per city parallel; 100x: event-driven with per-city partitions + deadline sweeps as backstop.",
+   "production_improvements": "Tick duration aur SEARCHING age metrics; adaptive tick (busy cities faster)."
+  }
+ }
+]

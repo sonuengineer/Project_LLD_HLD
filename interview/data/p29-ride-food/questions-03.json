@@ -1,0 +1,999 @@
+[
+ {
+  "id": "MIRVO-043",
+  "project_slug": "p29-ride-food",
+  "category": "Concurrency & Distributed Systems",
+  "difficulty": "Advanced",
+  "question": "Why does the Postgres dispatch store always lock rows in the order job, then offer, then worker?",
+  "answer_hinglish": "Deadlock tab hota hai jab transaction A row X lock karke Y ka wait kare aur B row Y lock karke X ka. Dispatch mein kai multi-row changes hain: createOffer (job OFFERING + offer insert + worker OFFERED), acceptOffer (job ASSIGNED + offer ACCEPTED + worker ASSIGNED), closeOffer for decline/expire (job SEARCHING + offer DECLINED/EXPIRED + worker IDLE with cooldown), cancel, fail. Agar accept pehle worker lock kare aur expire pehle job, toh same instant par dono ek doosre ka wait karte -- Postgres ek ko deadlock error se maarta, latency spike aur retry.\n\nPgDispatchStore ka header comment rule likhta hai: har multi-row change ek transaction of conditional UPDATEs, hamesha same order mein -- job, phir offer, phir worker. Global order = cycle impossible = deadlock impossible (classic lock ordering). Saath mein har UPDATE conditional hai (WHERE state = expected AND pointer = this offer), toh haarne wala block hone ke baad re-check karta hai aur 0 rows paata hai -> LostRace -> rollback -> null. Caller (dispatcher ya route) committed state padh ke decide karta hai: same assignment (idempotent success), EXPIRED, ya GONE.\n\nIsolation READ COMMITTED kaafi hai kyunki har condition us row par hai jo lock ho rahi hai; UPDATE lock milne ke baad latest committed version par WHERE dobara evaluate karta hai. Test \"accept vs cancel vs expire at the same instant: exactly one outcome sticks\" isi ko real Postgres par chalata hai. S2-5 decision mein lock order explicitly likha hai.",
+  "why_needed": "Concurrent dispatch operations (accept, expire, cancel, do dispatchers) ek hi rows ko chhoote hain; bina order ke deadlocks production mein random failures dete.",
+  "real_world_analogy": "Teen tale wale darwaze: sab log pehle A, phir B, phir C kholte hain. Koi C se shuru nahi karta, isliye koi do log ek doosre ka raasta nahi rokte.",
+  "how_it_works": "Row lock UPDATE par lagta hai aur transaction end tak rehta hai. Same order mein lena = waits-for graph mein cycle nahi.",
+  "in_this_project": "server/src/modules/dispatch/store-pg.ts::PgDispatchStore (header comment, acceptOffer, closeOffer), LostRace; PLAN S2-5; server/test-int/dispatch-concurrency.int.test.ts.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/dispatch/store-pg.ts::PgDispatchStore",
+   "projects/29-ride-food/server/src/modules/dispatch/store-pg.ts::LostRace",
+   "projects/29-ride-food/server/test-int/dispatch-concurrency.int.test.ts",
+   "projects/29-ride-food/PLAN.md"
+  ],
+  "code_example": "// real, server/src/modules/dispatch/store-pg.ts (header)\n// Postgres DispatchStore. Each multi-row change is one transaction of conditional UPDATEs, always locking rows in the\n// same order -- job, then offer, then worker -- so two transactions can never deadlock on each other. Any UPDATE that\n// matches 0 rows means somebody else won; the transaction rolls back and the caller re-decides.",
+  "code_language": "typescript",
+  "advantages": [
+   "Deadlock-free by construction",
+   "No retries needed for deadlocks",
+   "READ COMMITTED kaafi"
+  ],
+  "disadvantages": [
+   "Har naye operation ko order follow karna padta hai (review discipline)",
+   "Kabhi kabhi ek row 'early' lock karni padti hai jo strictly zaroori nahi"
+  ],
+  "common_mistakes": [
+   "Code path ke hisaab se alag order",
+   "Deadlock ko retry se 'fix' karna instead of order"
+  ],
+  "follow_up_questions": [
+   "What happens if a future change locks the worker first?",
+   "Why is READ COMMITTED enough here?",
+   "How would you detect deadlocks in production?"
+  ],
+  "concepts": [
+   "lock ordering",
+   "deadlock",
+   "row locks"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Fixed lock order simple aur proven; alternative SELECT ... FOR UPDATE on all rows upfront (sorted ids) bhi kaam karta par extra round trip. SERIALIZABLE se lock order ki zaroorat kam par serialization failures aur retries.",
+   "failure_scenarios": "Order toota toh deadlock error -> transaction fail -> dispatcher agle tick retry (correct par slow). Long transaction (slow network) locks hold karta hai -- queries chhoti aur ek tx mein.",
+   "alternatives": "Optimistic version columns only (no locks), advisory lock per job, single-writer per city.",
+   "scale_10x_100x": "10x par contention mostly per job/worker, toh theek; 100x par partition by city locks ko spread karta hai.",
+   "production_improvements": "pg_stat_activity / deadlock count monitor, log_lock_waits, aur ek lint ya review checklist for lock order."
+  }
+ },
+ {
+  "id": "MIRVO-044",
+  "project_slug": "p29-ride-food",
+  "category": "Concurrency & Distributed Systems",
+  "difficulty": "Intermediate",
+  "question": "At-least-once or exactly-once: what does Mirvo actually guarantee, end to end?",
+  "answer_hinglish": "Seedha jawab: delivery at-least-once hai, effects exactly-once hain (jahan matter karta hai). Exactly-once delivery distributed system mein practically nahi milti.\n\nChain:\n- Commit -> outbox: atomic (same transaction). Event kabhi lost nahi.\n- Outbox -> stream: at-least-once. Relay crash XADD ke baad, mark se pehle = duplicate entry.\n- Stream -> consumer: at-least-once. Ack handler + inbox record ke baad; crash = redelivery via XAUTOCLAIM.\n- Consumer -> effect: inbox dedupe (common duplicates) + idempotent handlers (crash window).\n\nEffects kaise exactly-once: payment authorise fixed key (mirvo-auth-order-<id>) + provider dedupe; capture/void/refund round keys + provider state machine (doosra capture refused); saga writes conditional (version); notifications unique (recipient, dedupe_key); cache delete naturally idempotent; earnings UNIQUE (owner_kind, owner_id).\n\nClient side: HTTP POSTs Idempotency-Key se at-most-once effect per key. WebSocket notices at-most-once (pub/sub fire-and-forget) -- isliye sirf \"changed\" hint, aur resync + slow poll se state eventually sahi.\n\nProof: reliability.test.ts randomized crashes -- har event handled at least once, raw handler exactly once un events ke liye jo handler ke baad crash nahi hue. FakePayments ledger koi bhi double capture violation ki tarah record karta hai, aur randomized order/ride invariants check karte hain ki koi violation nahi.",
+  "why_needed": "Interviewer 'exactly-once' word par trap lagata hai. Sahi jawab: delivery semantics aur effect semantics alag cheezein hain.",
+  "real_world_analogy": "Courier company parcel do baar bhej sakti hai (at-least-once), par aapka darwaza (idempotent receiver) parcel number dekh ke doosri copy wapas kar deta hai -- ghar mein ek hi parcel.",
+  "how_it_works": "Har layer ka failure mode duplicate hai, loss nahi; aur har effect ke paas apna dedupe key hai.",
+  "in_this_project": "server/src/platform/outbox.ts, consumer.ts, inbox.ts; payments/saga.ts; core saga.ts::paymentKeys; payments/fake.ts::ProviderViolation; dispatch earnings UNIQUE in migrations/004_dispatch.sql; server/test/reliability.test.ts.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/platform/consumer.ts::StreamConsumer",
+   "projects/29-ride-food/packages/core/src/saga.ts::paymentKeys",
+   "projects/29-ride-food/server/src/modules/payments/fake.ts::ProviderViolation",
+   "projects/29-ride-food/migrations/004_dispatch.sql",
+   "projects/29-ride-food/server/test/reliability.test.ts"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Kuch lost nahi",
+   "Har duplicate harmless",
+   "Claims tests se proven"
+  ],
+  "disadvantages": [
+   "Har naye effect ke liye idempotency design karni padti hai",
+   "Duplicates ka processing cost"
+  ],
+  "common_mistakes": [
+   "Kafka/Redis ki 'exactly-once' marketing ko end-to-end guarantee samajhna",
+   "Ack pehle, process baad mein (at-most-once, loss)"
+  ],
+  "follow_up_questions": [
+   "Where exactly can a duplicate appear in Mirvo?",
+   "Why are WebSocket notices allowed to be lossy?",
+   "How do you make a notification send idempotent?"
+  ],
+  "concepts": [
+   "delivery semantics",
+   "idempotency",
+   "exactly-once effect"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-045",
+  "project_slug": "p29-ride-food",
+  "category": "Concurrency & Distributed Systems",
+  "difficulty": "Advanced",
+  "question": "Two workers pick up the same saga at the same time. What happens?",
+  "answer_hinglish": "Yeh realistic hai: ek worker consumer se event handle kar raha hai (food-saga group), doosra sweep se due saga chala raha hai, ya worker-kill drill ke baad naya worker reclaim kar raha hai jabki purana abhi bhi zinda hai.\n\nPaymentSagaRunner ka rule: har record conditional write hai -- saga par sagas.update(id, version, patch) (WHERE version = expected), aur owner par setPayment / authorised / declined (owner version check). Do runners same step chalayein toh:\n\n1. Dono owner aur saga padhte hain (same versions), dono provider ko same idempotency key se call karte hain (authorise key fixed per owner; capture key round se fixed). Provider dedupe karta hai -- ek hi hold/capture, doosre ko stored answer.\n2. Dono result likhne ki koshish: pehla jeetta (version match), doosre ka write 0 rows -> null. Code yahan \"progress\" return karta hai (re-read), aur agle loop iteration mein owner ki nayi state se action null ya next step nikalta hai -- kaam pehle se done.\n\nIsliye provider call duplicate ho sakti hai, effect nahi. FakePayments ka \"duplicate\" fault mode isi ko test karta hai (test \"a duplicated provider call is applied once\"). Round sirf definite refusal ya ops replay par badhta hai -- unknown outcome par kabhi nahi -- toh do runners alag keys kabhi generate nahi karte jab tak provider ne definite \"no\" na bola ho. run() ka loop max 8 iterations hai taaki koi pathological ping-pong infinite na ho.",
+  "why_needed": "Workers crash aur restart hote hain, reclaim aur sweep overlap karte hain; saga ko single-runner assumption par nahi chalna chahiye.",
+  "real_world_analogy": "Do cashier ek hi bill ka payment le rahe hain, par card machine transaction number dekh ke doosra charge mana kar deti hai, aur register mein jo pehle likhta hai wahi rehta hai.",
+  "how_it_works": "Conditional write = optimistic concurrency. Provider-side idempotency = external dedupe. Dono milke duplicate execution ko safe banate hain bina distributed lock ke.",
+  "in_this_project": "server/src/modules/payments/saga.ts::PaymentSagaRunner (run, save, ok, settle), server/src/platform/saga-store.ts::PgSagaStore, payments/fake.ts::FakePayments (FaultMode duplicate), server/test/saga.test.ts.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/payments/saga.ts::PaymentSagaRunner",
+   "projects/29-ride-food/server/src/platform/saga-store.ts::PgSagaStore",
+   "projects/29-ride-food/server/src/modules/payments/fake.ts::FaultMode",
+   "projects/29-ride-food/server/test/saga.test.ts"
+  ],
+  "code_example": "// real, server/src/modules/payments/saga.ts (header comment)\n//   * every record is a conditional write (owner version, saga version), so two workers running one saga race\n//     safely: the loser re-reads and finds the work done.",
+  "code_language": "typescript",
+  "advantages": [
+   "Koi distributed lock nahi",
+   "Crash/reclaim overlap safe",
+   "Provider dedupe + version check"
+  ],
+  "disadvantages": [
+   "Duplicate provider calls (cost, rate limits)",
+   "Reasoning subtle -- har naye step ko same discipline"
+  ],
+  "common_mistakes": [
+   "Saga ke liye Redis lock lena aur usko truth maan lena",
+   "Unknown outcome par round badhana (nayi key = double charge risk)"
+  ],
+  "follow_up_questions": [
+   "Why is a distributed lock not needed?",
+   "What if the provider's idempotency window expires?",
+   "How would you reduce duplicate provider calls?"
+  ],
+  "concepts": [
+   "optimistic concurrency",
+   "idempotent saga step",
+   "duplicate execution"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Locks ke bina design: crash-safe aur simple failover, par duplicate calls. Lease-based saga ownership calls kam karta par lease expiry edge cases laata.",
+   "failure_scenarios": "Dono runner provider timeout: dono PENDING/resolve -- lookup ek hi payment paata hai. Ek runner purani state par likhe: version mismatch. Provider idempotency TTL hamare retry window se chhota ho: double charge risk -- isliye retries bounded aur lookup-first.",
+   "alternatives": "Lease per saga (SET NX PX), single consumer per owner via partitioning (Kafka key = order id), DB row lock FOR UPDATE SKIP LOCKED on saga row.",
+   "scale_10x_100x": "10x par sweep ko kind/city se shard; 100x par partitioned consumers (owner id hash) taaki overlap rare.",
+   "production_improvements": "Duplicate provider call rate metric, provider idempotency TTL document karna, aur saga row ko SKIP LOCKED se claim karna for sweeps."
+  }
+ },
+ {
+  "id": "MIRVO-046",
+  "project_slug": "p29-ride-food",
+  "category": "Concurrency & Distributed Systems",
+  "difficulty": "Intermediate",
+  "question": "How does presence work, and what happens when a driver's phone goes silent mid-trip?",
+  "answer_hinglish": "Presence = \"yeh worker abhi online hai?\". Mirvo mein TTL-based: har WebSocket message (hello, loc, ping) fleet.touch se lastSeen update karta hai. DISPATCH.presenceTtlMs = 15 s. fleet.isOnline = now - lastSeen < 15 s.\n\nHar dispatch tick sweepPresence: 15 s se silent workers turant geo index se bahar (taaki unhe offers na jaayein). Phir state ke hisaab se:\n- IDLE: store.setOffline -> OFFLINE.\n- ASSIGNED (trip ya delivery chal rahi): job continue server-side; job topic par { type: \"presence\", workerId, online: false } -- rider app \"driver connection lost\" dikhata hai; owner.onWorkerLost: rides DRIVER_LOST warning alert, food pickup se pehle COURIER_LOST warning, pickup ke baad order flag + critical COURIER_LOST_AFTER_PICKUP (S4-5, re-dispatch nahi kyunki khana courier ke paas hai).\n- Wapas ping aaya: checkReturns -> presence true + onWorkerBack -> flag clear, alerts resolve.\n\nKyun TTL? TCP close kabhi kabhi aata hi nahi (phone tunnel mein, battery khatam) -- socket \"open\" dikhta hai par koi nahi. Heartbeat + TTL hi reliable signal hai. Ek process mein (S2-8) yeh memory map hai; PLAN Redis keys presence:{role}:{id} with 15 s TTL ka tha (multi-process ke liye) -- abhi in-process fleet, kyunki dispatcher aur WebSocket ek process (api) mein hain. Restart ke baad worker apne agle ping par dikh jaata hai (S2-2).",
+  "why_needed": "Jiska phone mar gaya use offers nahi jaane chahiye, aur jiski ride chal rahi hai uska rider aur ops ko pata chalna chahiye.",
+  "real_world_analogy": "Chowkidaar har 10 minute 'sab theek' ki seeti bajata hai; 15 minute tak seeti nahi aayi toh maan lo kuch gadbad -- darwaza toota ho ya na ho.",
+  "how_it_works": "Fleet live map: accountId -> { kind, cityId, state, position, lastSeen }; reindex() geo index se add/remove karta hai. sweepPresence lastSeen = 0 set karke ek hi baar report karta hai.",
+  "in_this_project": "server/src/modules/dispatch/fleet.ts::Fleet (touch, isOnline, sweepPresence), dispatcher.ts sweepPresence / checkReturns; core dispatch-state.ts::DISPATCH presenceTtlMs; test realtime.test.ts \"presence: a driver who goes quiet is reported offline on the trip topic\"; stage4.test.ts courier-lost cases.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/dispatch/fleet.ts::Fleet",
+   "projects/29-ride-food/server/src/modules/dispatch/dispatcher.ts::Dispatcher",
+   "projects/29-ride-food/packages/core/src/dispatch-state.ts::DISPATCH",
+   "projects/29-ride-food/server/test/realtime.test.ts",
+   "projects/29-ride-food/server/test/stage4.test.ts"
+  ],
+  "code_example": "// real, server/src/modules/dispatch/fleet.ts\nisOnline(accountId: string, now: number): boolean {\n  const l = this.live.get(accountId);\n  return l !== undefined && now - l.lastSeen < DISPATCH.presenceTtlMs;\n}",
+  "code_language": "typescript",
+  "advantages": [
+   "Silent disconnects bhi detect",
+   "Index se turant hatna = no offers to dead phones",
+   "Trip server-side continue"
+  ],
+  "disadvantages": [
+   "15 s tak dead driver index mein reh sakta hai",
+   "In-process presence -- multi-instance par Redis chahiye"
+  ],
+  "common_mistakes": [
+   "TCP close event par hi bharosa",
+   "Silent driver ki trip auto-cancel kar dena (rider stranded)"
+  ],
+  "follow_up_questions": [
+   "How would presence work with three WebSocket servers?",
+   "Why not re-dispatch a delivery when the courier goes silent after pickup?",
+   "How do you choose the TTL?"
+  ],
+  "concepts": [
+   "presence",
+   "heartbeat",
+   "TTL"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-047",
+  "project_slug": "p29-ride-food",
+  "category": "Concurrency & Distributed Systems",
+  "difficulty": "Advanced",
+  "question": "How does the realtime client reconnect, and what bug did the e2e test find in the resubscribe logic?",
+  "answer_hinglish": "packages/sdk/src/realtime.ts client:\n- Status: connecting -> live; drop ke baad reconnecting; 3 failed attempts (offlineAfter) ke baad \"offline\" (par retry karta rehta hai). Har app mein ConnectionBanner yahi dikhata hai.\n- Backoff: base 500 ms, doubling, max 15 s, har wait 0.5-1.0 se random scale (jitter). Formula: round(min(max, base x 2^n) x (0.5 + random x 0.5)). Jitter kyun? Server restart par hazaaron clients same moment reconnect karein toh thundering herd; jitter unhe spread karta hai.\n- Resume: reconnect par hello phir har topic dobara sub. Server ka har subscribed answer listeners ko ek resync event deta hai -> screen HTTP se re-read.\n\nBug (S2-14): pehle resync sirf reconnect ke baad hota tha. e2e journey ne pakda: order screen ne pehle HTTP read kiya (PLACED), phir subscribe kiya -- aur beech mein saga ne order AUTHORISED kar diya. Changed notice subscription se pehle publish hua, toh screen ko kabhi mila hi nahi; sirf 15 s safety poll ne update dikhaya. Fix: HAR subscribed answer (pehli subscription bhi) ek resync deta hai, jo \"first read\" aur \"subscription\" ke beech ka gap band karta hai. Classic read-then-subscribe race -- sahi order hai subscribe, phir read (ya subscribe ke baad re-read).\n\nSafety net: live hone par bhi 15 s slow poll, disconnected par 2-3 s.",
+  "why_needed": "Mobile network baar baar girta hai; reconnect logic galat ho toh ya toh server par storm, ya user ko stale screen.",
+  "real_world_analogy": "Phone par call kat gayi: aap turant 100 baar redial nahi karte, thoda ruk ke, aur judne ke baad pehla sawaal \"maine kya miss kiya?\".",
+  "how_it_works": "backoffMs(attempt) test ke liye exposed. deliver(topic, { type: \"resync\" }) har subscribed par.",
+  "in_this_project": "packages/sdk/src/realtime.ts (backoffMs, resync), packages/sdk/test/realtime.test.ts, packages/ui/src/components/Live.tsx (ConnectionBanner), e2e/journey.spec.ts; PLAN S2-14.",
+  "implementation_files": [
+   "projects/29-ride-food/packages/sdk/src/realtime.ts",
+   "projects/29-ride-food/packages/sdk/test/realtime.test.ts",
+   "projects/29-ride-food/packages/ui/src/components/Live.tsx",
+   "projects/29-ride-food/e2e/journey.spec.ts",
+   "projects/29-ride-food/PLAN.md"
+  ],
+  "code_example": "// real, packages/sdk/src/realtime.ts\nconst backoffMs = (n: number) => Math.round(Math.min(max, base * 2 ** Math.min(n, 20)) * (0.5 + random() * 0.5));",
+  "code_language": "typescript",
+  "advantages": [
+   "No thundering herd",
+   "Missed changes kabhi permanently miss nahi",
+   "User ko honest connection status"
+  ],
+  "disadvantages": [
+   "Har resync ek HTTP read (reconnect storm par read spike)",
+   "15 s poll extra load"
+  ],
+  "common_mistakes": [
+   "Reconnect bina jitter",
+   "Read pehle, subscribe baad mein, bina resync",
+   "Offline status par retry band kar dena"
+  ],
+  "follow_up_questions": [
+   "Why does every subscription trigger a resync, not only reconnects?",
+   "Full jitter vs equal jitter?",
+   "How would you resume from a sequence number instead of re-reading?"
+  ],
+  "concepts": [
+   "reconnect backoff",
+   "jitter",
+   "read-subscribe race"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Resync-by-re-read simple aur correct; sequence-number resume (server se 'events since N') bandwidth bachata par server ko per-topic history rakhni padti. Mirvo ka changed+re-read design isi ko sasta banata hai.",
+   "failure_scenarios": "Server restart: saare clients jitter ke saath reconnect, resync reads -- read rate limit (120 burst / 20 per s per account) bachata hai. Network flap: offline banner, poll 2-3 s.",
+   "alternatives": "SSE with Last-Event-ID, sequence numbers per topic (22-messaging style), long polling.",
+   "scale_10x_100x": "10x clients par reconnect storm read spike -- resync ko jitter ke saath delay karna; 100x par WebSocket gateway tier aur per-topic sequence resume.",
+   "production_improvements": "Reconnect rate metric, resync count, aur server-side 'retry-after' hint during overload."
+  }
+ },
+ {
+  "id": "MIRVO-048",
+  "project_slug": "p29-ride-food",
+  "category": "Concurrency & Distributed Systems",
+  "difficulty": "Senior/System Design",
+  "question": "How would you run two dispatchers with city leases and failover? (Mirvo has not built this yet.)",
+  "answer_hinglish": "Saaf bata doon: city leases aur second dispatcher PLAN stage 5 mein hain, built nahi. Abhi ek dispatcher api process ke andar hai. Design aise karunga, aur Mirvo ka current code isme kya help karta hai.\n\nLease: Redis key lease:dispatch:{city} = instance id, SET NX PX ttl (jaise 10 s), owner har tick renew (Lua: value match ho toh PEXPIRE). Instance sirf un cities ke jobs process kare jinka lease uske paas hai. Owner mar gaya -> TTL expire -> doosra instance SET NX se le leta hai (failover lease TTL ke andar).\n\nDanger: process pause (GC, VM freeze) -- purana owner sochta hai abhi bhi owner hai, naya bhi. Do owners ek saath. Normal jawab fencing token hai (har lease grant par increasing number, writes us token ke saath, DB purane token wale writes reject kare). Mirvo mein ek natural fence pehle se hai: har dispatch write conditional hai (job version, offer state, worker state) aur partial unique indexes -- do dispatchers same job par offer create karein toh sirf ek jeetega (randomized invariant tests already \"two competing dispatchers\" ke saath chalte hain). Toh lease yahan correctness ke liye nahi, efficiency ke liye hai (duplicate kaam aur wasted A* calls kam).\n\nDoosri dikkat: geo index aur presence api process ki memory mein hain. Alag dispatcher instances ko positions chahiye -- Redis mein latest positions (GEO ya hash per city) aur presence keys with TTL, ya location ingest ko city-sharded karna. Test plan (PLAN): ek dispatcher kill karo, doosra lease TTL mein city le, koi request lost ya doubled nahi.",
+  "why_needed": "Single dispatcher ek single point of failure aur CPU bottleneck hai. Scale aur HA ke liye per-city ownership chahiye.",
+  "real_world_analogy": "Do shift supervisors aur ek chaabi per godaam: chaabi jiske paas woh godaam chalata hai; chaabi har 10 minute renew na ki toh doosra supervisor le leta hai -- aur godaam ka register purane supervisor ki entry reject karta hai.",
+  "how_it_works": "Lease = time-bound lock. Renewal < TTL/2 par. Fencing = monotonic token checked at the resource.",
+  "in_this_project": "Built: conditional writes in server/src/modules/dispatch/store-pg.ts, competing-dispatcher invariant tests (server/test/ride-invariants.ts), per-city streams. Not built: leases, second dispatcher, Redis positions (PLAN section 2 'Sharding / partitioning by city' row, stage 5, RAM table '+ second dispatcher').",
+  "implementation_files": [
+   "projects/29-ride-food/PLAN.md",
+   "projects/29-ride-food/server/src/modules/dispatch/store-pg.ts::PgDispatchStore",
+   "projects/29-ride-food/server/test/ride-invariants.ts",
+   "projects/29-ride-food/server/src/modules/dispatch/fleet.ts::Fleet"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Per-city HA aur horizontal scale",
+   "Conditional writes already fence karte hain",
+   "Failover within lease TTL"
+  ],
+  "disadvantages": [
+   "Positions/presence ko shared store mein le jaana padega",
+   "Lease tuning: chhota TTL = flapping, bada = slow failover"
+  ],
+  "common_mistakes": [
+   "Lease ko hi correctness guarantee maan lena (pauses)",
+   "Renewal TTL ke bahut paas"
+  ],
+  "follow_up_questions": [
+   "What is a fencing token, and does Mirvo need one?",
+   "How do you rebalance cities when a third dispatcher joins?",
+   "Where would the positions live?"
+  ],
+  "concepts": [
+   "leases",
+   "fencing",
+   "failover"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Lease-only design pauses par unsafe; Mirvo mein DB conditional writes final fence hain, isliye lease optional optimisation ban jaata hai. Trade-off: duplicate kaam kabhi kabhi.",
+   "failure_scenarios": "Owner GC pause: dono owners, conditional writes se ek hi jeetega. Redis down: koi lease nahi -> ya sab dispatch band (safe) ya sab dispatch karein (conditional writes bachate hain). Network partition: lease expire, failover.",
+   "alternatives": "Consistent hashing of cities across instances (no lease), Kubernetes leader election, ZooKeeper/etcd leases with fencing.",
+   "scale_10x_100x": "10x: 2-3 dispatchers, cities baant ke. 100x: per-city cluster, sub-city regions, batch matching.",
+   "production_improvements": "Lease handover metrics, per-city tick latency, aur automated kill test (stage 5 plan) CI mein."
+  }
+ },
+ {
+  "id": "MIRVO-049",
+  "project_slug": "p29-ride-food",
+  "category": "Concurrency & Distributed Systems",
+  "difficulty": "Advanced",
+  "question": "An eater cancels while the payment authorisation is still in flight. How does Mirvo avoid leaking a hold?",
+  "answer_hinglish": "Race: order PLACED hai, saga ne provider ko authorise bheja, jawab aane se pehle eater ne cancel kar diya (EATER_CANCEL PLACED se legal). Ab provider ka jawab aata hai \"AUTHORISED, paymentId X\". Agar saga sirf \"owner wait kar raha hai toh AUTHORISED likho\" kare, toh owner CANCELLED hai, write fail, aur hold provider par pada reh jaata -- customer ka paisa block.\n\nMirvo ka rule (S1-8, aur stage 3 mein applyAuthorised): agar owner ko move nahi kar paaye (awaitingAuth false ya version badal gaya), toh owner dobara load karo; agar woh closed hai aur payment abhi NONE ya PENDING hai, toh payment ko AUTHORISED + paymentId record karo. Ab cancelled order par AUTHORISED payment hai -> pendingPaymentAction(CANCELLED, AUTHORISED) = \"void\" -> agle loop iteration mein saga void karta hai (mirvo-void-<id>-r1). Lock nahi liya provider call ke across -- bas \"jo hold pata chala use record karo, compensation khud chalega\".\n\nUnknown variant: authorise ka jawab hi nahi aaya aur eater ne cancel kiya. Payment PENDING hai -> resolve -> lookup FOUND AUTHORISED -> same path, void (test \"eater cancels while the outcome is unknown: the lookup finds the hold and the saga voids it\"). NOT_FOUND ho toh 2-min grace ke baad NONE. Randomized order invariant check: har terminal order ka payment requiredPaymentOutcome mein ho -- CANCELLED ke liye NONE ya VOIDED, kabhi AUTHORISED nahi.",
+  "why_needed": "Hold leak ek silent bug hai: order cancel dikhta hai par customer ke card par paisa block -- support tickets aur trust loss.",
+  "real_world_analogy": "Aapne hotel booking cancel ki aur usi waqt bank ne deposit hold confirm kiya -- hotel ka system hold ka number note karke turant release karta hai, ignore nahi.",
+  "how_it_works": "Owner ka truth state hai (CANCELLED); payment state alag column; dono milke next action derive karte hain. Koi distributed lock nahi.",
+  "in_this_project": "server/src/modules/payments/saga.ts::PaymentSagaRunner (applyAuthorised), packages/core/src/order-state.ts::requiredPaymentOutcome, pendingPaymentAction; server/test/saga.test.ts; server/test/order-invariants.ts.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/payments/saga.ts::PaymentSagaRunner",
+   "projects/29-ride-food/packages/core/src/order-state.ts::requiredPaymentOutcome",
+   "projects/29-ride-food/server/test/saga.test.ts",
+   "projects/29-ride-food/server/test/order-invariants.ts"
+  ],
+  "code_example": "// real, server/src/modules/payments/saga.ts applyAuthorised (trimmed)\nconst moved = this.owner.awaitingAuth(t) ? await this.owner.authorised(t, paymentId) : null;\nif (!moved) {\n  // Lost a race (the eater / rider cancelled while the provider answered), or the owner already moved on:\n  // record the hold we now know about, so the compensation releases it instead of leaving money held.\n  const cur = await this.owner.load(t.id);\n  if (cur && (cur.paymentState === \"NONE\" || cur.paymentState === \"PENDING\") && !this.owner.awaitingAuth(cur)) {\n    if (!(await this.owner.setPayment(cur, \"AUTHORISED\", paymentId))) return \"progress\";\n  }\n}",
+  "code_language": "typescript",
+  "advantages": [
+   "Koi hold leak nahi",
+   "Bina lock ke race-safe",
+   "Invariant test se proven"
+  ],
+  "disadvantages": [
+   "Ek chhoti window jisme cancelled order par AUTHORISED dikhta hai (void hone tak)",
+   "Logic subtle -- comment zaroori"
+  ],
+  "common_mistakes": [
+   "Late answer ko ignore karna",
+   "Provider call ke dauraan order par lock rakhna"
+  ],
+  "follow_up_questions": [
+   "Why not block the cancel until the authorisation answers?",
+   "What if the void fails?",
+   "How does the ride flow handle the same race?"
+  ],
+  "concepts": [
+   "race condition",
+   "compensation",
+   "hold leak"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Lock across provider call simple lagta par provider slow = cancel slow aur locks held. Record-then-compensate async aur safe; cost ek chhoti AUTHORISED window.",
+   "failure_scenarios": "Void fail: retries same key, 4 definite refusals par ATTENTION + DLQ. Provider jawab kabhi na de: PENDING -> lookup -> grace -> NONE.",
+   "alternatives": "Cancel ko PLACED mein block karna (UX bura), provider-side auto-expiry of holds (real cards mein 7 din), pessimistic lock.",
+   "scale_10x_100x": "Scale par same; provider hold expiry ko backstop maana ja sakta hai.",
+   "production_improvements": "Leaked-hold detector job (cancelled orders with AUTHORISED older than X) aur alert."
+  }
+ },
+ {
+  "id": "MIRVO-050",
+  "project_slug": "p29-ride-food",
+  "category": "Performance & Scalability",
+  "difficulty": "Intermediate",
+  "question": "Why does the dispatcher compute road ETA only for the top 5 candidates, and how expensive is routing?",
+  "answer_hinglish": "Routing A* hai city road graph par (packages/core/src/routing.ts). Heuristic: straight-line distance at the graph's fastest speed -- admissible (kabhi overestimate nahi), isliye A* optimal path deta hai; test proves A* == Dijkstra on random graphs. Cost roughly graph ke explored nodes ke proportional; ek city ke chhote seeded graph par cheap, par fir bhi haversine se kai guna mehenga, aur har dispatch tick har SEARCHING job ke liye chalta hai.\n\nIsliye do-stage ranking: geo index se K = 8 nearest by distance (cheap, index se), phir sirf pehle N = 5 ka ETA (etaRankN). Assumption: road-wise best driver straight-line ke top 5 mein hoga. Nadi wale case mein (paas wala driver nadi ke paar) ETA ranking usse neeche bhejti hai -- jo PLAN ka main point hai.\n\nScale par: 200 SEARCHING jobs x 5 A* per tick = 1000 routes per second -- ek bade real city graph par bahut zyada. Real production mein: precomputed contraction hierarchies (OSRM), ETA cache per (cell, cell), ya ML ETA model. Mirvo mein abhi koi ETA cache nahi; numbers measured nahi (load tests stage 5). Soak run (28 min, SIM_RATE 1, 207 rides + 461 orders) mein api CPU avg 9% / max 18.4% ek core ka dev PC par -- yaani is scale par routing bottleneck nahi tha.",
+  "why_needed": "Dispatch loop har second chalta hai; usme har expensive call ka count bounded hona chahiye.",
+  "real_world_analogy": "Pehle chhalni (geo index) se moti chhantai, phir sirf top 5 ko tarazu (A*) par tolna -- poori bori nahi.",
+  "how_it_works": "aStar(graph, from, to) MinHeap use karta hai; edgeSeconds length aur speed se. snapToRoad point ko nearest node par laata hai.",
+  "in_this_project": "packages/core/src/routing.ts::aStar, dijkstra, MinHeap; server/src/modules/geo/service.ts::etaSeconds, routeBetween; dispatcher.ts ranking; core DISPATCH candidatesK 8, etaRankN 5; README soak numbers.",
+  "implementation_files": [
+   "projects/29-ride-food/packages/core/src/routing.ts::aStar",
+   "projects/29-ride-food/packages/core/src/routing.ts::MinHeap",
+   "projects/29-ride-food/server/src/modules/geo/service.ts::etaSeconds",
+   "projects/29-ride-food/server/src/modules/dispatch/dispatcher.ts::Dispatcher",
+   "projects/29-ride-food/README.md"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Bounded work per job per tick",
+   "ETA quality where it matters",
+   "Admissible heuristic = optimal routes"
+  ],
+  "disadvantages": [
+   "Top-5 heuristic edge cases miss kar sakta hai",
+   "No ETA caching"
+  ],
+  "common_mistakes": [
+   "Har candidate ka ETA",
+   "Inadmissible heuristic (fast par galat routes)"
+  ],
+  "follow_up_questions": [
+   "How would you cache ETAs?",
+   "What would you use instead of A* for a real city?",
+   "How do you know 5 is the right N?"
+  ],
+  "concepts": [
+   "A*",
+   "two-stage ranking",
+   "bounded work"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-051",
+  "project_slug": "p29-ride-food",
+  "category": "Performance & Scalability",
+  "difficulty": "Intermediate",
+  "question": "How does the WebSocket server protect itself from slow clients (backpressure and conflation)?",
+  "answer_hinglish": "Slow client = phone weak network par, server data bhej raha hai par client padh nahi raha. ws library bufferedAmount badhta jaata hai -- agar server har position queue kare toh har slow client server ki memory khaata hai, aur bahut saare = OOM.\n\nMirvo ke teen layers (S2-13):\n1. Conflation: har connection ke paas pending map topic|workerId -> LATEST position. Naya position purane ko overwrite karta hai. Matlab memory per connection bounded (topics x workers), queue nahi.\n2. Flush every 200 ms (flushMs): bufferedAmount > 64 KB (maxBufferedBytes) ho toh is flush ko skip -- position pending map mein overwrite hoti rehti hai; agle flush par sirf latest jaata hai. Slow phone ko kam par fresh points milte hain.\n3. Drop: bufferedAmount > 1 MB (dropBufferedBytes) -- yeh client changed notices bhi nahi le pa raha -- close 1013 \"too slow\". Client reconnect karega aur resync se state re-read.\n\nInbound side: message 4 KB max (maxPayload), loc pings min 200 ms gap per connection, token bucket 40 burst / 10 per s; over budget -> RATE_LIMITED error, phir zyada ho toh 4429 close. Connection caps: 2000 per process, 6 per account, 24 topics. perMessageDeflate off (CPU aur memory per connection bachane ke liye).\n\nTest: realtime.test.ts real sockets ke saath \"driver pings become positions on the trip topic, conflated to the latest\" aur \"bursts on one topic are conflated per connection\".",
+  "why_needed": "Live location high-rate data hai; ek slow client poore server ko gira sake, yeh public demo mein accept nahi.",
+  "real_world_analogy": "News ticker: agar aap peeche reh gaye toh purani headlines ki line nahi lagti, screen seedha latest headline dikhati hai.",
+  "how_it_works": "Backpressure signal = ws.bufferedAmount. Conflation = lossy by design (positions mein sirf latest matter karta hai). Notices (changed) conflated nahi par chhote hain.",
+  "in_this_project": "server/src/modules/realtime/server.ts::RealtimeServer (flush, DEFAULT_REALTIME), server/src/platform/ratelimit.ts::MessageBudget, packages/core/src/ride.ts::WS_MAX_MESSAGE_BYTES, server/test/realtime.test.ts.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/realtime/server.ts::RealtimeServer",
+   "projects/29-ride-food/server/src/platform/ratelimit.ts::MessageBudget",
+   "projects/29-ride-food/packages/core/src/ride.ts::WS_MAX_MESSAGE_BYTES",
+   "projects/29-ride-food/server/test/realtime.test.ts"
+  ],
+  "code_example": "// real, server/src/modules/realtime/server.ts flush (trimmed)\nif (c.ws.bufferedAmount > this.opts.maxBufferedBytes) continue; // keep only the latest; try next time\n...\nif (c.ws.bufferedAmount > this.opts.dropBufferedBytes) {\n  c.ws.close(1013, \"too slow\");\n}",
+  "code_language": "typescript",
+  "advantages": [
+   "Memory per connection bounded",
+   "Slow clients degrade gracefully",
+   "Abuse limits built-in"
+  ],
+  "disadvantages": [
+   "Positions lossy (by design)",
+   "200 ms flush latency"
+  ],
+  "common_mistakes": [
+   "Unbounded per-client queue",
+   "Slow client ko kabhi disconnect na karna"
+  ],
+  "follow_up_questions": [
+   "Which messages may be conflated and which may not?",
+   "Why close with 1013?",
+   "How would you shed load when the whole server is overloaded?"
+  ],
+  "concepts": [
+   "backpressure",
+   "conflation",
+   "WebSocket"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-052",
+  "project_slug": "p29-ride-food",
+  "category": "Performance & Scalability",
+  "difficulty": "Advanced",
+  "question": "What is a cache stampede, and how does the catalog cache avoid it?",
+  "answer_hinglish": "Stampede (thundering herd on cache): ek hot key (jaise city:harbourline restaurant list) expire hoti hai ya invalidate hoti hai, aur us moment par 500 requests aati hain -- sab miss dekhti hain aur sab DB par ek hi query bhejti hain. DB par spike, latency badhi, aur aur requests timeout -- cascade.\n\nMirvo ka catalog cache cache-kit (repo ka 20-cache) ka TwoLevelCache use karta hai, aur getOrLoad single-flight hai: ek process mein ek key ka ek hi load chalta hai, baaki concurrent misses usi promise par join karte hain (cache-kit ka 'coalesced' counter yahi ginta hai). Do levels bhi help karte hain: L1 (process LRU, 30 s) miss ho toh pehle L2 (Redis, 5 min) -- kai api replicas mein se sirf woh jo L2 bhi miss karein DB tak jaate hain. Invalidation par (kitchen price edit) keys delete hoti hain, toh agla read ek load trigger karta hai; single-flight usse ek per process rakhta hai.\n\nLimit: single-flight per process hai, cross-process nahi -- N api replicas = up to N loads per key. Cross-process ke liye distributed lock / \"lease\" on recompute ya stale-while-revalidate chahiye; cache-kit mein SWR option hai (staleness grace) par Mirvo ka CatalogCache use set nahi karta (browse reads ke liye fresh price prefer). Is scale par (20 restaurants, ek box) yeh kaafi hai; numbers measured nahi.",
+  "why_needed": "Home page aur menu sabse zyada padhe jaate hain; unki cache expiry DB ko gira sake, yeh avoid karna hai.",
+  "real_world_analogy": "Ration shop khulte hi sab log ek saath counter par -- ek aadmi line bana ke andar se maal laata hai (single-flight) aur baaki usse le lete hain.",
+  "how_it_works": "getOrLoad: L1 hit -> return; L1 miss -> in-flight map check -> join ya L2 read -> miss ho toh loader -> L2 set -> L1 set.",
+  "in_this_project": "server/src/modules/catalog-cache/index.ts::CatalogCache (load -> cache.getOrLoad with ttlMs), stats(); cache-kit ka TwoLevelCache aur LruCache. Decision S3-17.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/catalog-cache/index.ts::CatalogCache",
+   "projects/29-ride-food/server/src/modules/catalog-cache/index.ts::redisCatalogL2",
+   "projects/20-cache/src/cache.ts"
+  ],
+  "code_example": "// real, server/src/modules/catalog-cache/index.ts\nprivate load<T extends Entry>(key: string, fn: () => Promise<T>): Promise<T> {\n  return this.cache.getOrLoad(key, () => fn(), { ttlMs: this.l2TtlMs }) as Promise<T>;\n}",
+  "code_language": "typescript",
+  "advantages": [
+   "Ek process mein ek load per key",
+   "L2 replicas ke beech DB load kam karta hai",
+   "Library-tested behaviour reuse"
+  ],
+  "disadvantages": [
+   "Cross-process stampede possible",
+   "Fresh-after-invalidate ke liye SWR off -- miss latency user dekhta hai"
+  ],
+  "common_mistakes": [
+   "Har miss par seedha DB",
+   "Sab keys ka same TTL (synchronized expiry) -- jitter na dena"
+  ],
+  "follow_up_questions": [
+   "How would you prevent a stampede across 10 replicas?",
+   "What is stale-while-revalidate and when is it unsafe here?",
+   "Why not cache the checkout price?"
+  ],
+  "concepts": [
+   "cache stampede",
+   "single-flight",
+   "two-level cache"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Single-flight in-process sasta aur lock-free; distributed lock ek Redis round trip aur failure mode jodta. SWR latency bachata par stale price dikh sakta hai -- browse ke liye acceptable ho sakta tha, par Mirvo ne freshness choose ki.",
+   "failure_scenarios": "Redis (L2) down: cache-kit L1 + store se serve, latency badhti. DB slow during stampede: single-flight se ek query, baaki wait. Invalidation storm (bahut edits): har edit ek reload.",
+   "alternatives": "Probabilistic early expiration (XFetch), request coalescing at CDN, distributed recompute lock.",
+   "scale_10x_100x": "10x replicas par cross-process coalescing; 100x par CDN/edge caching for public menus with immutable versioned URLs.",
+   "production_improvements": "Cache hit ratio metric (stats() se), TTL jitter, aur SWR for restaurant cards (non-price fields)."
+  }
+ },
+ {
+  "id": "MIRVO-053",
+  "project_slug": "p29-ride-food",
+  "category": "Performance & Scalability",
+  "difficulty": "Intermediate",
+  "question": "How is the frontend kept fast: bundle size, the lazy map chunk and the SVG fallback?",
+  "answer_hinglish": "PLAN 6.8 ka budget: har app ka initial JS lagbhag 250 KB gzipped se kam, lazily loaded map ko chhod ke. README ke measured numbers: ride-web initial JS (react, app, radix, query) lagbhag 109 KB gzipped; MapLibre chunk 802 KB (218 KB gzipped) sirf un screens par load hota hai jahan map hai.\n\nKaise: CityMap (packages/ui) MapLibre ko dynamic import se laata hai -- Vite usse alag chunk banata hai. Map style city ke apne GeoJSON se banta hai (roads, river, parks, district labels) -- koi tile server, API key ya external request nahi (S2-15). WebGL na ho (purane devices, jsdom tests) toh ek light SVG renderer same data draw karta hai (hasWebGL check). UI-7: GL map pehle full frame tak invisible rehta hai, taaki SVG map (cars ke saath) ek khaali canvas se cover na ho jab MapLibre start ho raha ho.\n\nDoosre choices: Inter font self-hosted latin subset 400-700 (@fontsource, S1-16) -- no font CDN; icons lucide; illustrations inline SVG; food photos webp, cropped aur resized (UI-2). TanStack Query cache se screens ke beech same query keys reuse (UI-9: cart, checkout, orders pictures bina naye endpoint ke). Lighthouse score PLAN mein target hai (85+ perf), README mein recorded nahi -- isliye claim nahi karunga.",
+  "why_needed": "Mobile-first product hai; heavy JS aur map library pehle paint ko slow karti hai, aur demo visitors 30 s mein judge karte hain.",
+  "real_world_analogy": "Ghar mein mehmaan aaye toh pehle chai (light shell), bhaari khana (map) tabhi jab woh dining table (map screen) par baithein.",
+  "how_it_works": "React.lazy / dynamic import -> separate chunk; style JSON local; SVG fallback same marker list render karta hai aur screen-reader list bhi.",
+  "in_this_project": "packages/ui/src/components/CityMap.tsx (hasWebGL, SVG renderer), packages/ui/test/map-style.test.tsx (\"is a valid MapLibre style\"), apps/ride-web/vite.config.ts, README build line; PLAN S2-15, UI-5, UI-7.",
+  "implementation_files": [
+   "projects/29-ride-food/packages/ui/src/components/CityMap.tsx",
+   "projects/29-ride-food/packages/ui/test/map-style.test.tsx",
+   "projects/29-ride-food/apps/ride-web/vite.config.ts",
+   "projects/29-ride-food/README.md"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Initial JS chhota (109 KB gz measured)",
+   "Map offline-capable, no keys",
+   "Fallback for no-WebGL"
+  ],
+  "disadvantages": [
+   "Map chunk 218 KB gz phir bhi bhaari",
+   "Do renderers (GL + SVG) maintain"
+  ],
+  "common_mistakes": [
+   "Map library main bundle mein",
+   "Third-party tile API keys client mein"
+  ],
+  "follow_up_questions": [
+   "How would you measure real-user performance?",
+   "Why a local style instead of a tile service?",
+   "What does the SVG fallback give tests?"
+  ],
+  "concepts": [
+   "code splitting",
+   "lazy loading",
+   "frontend performance"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-054",
+  "project_slug": "p29-ride-food",
+  "category": "Performance & Scalability",
+  "difficulty": "Senior/System Design",
+  "question": "How would you load test Mirvo and find the first bottleneck? (k6 tests are planned, not built.)",
+  "answer_hinglish": "Pehle honest: k6 scenarios aur A1 par measured numbers PLAN stage 5 mein hain, built nahi. Abhi jo numbers hain woh soak run ke (dev PC, memory mode) aur split run ke (S4-21). Design aise:\n\nScenarios (PLAN section 2 'Load testing'): (1) location ingest -- N simulated drivers WebSocket par loc har 2-3 s; (2) ride request -- quote + POST /rides with keys; (3) menu read -- restaurant list aur menu (cache hit path); (4) place order. Har scenario alag aur phir mix.\n\nSetup rules (PLAN 4.1, R1, R9): box 2 shared ARM cores hai jahan doosri live app bhi chalti hai -- toh simulator paused, quiet hour, short duration, k6 box ke BAHAR se (developer PC) taaki load generator CPU na khaaye, aur doosri app ka health endpoint pre-check aur post-check; slow ho toh stop. Rate limits test ke liye raise karni padengi (warna 429 hi measure hoga) -- yeh numbers mein likhna.\n\nKya dekhna: p95/p99 latency, error rate, event loop lag (heartbeats mein already p99 lag hai), CPU per process, RSS, outbox lag aur consumer lag (ops Queues page), Postgres connections. Ramp until SLO break (latency SLO 99% under 500 ms) -- wahi capacity. Pehla bottleneck guess (unmeasured): api process ka single event loop, kyunki usme HTTP + WebSocket + dispatcher + surge sab hain; ya Postgres connections. Guess ko number se replace karna hi stage 5 ka kaam hai.",
+  "why_needed": "'Handles N pings/s' bina number ke claim kuch nahi; aur shared box par load test khud ek production risk hai.",
+  "real_world_analogy": "Pul ka load test: pehle khaali truck, phir dheere dheere wazan badhao, sensors dekho, aur jahan pehli crack dikhe wahi limit -- par traffic band karke, raat mein.",
+  "how_it_works": "Open-loop arrival rate (k6 constant-arrival-rate) closed-loop VUs se better hai latency ke liye (coordinated omission avoid).",
+  "in_this_project": "Existing inputs: server/src/platform/metrics.ts (HttpStats per-minute buckets, ProcessSampler heartbeats with event-loop p99), GET /ops/metrics Prometheus text, scripts/soak.mjs; README soak numbers. Not built: k6 scripts, A1 numbers (PLAN stage 5, S2-20 open).",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/platform/metrics.ts::HttpStats",
+   "projects/29-ride-food/server/src/platform/metrics.ts::ProcessSampler",
+   "projects/29-ride-food/scripts/soak.mjs",
+   "projects/29-ride-food/PLAN.md",
+   "projects/29-ride-food/README.md"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Real numbers replace guesses",
+   "SLO-driven capacity",
+   "Safe on a shared box"
+  ],
+  "disadvantages": [
+   "Shared box par numbers noisy",
+   "Rate limits aur simulator test ko distort karte hain"
+  ],
+  "common_mistakes": [
+   "Load generator usi box par chalana",
+   "Sirf average latency dekhna",
+   "Closed-loop VUs se coordinated omission"
+  ],
+  "follow_up_questions": [
+   "What is coordinated omission?",
+   "Which metric would tell you the event loop is the bottleneck?",
+   "How would you protect the other app on the box during the test?"
+  ],
+  "concepts": [
+   "load testing",
+   "capacity planning",
+   "bottleneck analysis"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Box ke bahar se load: network latency add hoti hai par generator CPU bachta hai. Per-scenario tests bottleneck isolate karte hain; mix real traffic jaisa.",
+   "failure_scenarios": "Test ke dauraan doosri app slow: abort rule. Rate limits trigger: limit raise ya per-test token. Postgres connection exhaustion: pool metrics.",
+   "alternatives": "Artillery, Locust, Gatling; production shadow traffic; synthetic simulator at high SIM_RATE (simulator already ek load source hai, max 4).",
+   "scale_10x_100x": "10x: bottleneck shayad event loop -> processes split (realtime alag). 100x: horizontal api + Redis-backed presence + partitioned DB.",
+   "production_improvements": "Load test CI job on a staging box, performance budget per endpoint, regression alerts."
+  }
+ },
+ {
+  "id": "MIRVO-055",
+  "project_slug": "p29-ride-food",
+  "category": "Performance & Scalability",
+  "difficulty": "Intermediate",
+  "question": "What did the unattended soak run measure, and what do those numbers honestly say?",
+  "answer_hinglish": "npm run soak (scripts/soak.mjs) api ko simulator ke saath start karta hai, har drill rotation mein chalata hai (default ek drill har 10 min, 2 ghante), health sample karta hai, aur fail karta hai agar koi drill recover na ho, simulator errors dekhe, ya end par queues drain na hon. CPU, memory, event-loop lag, drill outcomes aur final queue state print karta hai.\n\nLast run (S4-16, README): 28 minute, memory mode, SIM_RATE 1 (default 0.25 ka 4x). Paanchon drills recovered (revert ke 0-114 s baad), 207 rides aur 461 orders requested, end par queues khaali, api CPU avg 9% / max 18.4% ek core ka (dev PC), RSS 84 -> 251 MB.\n\nHonest reading:\n- RSS growth memory stores ki wajah se hai -- memory mode har order aur trip rakhta hai, prune nahi. Postgres mode mein yeh nahi dikhega, par wahan measure nahi kiya.\n- Run \"SOAK FAILED\" par khatam hua: check 0 simulator errors chahta hai aur 1 tha, aisi kind ka jo simulator log nahi karta (worker ya kitchen step par 409 ya 401). Check strict chhoda gaya, dheela nahi kiya.\n- 2 ghante ka run (done criteria) NAHI hua.\n- Numbers dev PC ke hain, ARM A1 par nahi (S2-20 rehearsal open).\nSplit deployment (S4-21) haath se: RSS 76-176 MB per process, CPU lagbhag 20% api, 23% worker, 4% simulator, SIM_RATE 2.",
+  "why_needed": "Interview mein numbers ke saath conditions batana credibility hai; ek strict failing check ko chupana nahi.",
+  "real_world_analogy": "Gaadi ka 30 minute ka test drive (2 ghante ka promise tha): sab theek chala, ek chhoti si awaaz aayi jiska source pata nahi -- report mein likhte ho, chhupate nahi.",
+  "how_it_works": "soak.mjs env: SOAK_MINUTES, DRILL_EVERY_MIN, SOAK_RATE. Exit 1 agar kuch recover nahi hua.",
+  "in_this_project": "scripts/soak.mjs; README tests table 'Unattended run'; PLAN S4-16, S4-21; server/src/platform/metrics.ts ProcessSampler (CPU, RSS, event-loop p99 lag).",
+  "implementation_files": [
+   "projects/29-ride-food/scripts/soak.mjs",
+   "projects/29-ride-food/README.md",
+   "projects/29-ride-food/PLAN.md",
+   "projects/29-ride-food/server/src/platform/metrics.ts::ProcessSampler"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Drills ka end-to-end recovery measured",
+   "Strict check bugs chhupne nahi deta",
+   "CPU headroom ka rough idea"
+  ],
+  "disadvantages": [
+   "Short run, dev PC, memory mode",
+   "Ek unexplained simulator error open"
+  ],
+  "common_mistakes": [
+   "Failing check ko pass karne ke liye dheela karna",
+   "Dev PC numbers ko production capacity bolna"
+  ],
+  "follow_up_questions": [
+   "How would you find the source of the one simulator error?",
+   "Why does RSS grow in memory mode?",
+   "What would you measure in a 2-hour Postgres-mode run?"
+  ],
+  "concepts": [
+   "soak testing",
+   "honest metrics",
+   "resource usage"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-056",
+  "project_slug": "p29-ride-food",
+  "category": "Security",
+  "difficulty": "Intermediate",
+  "question": "How do guest sessions work, and why are they bearer tokens in localStorage instead of cookies?",
+  "answer_hinglish": "Public demo zero-friction chahiye: \"Ride as a guest\" ek click. POST guest -> IdentityService.createGuest(role): 32 random bytes base64url token, account (random UUID, generated display name, is_guest, role fixed), session expiry 2 h (GUEST_SESSION_TTL_MS). DB mein sirf sha256(token) (identity.sessions.token_hash) -- DB leak se tokens nahi milte. Client token rakhta hai aur Authorization: Bearer bhejta hai; gateway authenticate() regex se validate karta hai (20-128 chars), hash karke session dhoondhta hai; expired = 401 SESSION_EXPIRED.\n\nCookie kyun nahi (S1-9)? Demo mein ek hi browser mein eater tab aur kitchen tab saath khulte hain (aur courier teesra). Cookie per-origin hoti -- dono tabs ek hi person ban jaate. localStorage keys per role (jaise mirvo.ride.session.<role>) se har tab apna role rakhta hai.\n\nTrade-off accepted: localStorage XSS se readable hai. Mitigation: koi user-generated content kisi aur ko nahi dikhta (names generated, ratings stars only, no free text, no uploads -- PLAN 7.3), strict CSP static app par (script-src 'self', no inline scripts, frame-ancestors 'none', base-uri 'none'), aur sessions sirf 2 ghante ki synthetic guest accounts ki. Bonus: bearer header CSRF-immune hai (browser automatically nahi bhejta). WebSocket auth bhi message se (hello {token}), cookie se nahi.",
+  "why_needed": "Public demo mein signup friction nahi chahiye, par roles aur ownership phir bhi enforce honi chahiye.",
+  "real_world_analogy": "Mela mein entry band (wristband) -- naam nahi poochte, par band ka colour (role) decide karta hai kaunse jhoole par jaa sakte ho, aur shaam ko band expire.",
+  "how_it_works": "Token -> sha256 -> findSession(hash, now) -> AccountView. Role creation par fixed; kabhi request body se nahi padha jaata.",
+  "in_this_project": "server/src/modules/identity/service.ts::IdentityService, hashToken, GUEST_SESSION_TTL_MS; server/src/platform/gateway.ts::authenticate; migrations/002_identity.sql; server/src/app.ts CSP. Decision S1-9.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/identity/service.ts::IdentityService",
+   "projects/29-ride-food/server/src/modules/identity/service.ts::hashToken",
+   "projects/29-ride-food/server/src/platform/gateway.ts::authenticate",
+   "projects/29-ride-food/migrations/002_identity.sql",
+   "projects/29-ride-food/server/src/app.ts::createApp"
+  ],
+  "code_example": "// real, server/src/modules/identity/service.ts\nexport const GUEST_SESSION_TTL_MS = 2 * 60 * 60 * 1000;\nexport const hashToken = (token: string) => createHash(\"sha256\").update(token).digest(\"hex\");",
+  "code_language": "typescript",
+  "advantages": [
+   "Ek click sign-in",
+   "DB mein sirf hash",
+   "CSRF-immune bearer header",
+   "Multiple roles ek browser mein"
+  ],
+  "disadvantages": [
+   "XSS = token theft (mitigated by CSP + no UGC)",
+   "Revocation per token (logout) ke liye delete chahiye"
+  ],
+  "common_mistakes": [
+   "Plain token DB mein store karna",
+   "Role ko request body se lena",
+   "localStorage tokens ke saath inline scripts allow karna"
+  ],
+  "follow_up_questions": [
+   "When would you switch to HttpOnly cookies?",
+   "Why sha256 and not bcrypt for session tokens?",
+   "How do you revoke a session?"
+  ],
+  "concepts": [
+   "session tokens",
+   "bearer auth",
+   "XSS trade-off"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-057",
+  "project_slug": "p29-ride-food",
+  "category": "Security",
+  "difficulty": "Intermediate",
+  "question": "How does Mirvo make sure identity and role always come from the server, never from the request?",
+  "answer_hinglish": "Rule (AGENTS-style aur PLAN section 2 Auth row): identity server-side derive hoti hai. Mirvo mein:\n\n1. authenticate() Authorization header se token padhta hai aur req.account set karta hai -- yahi ek source hai \"kaun call kar raha\".\n2. requireRole(...roles) route par: account nahi toh 401, role list mein nahi toh 403 FORBIDDEN. Rider offer accept nahi kar sakta, eater kitchen console nahi chala sakta. Mutant G1 (role check off) caught.\n3. Ownership service layer par: trip sirf uske rider/driver ko, order uske eater/kitchen/courier ko; doosre ka id maangne par 404 (existence leak nahi). Kitchen guest ka restaurant_id account par fixed hai creation ke time, request se nahi.\n4. accountOf(req) handlers mein -- body ka koi accountId kabhi use nahi.\n5. WebSocket par same: hello token se account, har sub topic authorizer se (trip ke participants hi), loc sirf driver/courier ka aur sirf apni vehicle move karta hai. Mutant RT1 (driver can follow another driver's offers) caught.\n6. Idempotency keys per account scoped (PK account_id + key) -- ek user doosre ki key se uska response replay nahi kar sakta.\n7. Ops: X-Ops-Token alag gate.\n\nPrices bhi isi logic mein aate hain: client ka bheja price kabhi trust nahi -- cart server par priced, ride fare signed quote se.",
+  "why_needed": "Client kuch bhi bhej sakta hai; agar userId ya role body se aaye toh koi bhi kisi aur ban sakta hai (IDOR).",
+  "real_world_analogy": "Bank counter par aap \"main Sharma ji hoon\" bolte ho, par clerk passbook aur signature (token) se hi maanta hai -- aapke bolne se nahi.",
+  "how_it_works": "Middleware chain: requestId -> securityHeaders -> authenticate -> rateLimiter -> route (requireRole, idempotent) -> handler (accountOf + service ownership check).",
+  "in_this_project": "server/src/platform/gateway.ts::requireRole, accountOf, authenticate; server/src/modules/realtime/index.ts::topicAuthorizer; scripts/mutate.mjs G1, RT1; tests realtime.test.ts \"an offer reaches the driver's own topic; trip changes reach the rider and the driver only\".",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/platform/gateway.ts::requireRole",
+   "projects/29-ride-food/server/src/platform/gateway.ts::accountOf",
+   "projects/29-ride-food/server/src/modules/realtime/index.ts::topicAuthorizer",
+   "projects/29-ride-food/scripts/mutate.mjs",
+   "projects/29-ride-food/server/test/realtime.test.ts"
+  ],
+  "code_example": "// real, server/src/platform/gateway.ts\nexport function requireRole(...roles: Role[]): RequestHandler {\n  return (req, _res, next) => {\n    if (!req.account) return next(new ApiError(401, \"UNAUTHENTICATED\", \"Sign in first\"));\n    if (!roles.includes(req.account.role)) return next(new ApiError(403, \"FORBIDDEN\", \"This action is not available for your role\"));\n    next();\n  };\n}",
+  "code_language": "typescript",
+  "advantages": [
+   "Ek jagah auth",
+   "Mutants se proven ki checks tests mein covered",
+   "WebSocket aur HTTP same rules"
+  ],
+  "disadvantages": [
+   "Ownership checks har service method mein -- bhoolna aasaan (tests chahiye)"
+  ],
+  "common_mistakes": [
+   "Body se accountId",
+   "403 dena jab resource exist karta hai (existence leak) -- 404 better",
+   "WebSocket topics bina authorisation"
+  ],
+  "follow_up_questions": [
+   "How do you test that an eater cannot read another eater's order?",
+   "Why 404 instead of 403 for someone else's trip?",
+   "Where would row-level security in Postgres help?"
+  ],
+  "concepts": [
+   "authorization",
+   "IDOR",
+   "RBAC"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-058",
+  "project_slug": "p29-ride-food",
+  "category": "Security",
+  "difficulty": "Intermediate",
+  "question": "The rider map shows 'cars near you' before booking. How does that public endpoint protect driver privacy?",
+  "answer_hinglish": "GET /cities/:cityId/vehicles public hai (sign-in nahi), surge zones ki tarah, kyunki rider booking se pehle bhi map par cars dekhta hai (UI-4). Public data ka risk: koi script baar baar call karke ek driver ko track kare -- kaun hai, kahan rehta hai, kab shift khatam.\n\nnearbyRoutes (dispatch/public-routes.ts) ke rules:\n1. Sirf free, present drivers: fleet.freeDrivers -- kind driver, us city ke, state IDLE, position known, aur presence TTL ke andar. Trip par jo hain woh nahi (rider aur pickup ki location leak nahi hoti). Couriers nahi.\n2. Max 24 (MAX_VEHICLES).\n3. Koi account id, naam, plate nahi. Id = HMAC-SHA256(salt, accountId) ka pehla 12 hex -- salt process start par randomBytes(16). Matlab id is process ke bahar meaningless hai, aur restart par badal jaata hai; doosre endpoints ke ids se join nahi ho sakta.\n4. Position coarse: Math.round(deg x 1e4) / 1e4 -- lagbhag 10 m tak cut.\n5. Heading diya jaata hai (car ka icon ghoomta hai), aur kuch nahi.\n\nTests (nearby-vehicles.test.ts): \"shows only free, present drivers of that city\", \"never carries the account id, and cuts the position to about 10 m\", \"sends at most 24 cars\", \"is mounted on the real app without a sign-in, and an unknown city is a 404\". Saath mein sab synthetic hai -- drivers simulator ke ya guests ke.",
+  "why_needed": "'Cars near you' UX ke liye zaroori hai, par real platform par yeh endpoint driver stalking ka vector ban sakta hai.",
+  "real_world_analogy": "Mall ke parking board par likha \"level 2 par 5 jagah khali\" -- kaunsi gaadi kiski hai, number plate, kuch nahi.",
+  "how_it_works": "opaque = createHmac(sha256, salt).update(accountId).digest(hex).slice(0, 12). Stable within process (marker smooth animate) par linkable nahi.",
+  "in_this_project": "server/src/modules/dispatch/public-routes.ts::nearbyRoutes, server/src/modules/dispatch/fleet.ts::Fleet (freeDrivers), packages/core/src/ride.ts::NearbyVehiclesResponse, server/test/nearby-vehicles.test.ts.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/dispatch/public-routes.ts::nearbyRoutes",
+   "projects/29-ride-food/server/src/modules/dispatch/fleet.ts::Fleet",
+   "projects/29-ride-food/packages/core/src/ride.ts::NearbyVehiclesResponse",
+   "projects/29-ride-food/server/test/nearby-vehicles.test.ts"
+  ],
+  "code_example": "// real, server/src/modules/dispatch/public-routes.ts (trimmed)\nconst MAX_VEHICLES = 24;\nconst coarse = (deg: number) => Math.round(deg * 1e4) / 1e4;\nconst salt = randomBytes(16);\nconst opaque = (accountId: string) => createHmac(\"sha256\", salt).update(accountId).digest(\"hex\").slice(0, 12);\n... vehicles: fleet.freeDrivers(cityId, clock.now(), MAX_VEHICLES)\n      .map(({ accountId, position: p }) => ({ id: opaque(accountId), lat: coarse(p.lat), lng: coarse(p.lng), heading: p.heading }))",
+  "code_language": "typescript",
+  "advantages": [
+   "Data minimisation",
+   "Unlinkable ids",
+   "Tests pin every rule"
+  ],
+  "disadvantages": [
+   "Stable id within process -- lambe time tak ek free driver ko follow karna phir bhi possible",
+   "10 m abhi bhi precise hai real world ke liye"
+  ],
+  "common_mistakes": [
+   "Real account id ya plate bhejna",
+   "Busy drivers bhi dikhana (rider ki location leak)",
+   "Bina cap ke poori fleet"
+  ],
+  "follow_up_questions": [
+   "Would you rotate the opaque id per request? What breaks?",
+   "Should this endpoint be rate limited separately?",
+   "How coarse is coarse enough for a real city?"
+  ],
+  "concepts": [
+   "privacy",
+   "data minimisation",
+   "public API"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-059",
+  "project_slug": "p29-ride-food",
+  "category": "Security",
+  "difficulty": "Advanced",
+  "question": "What are the WebSocket-specific security risks, and how does Mirvo's realtime server handle each?",
+  "answer_hinglish": "1. CSWSH (cross-site WebSocket hijacking): browser WebSocket upgrade par cookies bhejta hai, aur same-origin policy WebSocket par lagti nahi. Cookie auth hota toh evil.com user ke session se socket khol leta. Mirvo auth message se karta hai -- pehla message hello {token}; token localStorage mein hai jo evil.com padh nahi sakta. Cookie use hi nahi.\n2. Unauthenticated idle sockets: hello 5 s mein nahi aaya -> 4408; kuch aur pehle -> 4401. Doosra upgrade path refuse (\"any other upgrade path is refused\").\n3. Data leaks via topics: topic regex validate + owning module ka authorizer: trip:<id> sirf us trip ke rider aur driver, order:<id> eater/kitchen/courier, worker:<id> sirf khud, kitchen:<id> sirf us restaurant ka kitchen account, inbox:<recipient> sirf recipient (kitchen ke liye restaurant:<id>). menu:<restaurantId> public (menu public hai).\n4. Spoofed locations: loc sirf driver/courier role se, sirf apni vehicle, min 200 ms gap; riders ke pings ignore (test \"riders cannot send pings\").\n5. Resource exhaustion: 4 KB max message (maxPayload), 2000 connections per process, 6 per account, 24 topics, token bucket 40/10 per s -> RATE_LIMITED -> 4429, slow reader 1 MB par 1013.\n6. Session expiry mid-connection: socket 4401 \"session expired\" se band.\n7. Data shape: changed notices mein koi data nahi -- client HTTP se padhta hai jahan normal access checks hain, toh WebSocket ek alag access path nahi banta.",
+  "why_needed": "WebSocket long-lived aur stateful hai; HTTP ke normal protections (CSRF tokens, per-request auth) apne aap nahi milte.",
+  "real_world_analogy": "Society ka intercom: phone uthate hi pehle flat number aur code bolna padta hai (hello), sirf apne flat ki ghanti sun sakte ho (topics), aur 10 baar se zyada ghanti bajayi toh line kaat di.",
+  "how_it_works": "Conn per state: account null jab tak hello; budget MessageBudget; topics set. close codes 4401/4408/4429/1013 client ko reason batate hain.",
+  "in_this_project": "server/src/modules/realtime/server.ts::RealtimeServer (header comment 'no CSWSH'), realtime/index.ts::topicAuthorizer, inboxRecipient; server/test/realtime.test.ts (hello first, limits, flooding connection, topic authorisation).",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/realtime/server.ts::RealtimeServer",
+   "projects/29-ride-food/server/src/modules/realtime/index.ts::topicAuthorizer",
+   "projects/29-ride-food/server/src/modules/realtime/index.ts::inboxRecipient",
+   "projects/29-ride-food/server/test/realtime.test.ts"
+  ],
+  "code_example": "// real, server/src/modules/realtime/server.ts\nconst TOPIC_RE = /^((trip|order|kitchen|worker|menu):[A-Za-z0-9_-]{1,64}|inbox:(restaurant:)?[A-Za-z0-9_-]{1,64})$/;",
+  "code_language": "typescript",
+  "advantages": [
+   "CSWSH by design impossible",
+   "Har topic authorised",
+   "DoS limits per connection aur account"
+  ],
+  "disadvantages": [
+   "Origin header check nahi (message auth par depend)",
+   "Per-IP connection cap built nahi (per account hai; PLAN 7.3 per-IP 5 tha)"
+  ],
+  "common_mistakes": [
+   "Cookie auth on upgrade without Origin check",
+   "Topic name ko hi authorization maan lena",
+   "Unlimited message size"
+  ],
+  "follow_up_questions": [
+   "Would you also check the Origin header?",
+   "How do you rate limit across many WebSocket servers?",
+   "What does the server do when a token expires mid-session?"
+  ],
+  "concepts": [
+   "WebSocket security",
+   "CSWSH",
+   "authorization"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Message auth CSWSH khatam karta hai par token JS mein hai (XSS risk, CSP se mitigated). Cookie + Origin check alternative hai. Per-account limits guest flood par weak (naye guests banao) -- guest creation rate limit (PLAN 7.3 per-IP 5/hour) aur global caps zaroori.",
+   "failure_scenarios": "Flood: budget -> 4429. Slow reader: 1013. Token leak: 2 h expiry. Malformed JSON: error code, connection band ho sakta hai.",
+   "alternatives": "Socket.IO auth middleware, signed short-lived WS tickets via HTTP, mTLS for internal.",
+   "scale_10x_100x": "10x par connection caps per process aur LB par per-IP limits; 100x par dedicated WS gateway with auth offload.",
+   "production_improvements": "Origin allow-list, per-IP caps at Caddy, WS metrics (connections, closes by code) aur abuse alerts."
+  }
+ },
+ {
+  "id": "MIRVO-060",
+  "project_slug": "p29-ride-food",
+  "category": "Security",
+  "difficulty": "Intermediate",
+  "question": "How is the ops API protected, and why does it have its own rate-limit bucket?",
+  "answer_hinglish": "Ops endpoints (DLQ replay/discard, outbox republish, sagas, streams, refunds, chaos, simulator, drills, alerts, health, metrics) powerful hain -- ek DLQ replay ya refund real effect karta hai. Protection:\n\n1. Mount hi conditionally: OPS_TOKEN set ho (16+ characters) tabhi /ops/* routes exist karte hain; warna 404 (test \"do not exist without an ops token configured\"). Matlab default deployment mein attack surface hi nahi.\n2. Har request X-Ops-Token header; compare timingSafeEqual se (length pehle check) -- constant-time, taaki response time se token guess na ho. Galat = 401.\n3. Har action caller ke address ke saath log.\n4. Actions khud safe-by-design: DLQ replay conditional (markReplayed sirf open record, ek hi replay jeetta hai), refund once (409 NOT_CAPTURED ya already), alert resolve once (409 after), drills allow-listed aur one at a time with cooldown, chaos settings validated aur TTL capped (max 10 min).\n5. Rate limit apna bucket (S4-15): key ops:<ip>. Kyun? Ek box par simulator aur operator dono 127.0.0.1 se aate hain; e2e run mein PUT /ops/chaos simulator load ke neeche 429 aaya -- operator drill controls se lock out. Alag bucket se busy simulator operator ko nahi rokta.\n\nOps web app token sessionStorage mein rakhta hai (tab band = gone), 401 par drop (S4-13). Limit: shared token hai, per-operator login nahi (PLAN ka scrypt admin login S1-22 ke baad bhi built nahi) -- audit mein \"kaun\" sirf IP hai.",
+  "why_needed": "Admin surface sabse sensitive hai: replay, refund aur chaos real effects karte hain; usse minimal aur constant-time gated hona chahiye.",
+  "real_world_analogy": "Bank ka strong room: sirf tab khulta hai jab manager ki chaabi set ho, aur har baar register mein entry.",
+  "how_it_works": "Middleware: header read -> Buffer compare -> next ya 401. Router tabhi mount jab config.opsToken.",
+  "in_this_project": "server/src/modules/ops/routes.ts::opsRoutes (timingSafeEqual), server/src/platform/ratelimit.ts::rateLimiter (ops:<ip> bucket), apps/ops-web/src/lib/token.ts, packages/core/src/ops.ts::OPS_TOKEN_HEADER; tests stage3-api.test.ts, stage4.test.ts \"need the token; whoami lists what this deployment can do\".",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/ops/routes.ts::opsRoutes",
+   "projects/29-ride-food/server/src/platform/ratelimit.ts::rateLimiter",
+   "projects/29-ride-food/apps/ops-web/src/lib/token.ts",
+   "projects/29-ride-food/packages/core/src/ops.ts::OPS_TOKEN_HEADER",
+   "projects/29-ride-food/server/test/stage4.test.ts"
+  ],
+  "code_example": "// real, server/src/platform/ratelimit.ts\nconst who = req.path.startsWith(\"/ops/\") ? `ops:${req.ip ?? \"unknown\"}` : req.account ? `a:${req.account.id}` : `ip:${req.ip ?? \"unknown\"}`;",
+  "code_language": "typescript",
+  "advantages": [
+   "No token = no endpoints",
+   "Constant-time compare",
+   "Operator never locked out by simulator"
+  ],
+  "disadvantages": [
+   "Shared token: per-person audit nahi",
+   "Token rotation manual"
+  ],
+  "common_mistakes": [
+   "=== se token compare",
+   "Admin routes hamesha mounted, sirf UI mein chhupe",
+   "Admin aur users ka ek hi rate bucket"
+  ],
+  "follow_up_questions": [
+   "How would you replace the shared token with per-operator auth?",
+   "Why sessionStorage and not localStorage for the ops token?",
+   "What makes DLQ replay safe to click twice?"
+  ],
+  "concepts": [
+   "admin security",
+   "constant-time comparison",
+   "rate limiting"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-061",
+  "project_slug": "p29-ride-food",
+  "category": "Security",
+  "difficulty": "Intermediate",
+  "question": "How do the HTTP rate limits work, and what happens when Redis (the limit store) fails?",
+  "answer_hinglish": "ratelimit-kit (repo ka 19-rate-limit) ke token buckets (S3-19):\n- Reads (GET/HEAD): 120 burst, 20 per s refill.\n- Writes (POST/PUT/PATCH/DELETE): 30 burst, 3 per s.\n- Key: signed-in account (a:<id>), warna IP (ip:<ip>), ops ke liye ops:<ip>. /health exempt.\n- Over limit: 429 RATE_LIMITED with Retry-After (seconds, min 1), details.retryAfter, aur RateLimit-* headers. SDK Retry-After parse karta hai; simulator 429 ko Retry-After tak wait karta hai (S4-1).\n- Sab RATE_* env se configurable.\n\nStore: REDIS_URL ho toh RedisStore (atomic Lua scripts, saare api replicas shared buckets), lekin FailoverStore mein wrapped: guard = circuit breaker (20 window, 10 min calls) + 100 ms timeout. Redis slow ya down -> per-process MemoryStore fallback (max 100,000 keys) aur warn log \"rate limit store degraded\". Matlab Redis outage par limits per-process ho jaati hain (thodi dheeli, N replicas = N x), par \"no limit\" kabhi nahi, aur 500 kabhi nahi. Agar store hi poori tarah fail (nahi hona chahiye) toh fail open with error log -- demo up rehta hai.\n\nToken bucket kyun? Burst allow karta hai (app screen load par 5-10 reads ek saath) aur average rate limit karta hai. WebSocket ka apna MessageBudget (40/10 per s per connection).",
+  "why_needed": "Public demo bots aur curious logon se click hoga; ek script dispatch ya orders flood na kar sake.",
+  "real_world_analogy": "Paani ki tanki (bucket) mein nal se dheere paani aata hai (refill); aap ek saath balti bhar sakte ho (burst) par lagataar zyada nahi le sakte.",
+  "how_it_works": "limiter.consume(who) -> decision { allowed, retryAfterMs, remaining } -> headers set -> next ya 429.",
+  "in_this_project": "server/src/platform/ratelimit.ts::rateLimiter, rateLimitStore, DEFAULT_RATE_LIMITS, MessageBudget; tests stage3-api.test.ts \"rate limits\" (429 with Retry-After). Decisions S3-19, S4-15.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/platform/ratelimit.ts::rateLimiter",
+   "projects/29-ride-food/server/src/platform/ratelimit.ts::rateLimitStore",
+   "projects/29-ride-food/server/src/platform/ratelimit.ts::DEFAULT_RATE_LIMITS",
+   "projects/29-ride-food/server/test/stage3-api.test.ts"
+  ],
+  "code_example": "// real, server/src/platform/ratelimit.ts\nexport const DEFAULT_RATE_LIMITS: RateLimitConfig = { readCapacity: 120, readPerSec: 20, writeCapacity: 30, writePerSec: 3 };",
+  "code_language": "typescript",
+  "advantages": [
+   "Shared limits across replicas",
+   "Redis outage par degrade, crash nahi",
+   "Standard headers"
+  ],
+  "disadvantages": [
+   "Fallback mode mein limit replicas se multiply",
+   "Per-IP behind NAT shared users ko hurt karta hai"
+  ],
+  "common_mistakes": [
+   "Redis down par saari requests 500",
+   "Retry-After na dena (clients hammer karte hain)",
+   "Sirf per-IP limit (signed-in users ko alag)"
+  ],
+  "follow_up_questions": [
+   "Fail open vs fail closed for a rate limiter?",
+   "Token bucket vs sliding window?",
+   "How would you limit guest account creation per IP?"
+  ],
+  "concepts": [
+   "rate limiting",
+   "token bucket",
+   "graceful degradation"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-062",
+  "project_slug": "p29-ride-food",
+  "category": "Security",
+  "difficulty": "Beginner",
+  "question": "Why is everything in Mirvo synthetic, and how were the real food photos licensed?",
+  "answer_hinglish": "Mirvo ek public demo hai jise koi bhi internet par khol sakta hai. Isliye (PLAN section 1 aur 7.3):\n- Cities fictional: Harbourline aur Kestrel Valley, seeded road graph, khaali lat/lng area mein -- koi real address, real person ka ghar nahi.\n- Names generated (neutral word lists), cars synthetic (vehicleFor accountId hash se model, colour, plate jaise \"HL 42 K 1234\").\n- Payments sirf mock (09-payments ke mock tokens); demo card form real card number jaisa kuch accept nahi karta.\n- Koi user-generated content doosre visitor ko nahi dikhta: ratings sirf stars, free text nahi, guest uploads nahi. Isse moderation aur zyada tar XSS risk scope se bahar.\n- Name, logo, colours original (indigo ride, plum food, teal ops); kisi real company ki naqal nahi.\n\nPhotos (UI-2): pehle illustrations SVG the (S1-17). Redesign mein real dish photos laaye -- 87 files Flickr se, Openverse ke through dhoondhi, licences CC0 / CC BY / CC BY-SA 2.0. Har ek crop aur resize karke webp mein apps/food-web/public/photos mein (self-hosted, hot-linking nahi). public/photos/credits.json har file ka title, author, license, licenseUrl, source rakhta hai, aur /credits page sab credits dikhata hai (Food home se linked) -- CC BY ka attribution requirement isi se pura hota hai. Jis dish ki achhi photo nahi mili, woh bina picture; covers drawing par fall back. Test photos.test.tsx: \"every listed photo is there, with an author, an open licence and a source\".",
+  "why_needed": "Public demo mein real logon ka data, copyrighted images ya brand imitation legal aur ethical risk hai.",
+  "real_world_analogy": "Film set ka nakli shehar: sadkein aur dukaanein asli jaisi, par koi asli pata nahi -- aur jo poster lagaye unke credits end mein.",
+  "how_it_works": "credits.json list; PHOTO_FILES set (lib/photo-list.ts) app ko batata hai kaunsi photo exist karti hai; missing ya load-fail par FoodArt drawing.",
+  "in_this_project": "apps/food-web/public/photos/credits.json, apps/food-web/src/lib/photo-list.ts, apps/food-web/src/screens/CreditsScreen.tsx, apps/food-web/test/photos.test.tsx, server/src/modules/geo/cities.ts::CITIES, server/src/modules/identity/names.ts::guestName.",
+  "implementation_files": [
+   "projects/29-ride-food/apps/food-web/public/photos/credits.json",
+   "projects/29-ride-food/apps/food-web/src/lib/photo-list.ts",
+   "projects/29-ride-food/apps/food-web/src/screens/CreditsScreen.tsx",
+   "projects/29-ride-food/apps/food-web/test/photos.test.tsx",
+   "projects/29-ride-food/server/src/modules/geo/cities.ts::CITIES"
+  ],
+  "code_example": "// real, apps/food-web/public/photos/credits.json (first entry)\n{\n \"file\": \"dish-curry-1.webp\",\n \"title\": \"tandoori paneer\",\n \"author\": \"stu_spivack\",\n \"license\": \"CC BY-SA 2.0\",\n \"licenseUrl\": \"https://creativecommons.org/licenses/by-sa/2.0/\",\n \"source\": \"https://www.flickr.com/photos/35034346243@N01/2303823392\"\n}",
+  "code_language": "json",
+  "advantages": [
+   "No PII, no moderation load",
+   "Licence compliance test se checked",
+   "Self-hosted images (no third-party requests)"
+  ],
+  "disadvantages": [
+   "CC BY-SA ka share-alike: modified (cropped) images bhi same licence ke neeche",
+   "Har nayi photo ke liye credit discipline"
+  ],
+  "common_mistakes": [
+   "Google Images se photos uthana",
+   "Hot-linking (unke server par load, link toot sakta hai)",
+   "Credits bina licence URL"
+  ],
+  "follow_up_questions": [
+   "What does CC BY-SA require when you crop a photo?",
+   "Why no user uploads in a public demo?",
+   "How would you moderate if reviews were added?"
+  ],
+  "concepts": [
+   "synthetic data",
+   "image licensing",
+   "privacy by design"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-063",
+  "project_slug": "p29-ride-food",
+  "category": "Failure Scenarios",
+  "difficulty": "Advanced",
+  "question": "The payment provider goes down while orders are being placed. Walk through exactly what happens.",
+  "answer_hinglish": "Drill D3 \"payments down\" yahi karta hai (chaos proxy connection refuse/destroy, 40 s).\n\n1. Eater order place karta hai: API pe koi farak nahi -- order PLACED + outbox, 202. API kabhi payments ko synchronously call nahi karta.\n2. food-saga authorise: Payments09 -> connection refused -> RetryPolicy 3 attempts (retry budget ke andar) -> breaker failures ginta hai -> 50% of 10-call window (min 4) par OPEN 5 s -> baaki calls fail-fast. Result UNKNOWN.\n3. Saga: payment NONE -> PENDING, step resolve, backoff 500 ms doubling to 30 s with jitter. Eater app \"confirming payment\" dikhata hai (honest status, countdown ke saath retrying). Kitchen ko order nahi dikhta (unpaid order kabhi kitchen tak nahi).\n4. Resolve attempts: lookup bhi fail -> UNKNOWN -> backoff. Koi nayi key nahi, koi blind second charge nahi.\n5. Drill revert (TTL) -> provider up -> breaker half-open -> agla resolve: lookup NOT_FOUND (request kabhi pahuncha nahi) aur order abhi wait kar raha -> SAME key se authorise -> AUTHORISED -> kitchen ko order. Ya FOUND AUTHORISED (lost reply) -> apply. Exactly ek hold.\n6. Agar eater ne beech mein cancel kiya: closed + NOT_FOUND -> 120 s grace -> NONE; FOUND -> void.\n\nDrill recovery rule: koi saga retrying nahi, koi payment PENDING nahi, breaker open nahi. Recovery window unknownGraceMs + 2 x max backoff = 180 s (S4-19), kyunki cancelled-while-unknown orders grace window ka wait karte hain. test:pay mein real 09 ke saath: \"PENDING during the outage, one authorisation at 09 after the revert, drill recovered\".",
+  "why_needed": "Dependency outage sabse common production incident hai; system ko slow hona chahiye, galat nahi.",
+  "real_world_analogy": "Bank ka server down: dukaandar order likh leta hai \"payment pending\", saamaan pack nahi karta, aur server aane par same bill number se payment try karta hai -- do baar nahi kaat-ta.",
+  "how_it_works": "Breaker open = calls ko turant fail, provider ko recover hone ka time; backoff with jitter = retry storm nahi; same key = no double charge.",
+  "in_this_project": "server/src/modules/payments/payments09.ts::Payments09 (breaker), payments/saga.ts::PaymentSagaRunner, core ops.ts::DRILLS, server/src/modules/ops/drills.ts::DrillRunner; server/test-pay/drill.pay.test.ts; PLAN S4-19.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/payments/payments09.ts::Payments09",
+   "projects/29-ride-food/server/src/modules/payments/saga.ts::PaymentSagaRunner",
+   "projects/29-ride-food/packages/core/src/ops.ts::DRILLS",
+   "projects/29-ride-food/server/src/modules/ops/drills.ts::DrillRunner",
+   "projects/29-ride-food/server/test-pay/drill.pay.test.ts"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Booking path unaffected",
+   "No double charge",
+   "Automatic recovery after revert"
+  ],
+  "disadvantages": [
+   "Orders minutes tak PENDING (user wait)",
+   "Recovery 180 s tak (grace window)"
+  ],
+  "common_mistakes": [
+   "API mein sync payment (outage = booking outage)",
+   "Retry with new keys",
+   "Breaker ke bina hammering"
+  ],
+  "follow_up_questions": [
+   "Why does the saga not give up and decline after N failures?",
+   "What does the eater see at each step?",
+   "How would you tell users the provider is down globally?"
+  ],
+  "concepts": [
+   "dependency failure",
+   "circuit breaker",
+   "graceful degradation"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Async authorise: outage mein orders accept hote hain par fulfil nahi -- user ko PENDING dikhana padta. Alternative: outage detect hone par new orders ko 'payments unavailable' se refuse -- clear UX, lost sales.",
+   "failure_scenarios": "Outage lamba (ghante): sagas 30 s cap par retry karte rehte hain, PENDING orders badhte hain -- abhi koi max-pending timeout nahi (eater cancel kar sakta). Provider partial (50% errors, D2): retries budget ke andar, breaker shayad open.",
+   "alternatives": "Queue payments for later, fallback provider, admission control (new orders band).",
+   "scale_10x_100x": "10x par retry traffic provider ko recovery ke time hammer kar sakta -- jitter + breaker + budget zaroori (hai). 100x par provider-level bulkhead aur global outage flag.",
+   "production_improvements": "Global 'payments degraded' banner from breaker state, max PENDING age policy, aur alert on breaker open > N s."
+  }
+ }
+]

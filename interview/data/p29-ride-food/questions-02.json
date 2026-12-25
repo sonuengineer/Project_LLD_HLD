@@ -1,0 +1,1003 @@
+[
+ {
+  "id": "MIRVO-022",
+  "project_slug": "p29-ride-food",
+  "category": "Internal Implementation",
+  "difficulty": "Intermediate",
+  "question": "How does restaurant and dish search work, including typo correction?",
+  "answer_hinglish": "Search do hisson mein hai: candidates nikalna aur ranking.\n\nCandidates: food.search_docs table (har restaurant ek doc \"r:<id>\", har available dish ek doc \"d:<itemId>\"). Column tsv GENERATED hai: setweight(to_tsvector('simple', title), 'A') || setweight(to_tsvector('simple', body), 'B'), GIN index ke saath. 'simple' config kyun? Dish names mostly proper nouns hain (biryani, dosa), English stemming unhe kharab karta. Query prefix tsquery banti hai (toTsQuery), toh \"biry\" bhi match.\n\nTypo correction: per-city word list food.search_words (city_id, word) trigram GIN index ke saath. Har query word ke liye alternativesFor: prefix hit ho toh word rakho, warna pg_trgm similarity(word, $2) >= 0.3 wale top 3 words (\"panir\" -> \"paneer\"). Query plan = groups of alternatives; ek doc tabhi match hai jab har group ka koi alternative match kare.\n\nRanking: ek hi TypeScript function rankDocs / scoreDoc (packages/core/src/search.ts) dono adapters ke liye -- har group ka best word score, + 1 agar open, + 0.5 agar restaurant; ties title, itemId, restaurantId se. Memory adapter (searchDocs) parity test mein oracle hai, toh Postgres aur memory same results dete hain (S3-18). Index menu-search consumer rebuild karta hai -- ek menu event par us restaurant ka re-index, pg_advisory_xact_lock(hashtext('mirvo-search:' || city)) ke andar, aur boot par agar khaali ho. Sold out dish index mein nahi aati.",
+  "why_needed": "Eaters \"biryani\" ya \"panir\" (typo) type karte hain; LIKE scan slow hai aur ranking nahi deta. 2 shared cores par Elasticsearch chalana budget ke bahar hai.",
+  "real_world_analogy": "Library ka card catalogue: title wale cards pehle (weight A), description baad mein (B); aur librarian spelling galat ho toh \"kya aapka matlab paneer tha?\" bolta hai.",
+  "how_it_works": "SEARCH_LIMITS: maxWords 6, maxWordLength 30, maxQueryLength 80, similarity 0.3, corrections 3, results 30. Search route hits ko catalog cache se picture key bhi deta hai (UI-12, koi naya column nahi).",
+  "in_this_project": "server/src/modules/search/index.ts::PgSearchIndex, MemorySearchIndex, docsFor, searchRoutes; packages/core/src/search.ts::rankDocs, scoreDoc, planQuery; migrations/008_search.sql. Tests server/test-int/search.int.test.ts (parity), server/test/stage3-api.test.ts \"finds dishes and restaurants, corrects a typo, ranks open places first\".",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/search/index.ts::PgSearchIndex",
+   "projects/29-ride-food/packages/core/src/search.ts::rankDocs",
+   "projects/29-ride-food/migrations/008_search.sql",
+   "projects/29-ride-food/server/test-int/search.int.test.ts",
+   "projects/29-ride-food/server/test/stage3-api.test.ts"
+  ],
+  "code_example": "-- real, migrations/008_search.sql (trimmed)\ntsv TSVECTOR GENERATED ALWAYS AS (\n  setweight(to_tsvector('simple', title), 'A') || setweight(to_tsvector('simple', body), 'B')) STORED\nCREATE INDEX search_docs_tsv ON food.search_docs USING GIN (tsv);\nCREATE INDEX search_words_trgm ON food.search_words USING GIN (word gin_trgm_ops);",
+  "code_language": "sql",
+  "advantages": [
+   "Ek engine (Postgres) mein FTS + typo tolerance",
+   "Ranking ek function, memory aur pg parity proven",
+   "Projection rebuildable"
+  ],
+  "disadvantages": [
+   "Eventual: menu change ke baad search ek consumer poll tak purana",
+   "Geo-distance ranking nahi (sirf city filter)"
+  ],
+  "common_mistakes": [
+   "Menu tables par seedha LIKE '%q%' join",
+   "English stemmer dish names par",
+   "Ranking SQL aur JS mein alag alag likhna"
+  ],
+  "follow_up_questions": [
+   "When would you move to Elasticsearch / OpenSearch?",
+   "Why a separate word list for trigram instead of trigram on the documents?",
+   "How do you keep the index fresh?"
+  ],
+  "concepts": [
+   "full-text search",
+   "pg_trgm",
+   "projection"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-023",
+  "project_slug": "p29-ride-food",
+  "category": "Internal Implementation",
+  "difficulty": "Intermediate",
+  "question": "How does the catalog cache (L1/L2) work, and how does a kitchen price change reach eaters at once?",
+  "answer_hinglish": "CatalogCache cache-kit ka TwoLevelCache use karta hai: L1 = in-process LruCache (2000 entries, 30 s TTL), L2 = Redis (5 min TTL), prefix mirvo:catalog:. Memory mode mein MemoryL2 same L2 contract ka twin hai. Keys: city:<cityId> (restaurant cards list), rest:<id> (restaurant detail), menu:<restaurantId>. getOrLoad: L1 -> L2 -> store, aur cache-kit concurrent misses ko ek load mein merge karta hai (single-flight).\n\nSirf browse reads cache hote hain (S3-17). Cart pricing, order placing aur kitchen console store seedha padhte hain -- isliye stale cached price kabhi checkout total tak nahi pahunch sakta (test \"the cache never prices an order: a stale cached menu cannot make checkout accept an old price\").\n\nInvalidation do baar: (1) kitchen ka write turant food.menuChanged hook se catalog.invalidate(restaurantId, cityId) -- teeno keys delete, aur cache-kit pub/sub se har api replica ka L1 bhi; (2) menu-cache stream consumer har menu / opening event par dobara invalidate karta hai (koi bhi writer, lost pub/sub message, write aur delete ke beech crash) aur bus par menu:<restaurantId> publish karta hai, toh khula menu page bina reload re-read karta hai. Bound: \"event consume hone tak\" (lagbhag poll interval), TTL backstop agar event kabhi lost ho. Mutant CA1 (menu key delete hatao) caught.",
+  "why_needed": "Eater home page aur menus har edit par hazaar baar padhe jaate hain; par kitchen live price badalti hai, toh stale menu ek visible bug hai.",
+  "real_world_analogy": "Restaurant ke bahar menu board (cache) aur kitchen ka register (truth). Board bas dikhane ke liye; bill hamesha register se banta hai. Price badla toh waiter board turant mitata hai, aur manager shift end par ek baar phir check karta hai.",
+  "how_it_works": "invalidate() Promise.all mein teen cache.delete. redisCatalogL2 commands ke liye ek connection aur subscriber mode ke liye duplicate connection deta hai.",
+  "in_this_project": "server/src/modules/catalog-cache/index.ts::CatalogCache, MemoryL2, redisCatalogL2; server/src/runtime.ts (menuChanged hook aur menu-cache consumer). Test stage3-api.test.ts \"a kitchen price change is visible to eaters at once and announced on menu:<id>\". Surge cache nahi hota.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/catalog-cache/index.ts::CatalogCache",
+   "projects/29-ride-food/server/src/modules/catalog-cache/index.ts::MemoryL2",
+   "projects/29-ride-food/server/src/runtime.ts",
+   "projects/29-ride-food/server/test/stage3-api.test.ts"
+  ],
+  "code_example": "// real, server/src/modules/catalog-cache/index.ts\nasync invalidate(restaurantId: string, cityId: string): Promise<void> {\n  await Promise.all([this.cache.delete(`menu:${restaurantId}`), this.cache.delete(`rest:${restaurantId}`), this.cache.delete(`city:${cityId}`)]);\n}",
+  "code_language": "typescript",
+  "advantages": [
+   "Reads cheap, writes visible quickly",
+   "Price correctness cache par depend nahi",
+   "Double invalidation se lost message bhi theek"
+  ],
+  "disadvantages": [
+   "Do layers ki TTLs tune karni padti hain",
+   "L1 per process: invalidation pub/sub par depend (TTL backstop)"
+  ],
+  "common_mistakes": [
+   "Checkout ko cached menu se price karna",
+   "Sirf TTL par bharosa (5 min stale price)",
+   "Write ke turant baad delete bhool jaana"
+  ],
+  "follow_up_questions": [
+   "What is a cache stampede and how does single-flight help?",
+   "Why not cache surge?",
+   "What is the staleness bound after a price edit?"
+  ],
+  "concepts": [
+   "two-level cache",
+   "cache invalidation",
+   "pub/sub"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-024",
+  "project_slug": "p29-ride-food",
+  "category": "Internal Implementation",
+  "difficulty": "Advanced",
+  "question": "How does the OutboxRelay avoid sending a batch twice, and how is it woken up?",
+  "answer_hinglish": "Teen layers:\n\n1. Store level (PgOutboxStore.relay): ek transaction -- SELECT unpublished ORDER BY seq LIMIT 200 FOR UPDATE SKIP LOCKED -> publish callback (XADD har row ka, stream = mirvo:<aggregate>:<city>) -> UPDATE published_at WHERE seq = ANY(...) -> COMMIT. SKIP LOCKED ka matlab doosra relay (doosra worker process) locked rows skip karke agla batch leta hai, toh normal case mein ek row do baar nahi jaati. Crash XADD ke baad aur COMMIT se pehle: rows unpublished rehti hain, agla pass dobara bhejta hai -- duplicate, par lost nahi.\n\n2. Process level (OutboxRelay.runOnce): concurrent calls running pass mein join karte hain (coalesce), aur agar beech mein koi aur call aayi toh again flag set -- pass khatam hote hi ek aur round. Loop tab tak jab tak batch full aata rahe (n < batch -> break). Test \"concurrent relay passes coalesce; a row is never sent twice by one healthy relay\".\n\n3. Wake-up: migration 007 ka statement-level trigger AFTER INSERT ON platform.outbox -> pg_notify('mirvo_outbox', ''). listenForOutbox ek dedicated pool client par LISTEN karta hai aur notify par relay chalata hai. Notification lost ho sakti hai (connection drop) -- isliye poll timer bhi safety net hai. Memory mode mein MemoryOutbox.onAppend twin hai. onPublished callback local consumers ko jagata hai, toh event latency lagbhag commit + ek poll.",
+  "why_needed": "Relay hi woh jagah hai jahan 'committed' 'published' banta hai; isse duplicates kam aur latency low rakhni hai bina safety tode.",
+  "real_world_analogy": "Dak ghar ke kai clerk ek hi bori se chitthiyan nikaal rahe hain; jo chitthi kisi ke haath mein hai (locked) usse doosra skip karta hai, aur ghanti (NOTIFY) bajte hi koi na koi bori kholta hai.",
+  "how_it_works": "RelayFaults.beforePublish / afterPublish tests mein crash inject karte hain. Published rows RETENTION.outboxMs = 7 din baad prune (5000 per batch).",
+  "in_this_project": "server/src/platform/outbox.ts::OutboxRelay, PgOutboxStore, listenForOutbox, MemoryOutbox; migrations/007_reliability.sql outbox_notify trigger; server/src/worker.ts::RETENTION. Tests server/test/reliability.test.ts aur server/test-int/reliability.int.test.ts.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/platform/outbox.ts::OutboxRelay",
+   "projects/29-ride-food/server/src/platform/outbox.ts::listenForOutbox",
+   "projects/29-ride-food/migrations/007_reliability.sql",
+   "projects/29-ride-food/server/src/worker.ts::RETENTION",
+   "projects/29-ride-food/server/test-int/reliability.int.test.ts"
+  ],
+  "code_example": "// real, server/src/platform/outbox.ts OutboxRelay.runOnce (trimmed)\nif (this.running) { this.again = true; return this.running; }\nthis.running = (async () => {\n  let total = 0;\n  try {\n    do {\n      this.again = false;\n      for (;;) {\n        const n = await this.store.relay(this.batch, this.now(), async (rows) => {\n          for (const row of rows) await this.streams.add(row.stream, encodeEvent(row));\n        });\n        total += n;\n        if (n < this.batch) break;\n      }\n    } while (this.again);\n  } finally { this.running = null; }\n  return total;\n})();",
+  "code_language": "typescript",
+  "advantages": [
+   "Multiple relays safe",
+   "NOTIFY se low latency, poll se no lost wake-ups",
+   "Coalescing se thundering calls ek pass"
+  ],
+  "disadvantages": [
+   "Transaction XADD ke dauraan khula rehta hai (Redis slow = DB locks held)",
+   "Do relays ke saath global ordering weak"
+  ],
+  "common_mistakes": [
+   "Relay ko SKIP LOCKED ke bina chalana (duplicates ya lock waits)",
+   "Sirf NOTIFY par bharosa",
+   "Publish ke baad alag transaction mein mark karna"
+  ],
+  "follow_up_questions": [
+   "What happens to ordering when two relays run?",
+   "Why is the trigger FOR EACH STATEMENT, not FOR EACH ROW?",
+   "What if XADD hangs?"
+  ],
+  "concepts": [
+   "outbox relay",
+   "SKIP LOCKED",
+   "LISTEN/NOTIFY"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "XADD ko DB transaction ke andar rakhna simple hai aur mark ko atomic banata hai, par Redis slow ho toh row locks hold hote hain. Alternative: pehle claim (UPDATE claimed_at) commit, phir publish, phir mark -- zyada steps, zyada states.",
+   "failure_scenarios": "Redis down: publish throw, transaction rollback, rows unpublished, backlog badhta hai (ops Queues page). Relay process dead: koi doosra worker ya restart. Notification connection drop: poll catch karta hai.",
+   "alternatives": "Debezium / logical decoding CDC, pgmq, polling without NOTIFY.",
+   "scale_10x_100x": "10x par batch size aur relay count badhao; 100x par outbox per city partition aur per-partition relay (ordering per partition), ya CDC.",
+   "production_improvements": "Relay lag metric (oldestUnpublishedAt already OutboxStats mein), XADD timeout, aur alert agar unpublished count badhta rahe."
+  }
+ },
+ {
+  "id": "MIRVO-025",
+  "project_slug": "p29-ride-food",
+  "category": "Internal Implementation",
+  "difficulty": "Advanced",
+  "question": "How does the Payments09 adapter call the real 09-payments service safely?",
+  "answer_hinglish": "Payments09 PaymentsPort implement karta hai aur 09-payments ko jaisa hai waisa use karta hai (project 09 mein koi change nahi -- repo rule). Har HTTP exchange resilience-kit policies se guzarta hai, order mein: RetryPolicy (maxAttempts 3, RetryBudget, sirf retryable HTTP: network error, 5xx, timeout) -> CircuitBreaker (10-call window, min 4 calls, 50% failure par open, 5 s open; 404 / 409 / 422 answers hain, failures nahi) -> TimeoutPolicy (4 s per attempt; 09 ka apna provider timeout 1 s + retries hai, slow bank lagbhag 3.5 s mein answer deta hai).\n\nRetry safe kyun? Har mutating call same Idempotency-Key carry karti hai aur 09 apna stored answer replay karta hai. Jo kit definite answer mein nahi badal paata (timeout, breaker open, 5xx after retries) woh UNKNOWN banta hai -- saga phir lookup karta hai.\n\nLookup: 09 mein merchant reference se lookup endpoint nahi hai. Lekin 09 payment ka id deterministic banata hai: uuid5(NAMESPACE_URL, \"bp-payments:payment:<merchant>:<key>\"). Adapter wahi uuid5 nikaalta hai (RFC 4122 v5, SHA-1) aur GET karta hai; fallback listing aur reference match. Yeh derivation ek unit test 09 ke algorithm ke against pin karta hai, aur real-service tests (test:pay) bhi (S3-11).\n\nMerchant (S3-12): PAYMENTS_API_KEY diya toh woh, warna PAYMENTS_ADMIN_TOKEN se ek baar merchant create karke key platform.settings mein. Demo cards 09 ke mock tokens par map hote hain (MOCK_TOKENS): tok_visa, tok_declined, tok_slow, tok_capture_fails.",
+  "why_needed": "Payments ek alag service hai jiska network fail hoga; adapter ko har failure ko 'known' ya 'unknown' mein classify karna hai, aur kabhi double charge nahi.",
+  "real_world_analogy": "Bank ka phone banking: line busy (breaker), call drop (timeout -- shayad kaam hua), aur aap har baar same reference number bolte ho taaki bank duplicate na kare.",
+  "how_it_works": "stats: calls, unknown, retries, breakerOpen. breaker-state events log hote hain (warn). Ops health page breaker state dikhata hai.",
+  "in_this_project": "server/src/modules/payments/payments09.ts::Payments09, uuid5, stateOf09, createMerchant09; port.ts::MOCK_TOKENS, PaymentsPort. Tests server/test/payments09.test.ts, server/test-pay/adapter.pay.test.ts (real 09; tok_flaky dikhata hai ki 09 apne provider ko internally retry karta hai, Mirvo flake nahi dekhta).",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/payments/payments09.ts::Payments09",
+   "projects/29-ride-food/server/src/modules/payments/payments09.ts::uuid5",
+   "projects/29-ride-food/server/src/modules/payments/port.ts::MOCK_TOKENS",
+   "projects/29-ride-food/server/test/payments09.test.ts",
+   "projects/29-ride-food/server/test-pay/adapter.pay.test.ts"
+  ],
+  "code_example": "// real, server/src/modules/payments/payments09.ts constructor (trimmed)\nthis.policy = wrap(\n  new RetryPolicy({ name: \"payments09-retry\", maxAttempts: o.maxAttempts ?? 3, budget: new RetryBudget(), shouldRetry: isRetryableHttp, onEvent }),\n  this.breaker,\n  new TimeoutPolicy({ name: \"payments09-timeout\", ms: o.timeoutMs ?? 4000, onEvent }),\n);",
+  "code_language": "typescript",
+  "advantages": [
+   "Provider down par fail-fast (breaker)",
+   "Retry budget se retry storm nahi",
+   "Lookup without changing 09"
+  ],
+  "disadvantages": [
+   "uuid5 derivation 09 ke internal rule par coupled hai (test se pinned)",
+   "Retries adapter aur saga dono mein -- total latency badh sakti hai"
+  ],
+  "common_mistakes": [
+   "Timeout ko decline treat karna",
+   "4xx ko breaker failure ginna (ek bad request se breaker open)",
+   "Retry bina idempotency key ke"
+  ],
+  "follow_up_questions": [
+   "Why is the retry inside the breaker and the timeout innermost?",
+   "What is a retry budget?",
+   "What happens if 09 changes its id rule?"
+  ],
+  "concepts": [
+   "circuit breaker",
+   "retry budget",
+   "service adapter"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Retry outermost, breaker beech mein, timeout innermost: har attempt ka apna timeout, aur breaker har attempt ginta hai. Breaker open ho toh retry policy turant fail hoti hai. Trade-off: 3 attempts x 4 s = 12 s worst case per call, saga ka backoff uske upar.",
+   "failure_scenarios": "09 down: connection refused -> retries -> breaker open -> UNKNOWN fast. 09 slow: timeout -> UNKNOWN -> PENDING -> lookup. 09 ne kaam kiya par reply lost: same key replay ya lookup se mila.",
+   "alternatives": "Provider SDK, service mesh retries (Envoy), async queue to payments with callback.",
+   "scale_10x_100x": "10x par bulkhead (concurrent calls cap) zaroori; 100x par multiple providers with routing, per-merchant rate limits, aur webhooks se status.",
+   "production_improvements": "Breaker state metric aur alert, p99 provider latency, merchant key ko secret store mein (abhi platform.settings mein; stage 6 revisit)."
+  }
+ },
+ {
+  "id": "MIRVO-026",
+  "project_slug": "p29-ride-food",
+  "category": "Architecture & System Design",
+  "difficulty": "Intermediate",
+  "question": "What runs in which process (ROLES=api, the worker, the simulator, the chaos proxy), and why is the dispatcher inside the api?",
+  "answer_hinglish": "Memory mode (npm run dev): sab ek process mein -- API, WebSocket, dispatcher, worker role, simulator (SIMULATOR=1), in-memory streams aur fake payments. Koi Docker nahi.\n\nProduction-like split (S3-20):\n- api (ROLES=api): Express /api/v1, WebSocket /api/v1/ws, dispatcher tick, surge recompute. Fleet presence aur live positions yahan memory mein hain.\n- worker (server/dist/main-worker.js): outbox relay, saare consumer groups (food-saga, ride-saga, notify, menu-cache, menu-search), saga sweeps, pruning, health WORKER_HEALTH_PORT par. Bina ROLES=api ke (ROLES=all) api khud worker role chalata hai.\n- simulator (main-simulator.js): public API + WebSocket ka client, Redis se steer (sim:knobs, sim:status, sim:cmd).\n- chaos-proxy (main-chaos-proxy.js, port 4299): 09-payments ke saamne fault injection.\n- 09-payments: alag Python service.\n\nDispatcher api mein kyun? Kyunki matching ko fleet presence aur positions chahiye jo WebSocket pings se api process ki memory mein aate hain. Alag dispatcher process ko woh Redis se padhne padte -- ek hop aur, aur safety kuch nahi badhti kyunki assignment truth already conditional writes hain (S3-24). Cross-process \"changed\" notices RedisBus (channel mirvo:bus) se jaate hain. Smallest split jo worker ko restart hone deta hai bina sockets giraaye. PLAN ka 5-process design (alag realtime aur dispatch) measure karke hi hoga; A1 rehearsal abhi open hai (S2-20).",
+  "why_needed": "Split wahan karo jahan runtime behaviour alag ho: retries wala background kaam (worker) restart ho sake bina live connections tode.",
+  "real_world_analogy": "Restaurant mein waiter (api) customers se baat karta hai aur kitchen (worker) peeche kaam karta hai; kitchen band ho kar dobara khule toh customers ki table nahi uthani padti.",
+  "how_it_works": "boot.ts config.roles dekh kar decide karta hai worker in-process chalana hai ya nahi; worker-kill drill split mode mein Redis flag set karta hai jise worker heartbeat par dekh ke exit(1) karta hai.",
+  "in_this_project": "server/src/main-api.ts, server/src/main-worker.ts, server/src/main-simulator.ts, server/src/main-chaos-proxy.ts, server/src/boot.ts::boot, server/src/config.ts::loadConfig, server/src/platform/redis.ts::RedisBus. S4-21: split deployment haath se chalaya -- RSS 76-176 MB per process, CPU lagbhag 20% api, 23% worker, 4% simulator (ek core ka, dev PC).",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/boot.ts::boot",
+   "projects/29-ride-food/server/src/config.ts::loadConfig",
+   "projects/29-ride-food/server/src/main-worker.ts",
+   "projects/29-ride-food/server/src/platform/redis.ts::RedisBus",
+   "projects/29-ride-food/PLAN.md"
+  ],
+  "code_example": "// real, server/src/main-api.ts (comment + line)\n// with ROLES=all (the default, and always in memory mode) it also runs the worker role in-process -- outbox relay,\n// ... (DATABASE_URL + REDIS_URL, ROLES=api) main-worker.ts runs those and the bus carries notices over Redis.\nconst runWorker = config.roles === \"all\" || !config.databaseUrl;",
+  "code_language": "typescript",
+  "advantages": [
+   "Worker restart sockets nahi todta",
+   "Ek image, roles env se",
+   "Simulator API ke event loop se alag"
+  ],
+  "disadvantages": [
+   "Dispatcher aur WebSocket ek process mein -- WS load matching ko slow kar sakta hai",
+   "Api ke multiple instances par fleet memory split ho jaayegi (stage 5 problem)"
+  ],
+  "common_mistakes": [
+   "Har module ko process bana dena",
+   "Split karna bina measure kiye"
+  ],
+  "follow_up_questions": [
+   "What changes when you run two api instances?",
+   "How would you move the dispatcher out?",
+   "Why is the simulator its own process?"
+  ],
+  "concepts": [
+   "process roles",
+   "deployment topology",
+   "modular monolith"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-027",
+  "project_slug": "p29-ride-food",
+  "category": "Architecture & System Design",
+  "difficulty": "Advanced",
+  "question": "Walk through booking a ride end to end, module by module.",
+  "answer_hinglish": "1. Quote: rider app POST /rides/quotes (pickup, dropoff). pricing module route nikaalta hai (A* on road graph via geo), surge multiplier (SurgeEngine, geohash-5 cell), teen products ke fares + upper bound, aur har ek ka signed quote token (2 min). Rider ke map par \"cars near you\" GET /cities/:id/vehicles se.\n2. Request: POST /rides with Idempotency-Key aur quote token. Gateway: auth (bearer), requireRole rider, rate limit, idempotent middleware. RideService.request token verify karta hai (QUOTE_EXPIRED / QUOTE_INVALID), ek transaction mein trip REQUESTED + outbox event (ride.requested). UNIQUE (rider_id, idempotency_key) aur one active trip per rider (409 ACTIVE_TRIP) backstops. 202 + trip.\n3. Authorise: relay -> mirvo:trip:<city> -> ride-saga consumer -> PaymentSagaRunner authorise upper bound (key mirvo-auth-trip-<id>). AUTHORISED -> trip SEARCHING, dispatch job create. Decline -> PAYMENT_FAILED, koi dispatch nahi.\n4. Match: dispatcher tick: nearest 8, ETA top 5, offer 10 s. Driver ke worker:<id> topic par changed notice; driver app offer sheet with countdown.\n5. Accept: POST /offers/:id/accept (Idempotency-Key) -> conditional acceptOffer -> JobOwner.onAssigned (rides) -> trip MATCHED (version check). Rider ke trip:<id> topic par changed; app re-read karta hai.\n6. Live: driver app (useAutoDrive demo mein) loc pings bhejta hai -> RealtimeServer -> fleet -> trip topic par pos (conflated). Rider map par car chalti hai.\n7. ARRIVE, START, END: driver POSTs, har ek state machine + version check + outbox. END par final fare odometer se, hold se capped.\n8. Capture: ride-saga capture final fare (key mirvo-capture-<id>-r1); earnings row (driver 80%); notify consumer inbox item \"receipt\".",
+  "why_needed": "System design round ka core: interviewer har hop par \"yahan fail ho toh?\" poochta hai. Flow ko modules aur keys ke saath bolna aana chahiye.",
+  "real_world_analogy": "Airport taxi counter: pehle fixed rate ki parchi (quote), phir card hold, phir taxi assign, safar, aur aakhir mein actual meter se bill -- har step ki apni receipt.",
+  "how_it_works": "Har state change = ek transaction + outbox; har cross-module side effect = event; har client update = changed notice + HTTP re-read. API kabhi payments ko synchronously call nahi karta.",
+  "in_this_project": "server/src/modules/rides/service.ts::RideService, rides/workflow.ts::RideWorkflow, pricing/service.ts::PricingService, dispatch/dispatcher.ts, payments/saga.ts, realtime/server.ts; e2e/ride-journey.spec.ts (rider aur driver do browsers mein trip complete karte hain). PLAN 3.4 \"Book a ride\" sequence diagram.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/rides/service.ts::RideService",
+   "projects/29-ride-food/server/src/modules/rides/workflow.ts::RideWorkflow",
+   "projects/29-ride-food/server/src/modules/pricing/service.ts::PricingService",
+   "projects/29-ride-food/e2e/ride-journey.spec.ts",
+   "projects/29-ride-food/PLAN.md"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Har hop crash-safe (outbox, keys, conditional writes)",
+   "Dispatch tabhi jab paisa hold ho",
+   "Client updates cheap (changed + re-read)"
+  ],
+  "disadvantages": [
+   "Kai async hops: request se SEARCHING tak relay + consumer latency",
+   "Debug karne ke liye trace viewer nahi (traceparent travel karta hai, viewer cut S4-7)"
+  ],
+  "common_mistakes": [
+   "API se synchronously payment authorise karna (provider slow = API slow)",
+   "Dispatch ko authorise se pehle shuru karna"
+  ],
+  "follow_up_questions": [
+   "Where can this flow lose a ride, and what recovers it?",
+   "Why 202 instead of 201 for POST /rides?",
+   "What does the rider see while the payment is PENDING?"
+  ],
+  "concepts": [
+   "system design",
+   "request lifecycle",
+   "event-driven"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Async saga se API fast aur provider se decoupled, par user ko intermediate states (confirming payment) dikhane padte hain. Sync authorise simpler UX deta par provider outage = booking outage.",
+   "failure_scenarios": "Relay down: trip REQUESTED rukta hai, outbox backlog. Saga worker down: XAUTOCLAIM. Dispatcher crash: deadlines DB mein. Driver phone silent: presence false, trip server-side continue. Capture fail: rounds, ATTENTION, DLQ.",
+   "alternatives": "Sync payment in request path, choreography between services, dedicated dispatch service with its own DB.",
+   "scale_10x_100x": "10x par per-city streams aur partitioning (stage 5 design), dispatcher per city lease; 100x par geo-sharded services, Kafka, real map/ETA service.",
+   "production_improvements": "End-to-end trace viewer (traceparent already har message mein), time-to-match SLO, aur funnel metrics (quote -> request -> match)."
+  }
+ },
+ {
+  "id": "MIRVO-028",
+  "project_slug": "p29-ride-food",
+  "category": "Architecture & System Design",
+  "difficulty": "Advanced",
+  "question": "Walk through a food order end to end: pricing, kitchen, courier timing and capture.",
+  "answer_hinglish": "1. Browse: restaurant list aur menu CatalogCache (L1/L2) se. Cart device par sirf ids rakhta hai (S1-12); har price POST /carts/price se server se aata hai.\n2. Place: POST /orders with Idempotency-Key aur expectedTotal. Server CURRENT menu se cart price karta hai (priceCart, client prices ignore), delivery fee, busy fee (courier surge). Total expectedTotal se alag -> 409 PRICE_CHANGED with naya priced cart; item sold out -> 409 ITEM_UNAVAILABLE. Warna ek tx mein order PLACED (items_json priced snapshot) + outbox order.placed. 202.\n3. Authorise: food-saga authorise total. AUTHORISED hone par hi order kitchen board par dikhta hai (KITCHEN_VISIBLE_STATES mein PLACED nahi). Decline -> PAYMENT_FAILED.\n4. Kitchen: accept with prepMinutes (ACCEPTED, readyBy = now + prep) ya reject. 90 s mein koi jawab nahi -> KITCHEN_TIMEOUT (system) -> REJECTED -> saga void.\n5. Courier timing (S2-12): accept par hi delivery job banta hai notBefore = readyBy - 5 min (courierLeadMs). Kitchen pehle READY mark kare toh releaseJob turant. Courier ko offer; accept; PICKED_UP; DELIVERED.\n6. Capture: DELIVERED par food-saga capture total; earnings; notifications (eater aur kitchen inbox, dedupe per event + rule).\nFailure: ready ke 10 min baad courier nahi -> eater \"courier delayed\"; 30 min -> COURIER_GIVE_UP -> CANCELLED (NO_COURIER) + void (S3-21). Pickup ke baad courier silent -> order flag attentionSince + critical alert, re-dispatch nahi (S4-5).",
+  "why_needed": "Food flow ride se zyada actors (eater, kitchen, courier) aur ek extra time dimension (prep time) laata hai; dono ko ek platform par fit karna design ka test hai.",
+  "real_world_analogy": "Shaadi ka caterer: pehle advance (authorise), kitchen confirm, delivery van tab bulao jab khana lagbhag ready ho, aur poora payment delivery ke baad.",
+  "how_it_works": "OrderWorkflow tick kitchen timeout aur courier give-up dekhta hai; FoodService place order transaction aur pricing karta hai; DeliveryJobs adapter dispatch ko job deta hai.",
+  "in_this_project": "server/src/modules/food/service.ts::FoodService (PRICE_CHANGED check), food/workflow.ts::OrderWorkflow, DEFAULT_TIMINGS (kitchenTimeoutMs 90000); packages/core/src/cart.ts::priceCart; core dispatch-state.ts::DISPATCH (courierLeadMs, deliveryDelayedAfterReadyMs, deliveryGiveUpAfterReadyMs). e2e/journey.spec.ts.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/food/service.ts::FoodService",
+   "projects/29-ride-food/server/src/modules/food/workflow.ts::OrderWorkflow",
+   "projects/29-ride-food/packages/core/src/cart.ts::priceCart",
+   "projects/29-ride-food/packages/core/src/order-state.ts::KITCHEN_VISIBLE_STATES",
+   "projects/29-ride-food/e2e/journey.spec.ts"
+  ],
+  "code_example": "// real, server/src/modules/food/service.ts (trimmed)\nif (cart.total !== body.expectedTotal) {\n  throw conflict(\"PRICE_CHANGED\", \"Prices changed since you opened the cart. Check the new total.\", { cart });\n}",
+  "code_language": "typescript",
+  "advantages": [
+   "Kitchen kabhi unpaid order nahi dekhta",
+   "Courier wait nahi karta, khana courier ka wait nahi karta",
+   "Silent different charge kabhi nahi"
+  ],
+  "disadvantages": [
+   "Courier lead time fixed 5 min hai (traffic ignore)",
+   "Pickup ke baad courier lost = manual ops (honest limit)"
+  ],
+  "common_mistakes": [
+   "Client ke prices trust karna",
+   "Order place hote hi courier assign karna (courier kitchen par 20 min khada)"
+  ],
+  "follow_up_questions": [
+   "What if the kitchen marks ready before the courier lead time?",
+   "Why is courier-lost-after-pickup not re-dispatched?",
+   "How do you price a cart with option groups?"
+  ],
+  "concepts": [
+   "food delivery design",
+   "server-side pricing",
+   "job timing"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Courier ko ready time ke paas assign karna courier utilisation badhata hai par risk: courier na mile toh khana thanda. Mirvo 10 min par 'delayed' aur 30 min par cancel + void karta hai.",
+   "failure_scenarios": "Kitchen timeout, payment decline, no courier, courier lost after pickup, capture fail after delivery (reconciliation item, cancel nahi).",
+   "alternatives": "Assign at placement, batch multiple orders per courier, predictive prep times.",
+   "scale_10x_100x": "10x par restaurants aur menus ka cache hit ratio key; 100x par batching (ek courier do orders) aur ML prep-time estimate.",
+   "production_improvements": "Prep time history se readyBy estimate, courier batching, aur partial refunds for late delivery (business rules UNKNOWN, kept out)."
+  }
+ },
+ {
+  "id": "MIRVO-029",
+  "project_slug": "p29-ride-food",
+  "category": "Architecture & System Design",
+  "difficulty": "Intermediate",
+  "question": "Why does every store have a memory and a Postgres adapter, and how are both kept honest?",
+  "answer_hinglish": "Har module ka store ek port (TypeScript interface) hai -- FoodStore, RideStore, DispatchStore, IdempotencyStore, OutboxStore, SagaStore, InboxStore, AlertStore -- aur do adapters: Memory* aur Pg* (S1-1). compose.ts memorySystem ya postgresSystem se poora system wire karta hai.\n\nFayde: unit tests milliseconds mein aur zero setup (npm run dev bina Docker ke chalta hai); Postgres adapter real SQL (conditional updates, SKIP LOCKED, partial unique indexes) prove karta hai.\n\nHonest kaise? Ek hi contract suite dono par: server/test/api-contract.ts poora HTTP contract memory par (api-memory.test.ts) aur Postgres par (test-int/api-postgres.int.test.ts) chalata hai; ride-contract.ts aur streams-contract.ts bhi isi tarah; randomized order aur ride invariant tests dono adapters par (order-invariants.int.test.ts, ride-invariants.int.test.ts). Search ka memory adapter Postgres ka oracle hai parity test mein.\n\nCost: har rule do baar likhna padta hai (memory store mein bhi version checks aur same refusals). Mutation testing sirf unit project chalata hai (S1-21), toh Postgres-only code mutants se cover nahi -- woh test:int se. Integration tests apna database p29_ride_food_test banate hain aur koi bhi naam jo _test par khatam na ho refuse karte hain (S1-2).",
+  "why_needed": "Fast feedback loop aur real database guarantees dono chahiye; ek contract dono ko ek jagah baandhta hai.",
+  "real_world_analogy": "Flight simulator aur asli plane: pilot dono par same checklist chalata hai. Simulator sasta hai, plane asli -- checklist ek.",
+  "how_it_works": "Contract file ek function export karti hai jo system factory leti hai; har test file use apne adapter ke saath call karti hai.",
+  "in_this_project": "server/src/compose.ts::memorySystem, postgresSystem; server/test/api-contract.ts, server/test/api-memory.test.ts, server/test-int/api-postgres.int.test.ts, server/test-int/global-setup.ts. README: unit 250, Postgres + Redis integration 87 passed in 10 files.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/compose.ts::postgresSystem",
+   "projects/29-ride-food/server/test/api-contract.ts",
+   "projects/29-ride-food/server/test/api-memory.test.ts",
+   "projects/29-ride-food/server/test-int/api-postgres.int.test.ts",
+   "projects/29-ride-food/server/test-int/global-setup.ts"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Fast unit tests + real DB proof",
+   "Zero-setup demo",
+   "Contract drift test pakadta hai"
+  ],
+  "disadvantages": [
+   "Do implementations maintain karni",
+   "Memory adapter Postgres ki isolation semantics exactly nahi copy karta (isliye int tests)"
+  ],
+  "common_mistakes": [
+   "Mocks per test likhna jo real behaviour se drift karein",
+   "Sirf memory par test karke SQL ko untested chhodna"
+  ],
+  "follow_up_questions": [
+   "What can the memory adapter never prove?",
+   "How does the integration setup avoid touching a real database?",
+   "Why not use an ORM with SQLite for tests?"
+  ],
+  "concepts": [
+   "ports and adapters",
+   "contract tests",
+   "test doubles"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-030",
+  "project_slug": "p29-ride-food",
+  "category": "Architecture & System Design",
+  "difficulty": "Senior/System Design",
+  "question": "Mirvo runs two fictional cities on one box. How would you design it for a real country-scale ride-hailing service?",
+  "answer_hinglish": "Pehle clear: Mirvo stage 5 (partitioning, replica, load tests) built nahi hai; yeh design jawab hai, aur Mirvo ke seams kahan kaam aate hain woh bataunga.\n\n1. Partition key = city (ya city ke andar geo-region). Ride kabhi city cross nahi karti, toh trips, orders, offers, dispatch jobs city se partition. Mirvo mein har hot table mein city_id pehle se hai aur streams per city hain (mirvo:trip:<city>), toh yeh seam ready hai.\n2. Dispatch per city: ek dispatcher instance ek city ka owner (lease with fencing, failover on expiry). Geo index us instance ki memory mein. Location ingest bahut high rate hai -- WebSocket gateway fleet alag, positions Redis / in-memory per city shard mein, DB mein sirf sampled breadcrumbs.\n3. Event backbone: Redis Streams se Kafka (partition by city, retention days), kyunki replay aur throughput chahiye.\n4. Payments: alag service with its own ledger -- Mirvo already yahi pattern (09-payments, keys, lookup).\n5. Read side: CQRS read models (trip tracking, earnings, ops KPIs) consumers se, history reads replica se with read-your-writes.\n6. Maps: real ETA service (OSRM/Valhalla type, traffic aware) instead of in-process A*.\n7. Matching: batch matching every 1-2 s per region (global assignment) instead of greedy one-by-one.\n8. Observability: tracing (traceparent already har message mein), per-city SLOs.",
+  "why_needed": "Senior round mein interviewer dekhta hai ki aap toy design se real scale tak kya badlega aur kya wahi rahega, woh bata pao.",
+  "real_world_analogy": "Ek mohalle ki kirana dukaan (Mirvo) aur ek national chain: hisaab ke rules wahi (receipt, stock, payment), par godaam har shehar mein alag aur central accounting.",
+  "how_it_works": "Har layer ka scaling axis alag: ingest (connections), dispatch (CPU per city), state (DB partitions), events (log partitions).",
+  "in_this_project": "Seams in Mirvo: city_id har table mein, streams per city, module boundaries test, ports/adapters, conditional writes jo multi-instance par bhi safe hain. Built nahi: partitions, leases, replica, k6 numbers (PLAN stage 5).",
+  "implementation_files": [
+   "projects/29-ride-food/PLAN.md",
+   "projects/29-ride-food/packages/core/src/dispatch-state.ts::DISPATCH",
+   "projects/29-ride-food/server/src/platform/events.ts::streamFor",
+   "projects/29-ride-food/migrations/005_rides.sql"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "City partitioning natural aur cross-shard queries rare",
+   "Mirvo ke seams migration sasta banate hain"
+  ],
+  "disadvantages": [
+   "Ek hot city (festival) apne shard ko overload kar sakti hai",
+   "Cross-city analytics ke liye alag pipeline"
+  ],
+  "common_mistakes": [
+   "Shard key user_id rakhna (ride dono users ki, city local)",
+   "Sab kuch ek global DB mein"
+  ],
+  "follow_up_questions": [
+   "How do you handle a hot city?",
+   "What is a fencing token and why does a lease need one?",
+   "How many location pings per second would you plan for?"
+  ],
+  "concepts": [
+   "system design at scale",
+   "partitioning",
+   "sharding"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "City sharding se locality milti hai par imbalance aata hai; sub-city geo cells (H3) se finer sharding possible par cross-cell matching complex. Kafka throughput aur replay deta hai par ops cost.",
+   "failure_scenarios": "Shard down = us city ki rides down, doosri unaffected (blast radius). Lease expiry ke beech do dispatchers: fencing token ya conditional writes (Mirvo ke conditional writes already bachate hain). Region failure: multi-region active-passive.",
+   "alternatives": "Global DB with distributed SQL (Spanner/Cockroach), actor model per city (Akka/Orleans), H3 cells as shards.",
+   "scale_10x_100x": "10x: per-city partitions + leased dispatchers. 100x: ingest gateway fleet, Kafka, geo-sharded dispatch, multi-region.",
+   "production_improvements": "Load test numbers (k6, stage 5 plan), capacity per city, chaos per shard, aur cost per ride tracking."
+  }
+ },
+ {
+  "id": "MIRVO-031",
+  "project_slug": "p29-ride-food",
+  "category": "Architecture & System Design",
+  "difficulty": "Advanced",
+  "question": "Why is payments a separate (Python) service while everything else is one TypeScript monolith?",
+  "answer_hinglish": "PLAN 3.1 ka jawab: payments ek jagah hai jahan real service boundary apni keemat chukaata hai. Money ko apna ledger, apna state machine aur apni failure handling chahiye, aur repo mein 09-payments pehle se hai -- idempotency keys, payment state machine, double-entry ledger, mock provider with failure modes (tok_slow, tok_flaky, tok_capture_fails), recovery worker, reconciliation. TypeScript mein dobara likhna ledger aur recovery kaam duplicate karta (rejected alternative c).\n\nIsse \"polyglot service with a contract\" story milti hai: Mirvo sirf PaymentsPort jaanta hai (authorise, lookup, capture, void, refund), vocabulary certainty par -- AUTHORISED / CAPTURED / VOIDED / REFUNDED / DECLINED (known), REFUSED (definite no), UNKNOWN (maybe happened). Mirvo apni side sirf payment id aur \"state as seen by us\" store karta hai; money ki truth 09 ke ledger mein (consistency table 3.5).\n\nDoosra fayda: network boundary real hai, toh chaos proxy uske beech baith sakta hai aur drills (slow, failing, down) asli failures dikhate hain -- 09 ka code chhue bina, Docker socket mount kiye bina. Aur API kabhi payments ko synchronously call nahi karta; authorise worker ke saga mein hota hai, toh provider outage booking request ko slow nahi karta.\n\nCost: ek aur deploy unit (09 ke api, provider, worker containers), ek aur DB (payments), aur ARM par 09 kabhi deploy nahi hua (R2, UNKNOWN). Memory mode mein FakePayments same rules ke saath (S3-14).",
+  "why_needed": "Har boundary network latency aur failure laati hai; boundary wahan rakho jahan isolation ka fayda us cost se zyada ho -- money wahi jagah hai.",
+  "real_world_analogy": "Shaadi mein khana, decoration sab ek contractor (monolith), par paise ka hisaab CA (alag service) rakhta hai -- uski apni bahi, apne rules, aur aap usse sirf receipts maangte ho.",
+  "how_it_works": "PaymentsPort ke teen implementations: Payments09 (real, HTTP), FakePayments (memory, fault injection, ledger violations record), ChaosPayments (fake + breaker + chaos settings, memory-mode drills).",
+  "in_this_project": "server/src/modules/payments/port.ts::PaymentsPort; payments09.ts::Payments09; fake.ts::FakePayments, ProviderViolation; chaos.ts::ChaosPayments; deploy/payments-test.compose.yml (09 ke local p09-* images 127.0.0.1:58109 par). npm run test:pay: 14 passed.",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/payments/port.ts::PaymentsPort",
+   "projects/29-ride-food/server/src/modules/payments/fake.ts::FakePayments",
+   "projects/29-ride-food/server/src/modules/payments/chaos.ts::ChaosPayments",
+   "projects/29-ride-food/deploy/payments-test.compose.yml",
+   "projects/29-ride-food/PLAN.md"
+  ],
+  "code_example": "// real, server/src/modules/payments/port.ts\nexport interface PaymentsPort {\n  authorise(input: { key: string; reference: string; amount: Minor; method: PaymentMethod }): Promise<AuthoriseOutcome>;\n  lookup(input: { reference: string; paymentId: string | null }): Promise<LookupOutcome>;\n  capture(input: { key: string; paymentId: string; amount: Minor }): Promise<StepOutcome<\"CAPTURED\">>;\n  void(input: { key: string; paymentId: string }): Promise<StepOutcome<\"VOIDED\">>;\n  refund(input: { key: string; paymentId: string; amount: Minor }): Promise<StepOutcome<\"REFUNDED\">>;\n}",
+  "code_language": "typescript",
+  "advantages": [
+   "Ledger aur recovery reuse",
+   "Real network boundary for drills",
+   "Money isolation"
+  ],
+  "disadvantages": [
+   "Extra containers aur DB",
+   "Cross-service consistency ke liye saga + lookup chahiye"
+  ],
+  "common_mistakes": [
+   "Payments ko API request path mein synchronously call karna",
+   "Apni side money ki doosri truth rakhna"
+  ],
+  "follow_up_questions": [
+   "What does Mirvo store about a payment, and what does it not?",
+   "How would you add a second provider?",
+   "Why is the vocabulary about certainty?"
+  ],
+  "concepts": [
+   "service boundary",
+   "polyglot services",
+   "anti-corruption layer"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Boundary ka cost (latency, partial failure) saga aur lookup se handle; fayda: money logic ek tested jagah, aur drills real. Alternative in-process ledger simple hota par 'money service down' ka scenario hi nahi dikhta.",
+   "failure_scenarios": "09 down: PENDING aur breaker. 09 DB down: 09 5xx deta hai -> UNKNOWN. Network partition: chaos blackhole mode test karta hai. Version mismatch: contract tests (test:pay) catch karte hain.",
+   "alternatives": "Rewrite in TS, third-party PSP (Stripe-like) behind the same port, ledger library in-process.",
+   "scale_10x_100x": "10x par 09 ke instances aur DB pool; 100x par provider routing, sharded ledger, async capture queues.",
+   "production_improvements": "Contract tests in CI against 09 image, ARM build verify (R2), merchant key secret store mein."
+  }
+ },
+ {
+  "id": "MIRVO-032",
+  "project_slug": "p29-ride-food",
+  "category": "Architecture & System Design",
+  "difficulty": "Intermediate",
+  "question": "How do live updates travel from a state change to the right browser tab across processes?",
+  "answer_hinglish": "Do raaste hain:\n\n1. Durable path (business events): state change + outbox event ek tx mein -> relay -> Redis Stream -> consumer groups (sagas, notify, cache, search). Yeh at-least-once hai aur side effects ke liye.\n\n2. Notice path (UI freshness): service code bus.publish(topic, { type: \"changed\", kind, id, state, version }) karta hai. Bus ek interface hai: MemoryBus (ek process, S2-2) ya RedisBus (pub/sub channel mirvo:bus, S3-20). RedisBus har message par apna origin id lagata hai; local listeners ko seedha deta hai aur Redis par publish karta hai, aur apne hi origin ke echo ko ignore karta hai. RealtimeServer bus.listen se har message ko un connections tak fanOut karta hai jo us topic par subscribed hain. Topics: trip:<id>, order:<id>, kitchen:<restaurantId>, worker:<accountId>, menu:<restaurantId>, inbox:<recipient> (topics helper).\n\nClient (packages/sdk realtime) changed par HTTP se re-read karta hai. Pub/sub fire-and-forget hai -- message lost ho sakta hai -- isliye: (a) changed sirf \"re-read karo\" bolta hai, state nahi; (b) har subscribed answer par client ek resync (re-read) karta hai (S2-14); (c) slow poll 15 s live hone par bhi chalta hai, offline par 2-3 s. Matlab lost notice = thodi der stale, kabhi galat nahi.",
+  "why_needed": "Worker process mein saga ne payment AUTHORISED kiya, par rider ka socket api process mein hai -- notice ko process boundary cross karni hai.",
+  "real_world_analogy": "Society ka intercom (pub/sub) bas \"aapka parcel aaya\" bolta hai; parcel (state) gate par register (HTTP) se hi milta hai. Intercom miss hua toh bhi har ghanta guard round lagata hai (slow poll).",
+  "how_it_works": "RedisBus do connections leta hai (pub aur sub mode). topics object string builders deta hai taaki typos na hon.",
+  "in_this_project": "server/src/platform/bus.ts::MemoryBus, topics; server/src/platform/redis.ts::RedisBus; server/src/modules/realtime/server.ts::RealtimeServer; packages/sdk/src/realtime.ts. Test packages/sdk/test/realtime.test.ts (resync after subscribe).",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/platform/bus.ts::MemoryBus",
+   "projects/29-ride-food/server/src/platform/bus.ts::topics",
+   "projects/29-ride-food/server/src/platform/redis.ts::RedisBus",
+   "projects/29-ride-food/packages/sdk/src/realtime.ts",
+   "projects/29-ride-food/packages/sdk/test/realtime.test.ts"
+  ],
+  "code_example": "// real, server/src/platform/bus.ts\nexport const topics = {\n  trip: (id: string) => `trip:${id}`,\n  order: (id: string) => `order:${id}`,\n  worker: (accountId: string) => `worker:${accountId}`,\n  kitchen: (restaurantId: string) => `kitchen:${restaurantId}`,\n} as const;",
+  "code_language": "typescript",
+  "advantages": [
+   "Sasta fan-out, koi durable storage nahi",
+   "Lost notice sirf freshness khota hai",
+   "Shapes aur access rules HTTP mein ek jagah"
+  ],
+  "disadvantages": [
+   "Har notice par ek extra HTTP read",
+   "Redis pub/sub sab instances ko har message bhejta hai (sharded pub/sub nahi)"
+  ],
+  "common_mistakes": [
+   "Pub/sub ko durable queue maan lena",
+   "Notice mein poori state bhej ke access check bypass karna"
+  ],
+  "follow_up_questions": [
+   "Why not put UI notices on the durable streams too?",
+   "How do you scale pub/sub fan-out across 50 WebSocket servers?",
+   "What guarantees does the client get after a reconnect?"
+  ],
+  "concepts": [
+   "pub/sub",
+   "fan-out",
+   "eventual consistency"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-033",
+  "project_slug": "p29-ride-food",
+  "category": "Architecture & System Design",
+  "difficulty": "Senior/System Design",
+  "question": "How would you shard Mirvo's data by city? What is the shard key, and how do you handle a hot city and cross-shard queries?",
+  "answer_hinglish": "Yeh PLAN ka stage 5 hai jo built nahi hai -- design batata hoon aur jo seams already hain.\n\nShard key: city_id. Ride aur delivery kabhi city cross nahi karti; dispatch, surge aur streams sab per city hain. Mirvo mein trips, orders, dispatch tables mein city_id column pehle din se hai (S1-3), streams mirvo:<aggregate>:<city> hain (S3-2), taaki yeh sawaal khula rahe.\n\nPlan (PLAN stage 5): (1) Postgres LIST partitioning by city_id for trips, orders, offers, breadcrumbs -- ek city ke purane partitions detach/drop karna retention ko sasta banata hai. (2) Shard map in code: city -> shard -> connection string; prod mein dono shards ek instance par, test mein do real instances, aur ek test \"router never crosses cities\". (3) Dispatch city leases Redis mein (lease:dispatch:{city}) -- do dispatchers cities baant lein, lease expiry par failover; conditional writes truth rehte hain, toh handover ke dauraan do owners bhi double assign nahi kar sakte.\n\nHot city: city ke andar geohash-region se sub-shard, ya hot city ko apna dedicated shard. Cross-shard queries: ops KPIs aur analytics -- CQRS read models ya ek analytics pipeline jo saare shards ke events consume kare; user ki ride history agar user cities badalta hai toh per-user index ya fan-out query (rare). Risk R13: partitioned tables par kuch FK shapes allowed nahi; ids UUID hain aur FKs sirf jahan Postgres 17 support kare.",
+  "why_needed": "Sharding ka sabse important decision shard key hai; galat key har query ko cross-shard bana deti hai.",
+  "real_world_analogy": "Bank ki branches: har branch apne shehar ke accounts rakhti hai; inter-city transfer rare hai aur head office (analytics) sab branches ki report jodta hai.",
+  "how_it_works": "Router function cityId -> pool; har store call city ke saath. Leases SET NX PX with renewal; owner tick sirf apni cities ke jobs process kare.",
+  "in_this_project": "Built: city_id columns, per-city streams, conditional writes. Built nahi: partitions, shard map, leases, second dispatcher (PLAN stage 5, section 4.1 RAM rows 'stage 5').",
+  "implementation_files": [
+   "projects/29-ride-food/PLAN.md",
+   "projects/29-ride-food/server/src/platform/events.ts::streamFor",
+   "projects/29-ride-food/migrations/004_dispatch.sql",
+   "projects/29-ride-food/migrations/003_food.sql"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Natural locality",
+   "Blast radius per city",
+   "Retention per partition sasta"
+  ],
+  "disadvantages": [
+   "Imbalance (hot city)",
+   "Cross-city reporting complex",
+   "Partitioned tables ke FK limits"
+  ],
+  "common_mistakes": [
+   "user_id par shard karna",
+   "Shard karna bina measure kiye ki ek DB kaafi nahi"
+  ],
+  "follow_up_questions": [
+   "How would a lease handover avoid a double offer?",
+   "What breaks with foreign keys on partitioned tables?",
+   "How do you move a city between shards?"
+  ],
+  "concepts": [
+   "sharding",
+   "partitioning",
+   "leases"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "City sharding simple aur matches domain; geo-cell sharding finer par cross-cell matching (driver border par) complex. LIST partitioning ek instance par bhi retention aur index size ke fayde deta hai bina distributed ops ke.",
+   "failure_scenarios": "Shard down: us city ka product down. Lease holder pause (GC) aur lease expire: naya owner aa gaya, purana wapas likhne ki koshish -- conditional writes / fencing token reject karte hain. Re-sharding ke dauraan dual writes.",
+   "alternatives": "Citus / distributed Postgres, Vitess-style, app-level sharding (yeh), Cockroach geo-partitioning.",
+   "scale_10x_100x": "10x: partitions ek instance par. 100x: shards alag instances, per-city dispatchers, Kafka partitions = cities.",
+   "production_improvements": "Shard map ko config service mein, online city move tooling, aur per-shard capacity dashboards."
+  }
+ },
+ {
+  "id": "MIRVO-034",
+  "project_slug": "p29-ride-food",
+  "category": "Database Design",
+  "difficulty": "Intermediate",
+  "question": "What do the partial unique indexes in the dispatch schema protect against?",
+  "answer_hinglish": "Partial unique index ek UNIQUE constraint hai jo sirf un rows par lagta hai jo WHERE condition match karti hain. Dispatch mein yeh \"classic bugs ko likhna hi impossible\" banate hain, chahe code mein bug ho (migration 004 ka comment yahi kehta hai):\n\n- offers_one_open_per_job (job_id) WHERE state = 'OFFERED' -- ek job ke do khule offers nahi.\n- offers_one_open_per_worker (worker_id) WHERE state = 'OFFERED' -- ek worker ke paas ek waqt mein ek hi offer.\n- offers_one_accepted_per_job (job_id) WHERE state = 'ACCEPTED' -- ek job do baar accept nahi.\n- jobs_one_assigned_per_worker (worker_id) WHERE state = 'ASSIGNED' -- ek worker ke do active jobs nahi.\n- Rides mein trips_one_active_per_rider aur trips_one_active_per_driver (active states par).\n\nSaath mein CHECK constraints state aur pointers ko consistent rakhte hain: (state = 'ASSIGNED') = (current_job_id IS NOT NULL), (state = 'OFFERED') = (current_offer_id IS NOT NULL), jobs par (state = 'OFFERING') = (offer_id IS NOT NULL).\n\nPrimary guard store ke conditional UPDATEs hain; indexes backstop. Pg store unique violation ko bhi \"lost the race\" maanta hai (tx helper isUniqueViolation -> null). Integration test \"the partial unique indexes refuse a second assignment written behind the store's back\" seedha SQL se doosra assignment likhne ki koshish karta hai aur refuse dekhta hai. Bonus: partial indexes chhote hain (sirf active rows), toh lookup bhi fast.",
+  "why_needed": "Code review aur tests bugs pakadte hain, par DB constraint woh aakhri deewar hai jo galat data commit hi nahi hone deti.",
+  "real_world_analogy": "Parking lot mein har slot par ek hi gaadi ka sensor: attendant galti kare tab bhi doosri gaadi ka ticket print nahi hota.",
+  "how_it_works": "Postgres index sirf predicate wali rows index karta hai; insert/update par predicate true ho toh uniqueness check.",
+  "in_this_project": "migrations/004_dispatch.sql, migrations/005_rides.sql; server/src/modules/dispatch/store-pg.ts tx helper; server/test-int/dispatch-concurrency.int.test.ts. Decision S2-5.",
+  "implementation_files": [
+   "projects/29-ride-food/migrations/004_dispatch.sql",
+   "projects/29-ride-food/migrations/005_rides.sql",
+   "projects/29-ride-food/server/src/modules/dispatch/store-pg.ts::PgDispatchStore",
+   "projects/29-ride-food/server/test-int/dispatch-concurrency.int.test.ts"
+  ],
+  "code_example": "-- real, migrations/004_dispatch.sql\n-- never two active jobs for one worker\nCREATE UNIQUE INDEX jobs_one_assigned_per_worker ON dispatch.jobs (worker_id) WHERE state = 'ASSIGNED';",
+  "code_language": "sql",
+  "advantages": [
+   "Invariant DB level par, code bug se independent",
+   "Chhote indexes",
+   "Race ka loser clean error paata hai"
+  ],
+  "disadvantages": [
+   "Constraint violation ko app mein sahi handle karna padta hai",
+   "Partitioned tables par unique index mein partition key chahiye (stage 5 concern)"
+  ],
+  "common_mistakes": [
+   "Invariants sirf app code mein",
+   "Full unique index jo history rows par bhi lage (ek driver ki ek hi lifetime ride)"
+  ],
+  "follow_up_questions": [
+   "What changes for these indexes once the table is partitioned by city?",
+   "Why is a unique violation treated as a lost race?",
+   "Can a CHECK reference another table?"
+  ],
+  "concepts": [
+   "partial unique index",
+   "constraints",
+   "invariants"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-035",
+  "project_slug": "p29-ride-food",
+  "category": "Database Design",
+  "difficulty": "Intermediate",
+  "question": "How do the trips table constraints make 'one ride per request' and 'one active ride per rider' hold under retries?",
+  "answer_hinglish": "rides.trips par teen cheezein:\n\n1. UNIQUE (rider_id, idempotency_key): same rider same key se do trips nahi. Idempotency middleware primary guard hai; yeh backstop hai us case ke liye jab middleware ka settle fail hua ya key stale hokar retake hui.\n2. trips_one_active_per_rider partial unique (rider_id) WHERE state IN ('REQUESTED','SEARCHING','MATCHED','ARRIVED','ON_TRIP'): ek rider ki ek hi active ride. Doosri key se doosri request -> store insert fail -> 409 ACTIVE_TRIP with active trip ka id (S2-18), app us trip par le jaata hai.\n3. trips_one_active_per_driver partial unique (driver_id) WHERE state IN ('MATCHED','ARRIVED','ON_TRIP').\n\nInsert ka result InsertTripResult type hai: created, ya existing (same key), ya active (doosri ride chal rahi). Integration tests: \"concurrent requests with different keys: one active trip per rider\" aur \"concurrent requests with one key: one trip, every caller gets it\". Ek aur CHECK final fare ko authorised bound se upar refuse karta hai.\n\nPlus trips_work partial index (updated_at) WHERE state IN ('REQUESTED','SEARCHING') OR payment_state IN ('AUTHORISED','PENDING') -- workflow aur saga sweeps sirf \"kaam baaki\" wali rows dekhte hain, saari history nahi. Migration 010 trips_requested (requested_at DESC) ops console ke recent lists ke liye.",
+  "why_needed": "Mobile retries, double taps aur concurrent requests sab ek hi trip par converge hone chahiye.",
+  "real_world_analogy": "Movie hall ki seat: ek ticket number (key) se ek hi seat, aur ek aadmi ek show mein ek hi seat (active) -- chahe do counters se try kare.",
+  "how_it_works": "Postgres concurrent inserts mein unique index par ek wait karta hai aur doosra commit ke baad violation paata hai -- serialised naturally.",
+  "in_this_project": "migrations/005_rides.sql, migrations/010_ops.sql; server/src/modules/rides/store.ts::InsertTripResult, ACTIVE_TRIP_STATES; rides/store-pg.ts::PgRideStore; server/test-int/dispatch-concurrency.int.test.ts \"ride store races (postgres)\".",
+  "implementation_files": [
+   "projects/29-ride-food/migrations/005_rides.sql",
+   "projects/29-ride-food/server/src/modules/rides/store.ts::InsertTripResult",
+   "projects/29-ride-food/server/src/modules/rides/store-pg.ts::PgRideStore",
+   "projects/29-ride-food/server/test-int/dispatch-concurrency.int.test.ts"
+  ],
+  "code_example": "-- real, migrations/005_rides.sql (lines)\nUNIQUE (rider_id, idempotency_key)\nCREATE UNIQUE INDEX trips_one_active_per_rider ON rides.trips (rider_id) WHERE state IN ('REQUESTED', 'SEARCHING', 'MATCHED', 'ARRIVED', 'ON_TRIP');\nCREATE UNIQUE INDEX trips_one_active_per_driver ON rides.trips (driver_id) WHERE state IN ('MATCHED', 'ARRIVED', 'ON_TRIP');",
+  "code_language": "sql",
+  "advantages": [
+   "DB par invariant",
+   "Clear 409 with active id (good UX)",
+   "Work index sweeps ko sasta rakhta hai"
+  ],
+  "disadvantages": [
+   "Active states ki list do jagah (code + index) sync rakhni padti hai",
+   "Rider ek waqt mein do rides nahi le sakta (business rule, demo ke liye theek)"
+  ],
+  "common_mistakes": [
+   "Active check app mein SELECT count(*) se karna (race)",
+   "Work queries poori table scan karein"
+  ],
+  "follow_up_questions": [
+   "Why both the idempotency table and the unique key on trips?",
+   "What if a product later allows two active rides?",
+   "How do partial indexes help the sweeps?"
+  ],
+  "concepts": [
+   "unique constraints",
+   "partial index",
+   "idempotency backstop"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-036",
+  "project_slug": "p29-ride-food",
+  "category": "Database Design",
+  "difficulty": "Intermediate",
+  "question": "Explain the platform.outbox table design and its indexes.",
+  "answer_hinglish": "Columns: seq BIGSERIAL PK (relay order), event_id UUID UNIQUE (consumers isi se dedupe karte hain), stream (jaise mirvo:order:harbourline), city_id, aggregate CHECK IN ('order','trip','menu'), aggregate_id, type, payload JSONB, traceparent (W3C trace context jo consumer tak travel karta hai), created_at, published_at (NULL = unpublished).\n\nIndexes:\n- outbox_unpublished ON (seq) WHERE published_at IS NULL -- relay ki query (ORDER BY seq LIMIT n FOR UPDATE SKIP LOCKED) sirf chhote partial index ko dekhti hai; published history kitni bhi badi ho, relay fast.\n- outbox_published ON (published_at) WHERE published_at IS NOT NULL -- prune (published_at < cutoff, 5000 per batch) ke liye.\n- outbox_created ON (created_at) -- ops republish window (created_at BETWEEN from AND to).\n\nTrigger outbox_notify AFTER INSERT FOR EACH STATEMENT -> pg_notify('mirvo_outbox', '') -- statement level isliye ki ek tx ke multiple events par ek notify kaafi.\n\nRetention: published rows 7 din (RETENTION.outboxMs), taaki Redis data lose kare toh republish ho sake; prune batch mein DELETE ... WHERE seq IN (SELECT ... LIMIT) taaki ek bada delete lambe locks na le. stats() ops ko unpublished count, oldest unpublished time aur total deta hai.",
+  "why_needed": "Outbox har write path par hai; uska design relay latency, retention aur recovery teeno decide karta hai.",
+  "real_world_analogy": "Post office ka dispatch register: serial number (seq), parcel id (event_id), 'bhej diya' ka stamp (published_at). Na bheje gaye parcels ki alag list (partial index) taaki clerk ko poora register na palatna pade.",
+  "how_it_works": "Partial index ka size sirf unpublished rows ke barabar -- normal state mein lagbhag zero.",
+  "in_this_project": "migrations/007_reliability.sql; server/src/platform/outbox.ts::PgOutboxStore (relay, republish, prune, stats), OutboxStats; server/src/worker.ts::RETENTION; ops endpoints GET /ops/outbox, POST /ops/outbox/republish.",
+  "implementation_files": [
+   "projects/29-ride-food/migrations/007_reliability.sql",
+   "projects/29-ride-food/server/src/platform/outbox.ts::OutboxStats",
+   "projects/29-ride-food/server/src/platform/outbox.ts::PgOutboxStore",
+   "projects/29-ride-food/server/src/worker.ts::RETENTION"
+  ],
+  "code_example": "-- real, migrations/007_reliability.sql (trimmed)\nCREATE INDEX outbox_unpublished ON platform.outbox (seq) WHERE published_at IS NULL;\nCREATE INDEX outbox_published ON platform.outbox (published_at) WHERE published_at IS NOT NULL;\nCREATE TRIGGER outbox_notify AFTER INSERT ON platform.outbox FOR EACH STATEMENT EXECUTE FUNCTION platform.outbox_notify();",
+  "code_language": "sql",
+  "advantages": [
+   "Relay query history size se independent",
+   "Prune aur republish dono indexed",
+   "event_id unique = global dedupe id"
+  ],
+  "disadvantages": [
+   "Har write par ek extra insert aur index update",
+   "BIGSERIAL seq gaps aur commit order exactly same nahi (concurrent txs)"
+  ],
+  "common_mistakes": [
+   "published_at ki jagah boolean bina index",
+   "Ek DELETE mein lakhon rows prune karna"
+  ],
+  "follow_up_questions": [
+   "Why is seq not a perfect commit order?",
+   "How long should you keep published rows?",
+   "What would you change for 10x write rate?"
+  ],
+  "concepts": [
+   "outbox table",
+   "partial index",
+   "retention"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-037",
+  "project_slug": "p29-ride-food",
+  "category": "Database Design",
+  "difficulty": "Intermediate",
+  "question": "How is the platform.sagas table designed, and why does it not copy the business state?",
+  "answer_hinglish": "platform.sagas: id TEXT PK (\"food_order:<orderId>\" ya \"ride_payment:<tripId>\"), kind CHECK, owner_id, state (RUNNING / COMPENSATING / DONE / FAILED / ATTENTION), step (authorise / resolve / capture / void / refund / done), attempts, round (>= 1), next_run_at, last_error, unknown_since, refund_amount (NULL ya > 0), version, timestamps, UNIQUE (kind, owner_id).\n\nIndexes: sagas_due ON (kind, next_run_at) WHERE state IN ('RUNNING','COMPENSATING') AND next_run_at IS NOT NULL -- sweep sirf \"due\" sagas uthata hai (listDue). sagas_state ON (state, updated_at DESC) -- ops console GET /ops/sagas?state=.\n\nBusiness state ki copy kyun nahi (S3-6)? Kya owed hai, yeh owner (order/trip) ke state + payment state se derive hota hai (pendingPaymentAction). Saga sirf woh rakhta hai jo ek long-running step ko chahiye: kitni baar fail hua, kab dobara, last error, kya ATTENTION mein park hai, aur round (capture/void/refund keys ka hissa). Do copies hoti toh unhe sync rakhna ek naya consistency problem hota -- crash ke beech mein divergence. Ab crash kahin bhi ho, agla run owner padh kar agla step re-derive kar leta hai.\n\nHar update conditional hai (sagas.update(id, version, patch)) -- do workers ek saga par race karein toh ek ka write 0 rows, woh re-read karta hai.",
+  "why_needed": "Long-running process ka state durable chahiye, par 'truth' ek hi jagah honi chahiye warna recovery code khud bugs ka source ban jaata hai.",
+  "real_world_analogy": "Doctor ke paas patient ki file (owner) mein diagnosis hai; nurse ka chart (saga) sirf bolta hai \"dawai kitni baar di, agli kab\".",
+  "how_it_works": "ensure() saga create karta hai agar nahi hai (UNIQUE se race safe). finish() owner settle hone par state DONE/FAILED/ATTENTION set karta hai.",
+  "in_this_project": "migrations/007_reliability.sql; server/src/platform/saga-store.ts::PgSagaStore, MemorySagaStore, SagaPatch; packages/core/src/saga.ts::SagaRecord, sagaId.",
+  "implementation_files": [
+   "projects/29-ride-food/migrations/007_reliability.sql",
+   "projects/29-ride-food/server/src/platform/saga-store.ts::PgSagaStore",
+   "projects/29-ride-food/packages/core/src/saga.ts::SagaRecord",
+   "projects/29-ride-food/packages/core/src/saga.ts::sagaId"
+  ],
+  "code_example": "-- real, migrations/007_reliability.sql (trimmed)\nCREATE INDEX sagas_due ON platform.sagas (kind, next_run_at)\n  WHERE state IN ('RUNNING', 'COMPENSATING') AND next_run_at IS NOT NULL;",
+  "code_language": "sql",
+  "advantages": [
+   "Ek truth, recovery simple",
+   "Due index se sweep sasta",
+   "Version se race-safe"
+  ],
+  "disadvantages": [
+   "Saga row aur owner row alag tables -- ek join ya do reads per step",
+   "History of attempts nahi (sirf last_error)"
+  ],
+  "common_mistakes": [
+   "Saga mein order state copy karna",
+   "Sweep ko saari sagas scan karne dena"
+  ],
+  "follow_up_questions": [
+   "Why is round separate from attempts?",
+   "How does a worker find sagas to run after a crash?",
+   "What would an attempt history table add?"
+  ],
+  "concepts": [
+   "saga store",
+   "derived state",
+   "single source of truth"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-038",
+  "project_slug": "p29-ride-food",
+  "category": "Database Design",
+  "difficulty": "Advanced",
+  "question": "Why does search keep a separate word table for trigrams, and how is the index rebuilt safely?",
+  "answer_hinglish": "food.search_docs documents rakhta hai (generated weighted tsvector + GIN). Typo correction ke liye trigram documents par nahi, ek alag per-city word list food.search_words (city_id, word) PK par hai, do indexes ke saath: search_words_prefix (city_id, word text_pattern_ops) prefix match ke liye aur search_words_trgm GIN (word gin_trgm_ops).\n\nKyun alag? Correction ka sawaal hai \"user ka word kis asli word ka typo hai?\". Documents par similarity poore title/body ke saath compare hoti -- lambe text mein similarity dilute ho jaati hai. Distinct words ki chhoti list par similarity(word, 'panir') >= 0.3 seedha \"paneer\" deta hai, top 3 corrections (SEARCH_LIMITS.corrections). Phir corrected words se tsquery docs par chalti hai. Lexicon docs se hi banta hai (lexiconOf), toh memory adapter ka algorithm same hai.\n\nRebuild: menu-search consumer menu event par us restaurant ka re-index karta hai; city level rebuild ek transaction mein pg_advisory_xact_lock(hashtext('mirvo-search:' || city)) ke andar -- do workers ek city ko ek saath rebuild na karein (delete + insert interleave hone se docs duplicate/missing). Transaction-scoped advisory lock commit par apne aap chhootta hai. Boot par index khaali ho toh rebuild. Sold-out dishes docsFor mein skip.",
+  "why_needed": "Typo tolerance aur ranking ke liye search engine nahi chala sakte (2 shared cores); Postgres ke andar sahi data shape chahiye.",
+  "real_world_analogy": "Dictionary aur kitaabon ka index alag: spelling dictionary (words) mein check karte ho, phir sahi word se index mein page dhoondhte ho.",
+  "how_it_works": "similarity = common trigrams / total trigrams. GIN trigram index % operator aur similarity queries ko index-assisted banata hai.",
+  "in_this_project": "migrations/008_search.sql; server/src/modules/search/index.ts::PgSearchIndex (advisory lock, similarity query), docsFor; packages/core/src/search.ts::lexiconOf, alternativesFor, trigramSimilarity (memory twin).",
+  "implementation_files": [
+   "projects/29-ride-food/migrations/008_search.sql",
+   "projects/29-ride-food/server/src/modules/search/index.ts::PgSearchIndex",
+   "projects/29-ride-food/server/src/modules/search/index.ts::docsFor",
+   "projects/29-ride-food/packages/core/src/search.ts::lexiconOf"
+  ],
+  "code_example": "-- real, server/src/modules/search/index.ts (SQL)\nSELECT pg_advisory_xact_lock(hashtext('mirvo-search:' || $1));\nSELECT word FROM food.search_words WHERE city_id = $1 AND similarity(word, $2) >= $3\n ORDER BY similarity(word, $2) DESC, word COLLATE \"C\" LIMIT $4;",
+  "code_language": "sql",
+  "advantages": [
+   "Correction precise aur fast",
+   "Rebuild concurrency-safe",
+   "Memory twin se testable"
+  ],
+  "disadvantages": [
+   "Do tables sync rakhni padti hain (same transaction mein rebuild)",
+   "Advisory lock ek city ke rebuilds serialise karta hai"
+  ],
+  "common_mistakes": [
+   "Trigram seedha lambe body par",
+   "Rebuild bina lock (duplicate docs)",
+   "Session-level advisory lock bhool jaana release karna"
+  ],
+  "follow_up_questions": [
+   "Why COLLATE \"C\" in the ORDER BY?",
+   "When is a projection rebuild better than incremental updates?",
+   "How would you add 'near me' ranking?"
+  ],
+  "concepts": [
+   "pg_trgm",
+   "advisory lock",
+   "search projection"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Alag word table extra storage aur sync laata hai par correction quality aur speed deta hai. Per-restaurant re-index incremental hai; city rebuild simple aur correct, chhote catalog (20 restaurants) par sasta.",
+   "failure_scenarios": "Consumer crash beech rebuild: transaction rollback, purana index intact, entry reclaim. Do workers: advisory lock. Index khaali boot par: rebuild.",
+   "alternatives": "Elasticsearch/OpenSearch with fuzzy queries, Meilisearch/Typesense (single binary), pg_search extensions.",
+   "scale_10x_100x": "10x restaurants par per-restaurant incremental hi rakho, city rebuild avoid; 100x par dedicated search engine aur geo filter.",
+   "production_improvements": "Search latency metric, zero-result queries ka log (suggestions improve), synonym list (dahi = curd)."
+  }
+ },
+ {
+  "id": "MIRVO-039",
+  "project_slug": "p29-ride-food",
+  "category": "Database Design",
+  "difficulty": "Intermediate",
+  "question": "How are ops alerts and the courier-lost 'attention' flag stored, and why is attention a column and not an order state?",
+  "answer_hinglish": "platform.alerts (migration 010): id, kind (COURIER_LOST_AFTER_PICKUP, COURIER_LOST, DRIVER_LOST), severity (critical / warning / info), subject_kind (order / trip), subject_id, city_id, title, detail, raised_at, resolved_at, resolved_by. Key index: alerts_one_open UNIQUE (kind, subject_id) WHERE resolved_at IS NULL -- ek (kind, subject) ka ek hi OPEN alert. Raise dobara = no-op (raise() existing open alert return karta hai, created false), toh courier ka phone do baar drop ho ya do sweeps concurrently raise karein toh bhi ops console flood nahi hota (S4-6). Resolve conditional hai -- sirf open alert, doosri baar 409.\n\nfood.orders.attention_since TIMESTAMPTZ: set jab pickup ke baad courier presence TTL se zyada silent; clear jab courier wapas online ho ya deliver kar de. Events order.attention / order.attention_cleared outbox se.\n\nState kyun nahi (S4-5)? ATTENTION state ka matlab PICKED_UP se aur wapas transitions -- apps, sagas, invariant tests, kitchen board sab jagah naye paths. Order abhi bhi PICKED_UP hi hai (khana courier ke paas hai), bas \"dhyan do\" ka flag hai. Flag orthogonal hai, state machine aur uske invariant tests unchanged. Limit (documented): \"lost\" set dispatcher ki memory mein hai; api restart ke baad flagged order delivery ya ops resolve tak flagged rehta hai.",
+  "why_needed": "Ops ko har incident ek baar dikhna chahiye, history ke saath; aur ek naya business signal state machine ko complex nahi banana chahiye.",
+  "real_world_analogy": "Hospital mein patient ki bed (state) wahi hai, bas file par laal sticker (flag) lag gaya -- 'nurse check karo'. Bed badalne ki zaroorat nahi.",
+  "how_it_works": "PgAlertStore raise INSERT karta hai aur unique violation par existing open alert padhta hai. MemoryAlertStore openFor se same semantics.",
+  "in_this_project": "migrations/010_ops.sql; server/src/platform/alerts.ts::PgAlertStore, MemoryAlertStore, AlertSink; packages/core/src/ops.ts::ALERT_KINDS. Tests server/test/stage4.test.ts \"the alert store keeps one open alert per subject and kind\", test-int/stage4.int.test.ts concurrent alert raise.",
+  "implementation_files": [
+   "projects/29-ride-food/migrations/010_ops.sql",
+   "projects/29-ride-food/server/src/platform/alerts.ts::PgAlertStore",
+   "projects/29-ride-food/packages/core/src/ops.ts::ALERT_KINDS",
+   "projects/29-ride-food/server/test/stage4.test.ts",
+   "projects/29-ride-food/server/test-int/stage4.int.test.ts"
+  ],
+  "code_example": "-- real, migrations/010_ops.sql\nCREATE UNIQUE INDEX alerts_one_open ON platform.alerts (kind, subject_id) WHERE resolved_at IS NULL;\nALTER TABLE food.orders ADD COLUMN attention_since TIMESTAMPTZ;",
+  "code_language": "sql",
+  "advantages": [
+   "Dedupe DB par (concurrent raise safe)",
+   "History retained",
+   "State machine untouched"
+  ],
+  "disadvantages": [
+   "Flag aur state do dimensions -- UI ko dono dikhane padte hain",
+   "Lost set memory mein (restart par flag clear nahi hota)"
+  ],
+  "common_mistakes": [
+   "Har signal ke liye naya state",
+   "Alert dedupe app memory mein (multi-instance par duplicates)"
+  ],
+  "follow_up_questions": [
+   "What if two api instances both detect the lost courier?",
+   "Who resolves the alert, and how?",
+   "When would a new state be the right choice?"
+  ],
+  "concepts": [
+   "alerts",
+   "partial unique index",
+   "orthogonal flags"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-040",
+  "project_slug": "p29-ride-food",
+  "category": "Database Design",
+  "difficulty": "Beginner",
+  "question": "Why does each module own its own Postgres schema with no cross-schema joins or foreign keys?",
+  "answer_hinglish": "Mirvo ke schemas: platform (idempotency, outbox, inbox, dlq_audit, sagas, settings, alerts), identity (accounts, sessions), food (restaurants, menus, orders, order_events, search), dispatch (workers, jobs, offers, earnings), rides (trips, trip_events), notifications (inbox). Har module sirf apna schema padhta-likhta hai; doosre module ka data uske exported interface (index.ts) ya events se.\n\nExample: identity.accounts mein restaurant_id hai (kitchen guest kaunsa restaurant chalata hai) -- par food.restaurants par FK nahi. Migration ka comment: \"no FK on purpose: identity does not reach into food's schema\". Validation caller (food module) karta hai.\n\nKyun? (1) Boundary real rehti hai: agar kal dispatch ko alag service/DB mein nikaalna ho, koi cross-schema join ya FK todna nahi padega. (2) Har schema ka owner ek module, toh migrations aur indexes ka responsibility clear. (3) Cross-module consistency events se (eventual) ya ek module ke andar transaction se (strong).\n\nTrade-off: DB-level referential integrity modules ke beech nahi milti -- orphan reference possible (jaise purane account ka restaurant_id). Mirvo isse accept karta hai kyunki ids generated aur seeded hain. Ek module ke andar FKs hain (offers.job_id REFERENCES dispatch.jobs ON DELETE CASCADE, sessions -> accounts).",
+  "why_needed": "Modular monolith ki boundary agar DB mein toot jaaye (sab kuch sab se join), toh code boundaries ka koi matlab nahi -- split kabhi possible nahi hoga.",
+  "real_world_analogy": "Ek building mein alag companies ke offices: har ek ki apni almari aur chaabi. Doosri company ki file chahiye toh unke reception se maango, almari mat kholo.",
+  "how_it_works": "Migrations numbered .sql files (001..010), runMigrations ek tiny runner se; har migration apna CREATE SCHEMA IF NOT EXISTS karti hai.",
+  "in_this_project": "migrations/002_identity.sql (restaurant_id bina FK), migrations/001..010; server/src/platform/db.ts::runMigrations; server/test/boundaries.test.ts code side par same rule enforce karta hai.",
+  "implementation_files": [
+   "projects/29-ride-food/migrations/002_identity.sql",
+   "projects/29-ride-food/migrations/004_dispatch.sql",
+   "projects/29-ride-food/server/src/platform/db.ts::runMigrations",
+   "projects/29-ride-food/server/test/boundaries.test.ts"
+  ],
+  "code_example": "-- real, migrations/002_identity.sql\n-- the restaurant a kitchen guest operates; no FK on purpose: identity does not reach into food's schema\nrestaurant_id TEXT,",
+  "code_language": "sql",
+  "advantages": [
+   "Split-ready",
+   "Clear ownership",
+   "Migrations isolated"
+  ],
+  "disadvantages": [
+   "Cross-module referential integrity nahi",
+   "Reports ke liye joins mushkil (read models chahiye)"
+  ],
+  "common_mistakes": [
+   "Convenience ke liye cross-schema join likh dena",
+   "Ek shared 'common' schema jisme sab kuch"
+  ],
+  "follow_up_questions": [
+   "How do you keep data consistent across modules without FKs?",
+   "When is a cross-module FK acceptable?",
+   "How would you build a report that needs orders and accounts?"
+  ],
+  "concepts": [
+   "schema per module",
+   "data ownership",
+   "bounded context"
+  ],
+  "advanced": null
+ },
+ {
+  "id": "MIRVO-041",
+  "project_slug": "p29-ride-food",
+  "category": "Concurrency & Distributed Systems",
+  "difficulty": "Advanced",
+  "question": "How does Mirvo guarantee that a driver never gets two active jobs, and how is that proven?",
+  "answer_hinglish": "Teen layers, aur phir proof.\n\n1. Store logic: worker state machine OFFLINE / IDLE / OFFERED / ASSIGNED. Offer sirf IDLE worker ko (createOffer worker version check), accept tabhi jab worker OFFERED with this offer -- conditional UPDATE. Assigned worker ko naya offer nahi ja sakta.\n2. DB constraints: jobs_one_assigned_per_worker partial unique, offers_one_open_per_worker, trips_one_active_per_driver, aur CHECK (state = 'ASSIGNED') = (current_job_id IS NOT NULL).\n3. Single truth: store ka acceptOffer hi assignment ka truth hai (S2-5); rides/food module ko baad mein JobOwner.onAssigned se batate hain. Owner \"gone\" bole (rider ne same instant cancel kiya) toh job cancel aur worker free.\n\nProof:\n- Randomized invariant tests (server/test/ride-invariants.ts) random accepts, declines, timeouts, cancels aur DO competing dispatchers ke saath, memory aur Postgres dono par: kabhi ek driver ke do active jobs nahi, har request MATCHED / NO_DRIVERS / CANCELLED par khatam, expiry ke baad koi offer accepted nahi.\n- dispatch-concurrency.int.test.ts real Postgres par: \"one worker, offers from many jobs at once: exactly one offer is created\", \"20 concurrent accepts ... one assignment\", \"accept vs cancel vs expire at the same instant: exactly one outcome sticks\".\n- Mutation testing: DS2 (acceptOffer checks off) aur baaki dispatch mutants caught; pehle run ke 10 survivors dispatch-guards.test.ts jaise tests se close (S2-21).",
+  "why_needed": "Double assignment sabse expensive bug hai: ek rider ko car nahi aati aur doosre ka driver confuse. Isko 'usually works' nahi, proven chahiye.",
+  "real_world_analogy": "Ek cook ke paas ek hi order slip ka hook: hook par slip lagi hai toh naya slip lagta hi nahi -- manager bhool jaaye tab bhi.",
+  "how_it_works": "Invariant checker har random step ke baad poore store ka snapshot dekhta hai aur model se compare karta hai.",
+  "in_this_project": "server/test/ride-invariants.ts, server/test/ride-invariants.test.ts, server/test-int/ride-invariants.int.test.ts, server/test-int/dispatch-concurrency.int.test.ts, migrations/004_dispatch.sql, server/src/modules/dispatch/service.ts::DispatchService.",
+  "implementation_files": [
+   "projects/29-ride-food/server/test/ride-invariants.ts",
+   "projects/29-ride-food/server/test-int/ride-invariants.int.test.ts",
+   "projects/29-ride-food/server/test-int/dispatch-concurrency.int.test.ts",
+   "projects/29-ride-food/migrations/004_dispatch.sql",
+   "projects/29-ride-food/server/src/modules/dispatch/service.ts::DispatchService"
+  ],
+  "code_example": "",
+  "code_language": "text",
+  "advantages": [
+   "Defence in depth: logic + constraints + tests",
+   "Concurrency proven on real Postgres",
+   "Mutants se test strength measured"
+  ],
+  "disadvantages": [
+   "Randomized tests slow (Postgres order invariants 82-120 s per seed, S4-23)",
+   "Coverage of rare interleavings probabilistic"
+  ],
+  "common_mistakes": [
+   "Sirf happy-path concurrency test",
+   "Redis lock ko truth maan lena"
+  ],
+  "follow_up_questions": [
+   "What is a randomized invariant test, and how is it different from fuzzing?",
+   "Why test with two competing dispatchers?",
+   "What would a model checker (TLA+) add?"
+  ],
+  "concepts": [
+   "invariants",
+   "concurrency testing",
+   "double assignment"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Defence in depth ka cost: same rule teen jagah (store, constraint, test). Fayda: koi ek layer bug kare toh doosri pakadti hai. Single-writer actor per city simpler concurrency deta par failover complex.",
+   "failure_scenarios": "Lease handover mein do dispatchers (stage 5 design): conditional writes se loser 0 rows. Network partition ke beech accept: transaction atomic. Crash between accept and owner record: reconcile.",
+   "alternatives": "Distributed lock (Redlock) -- weak under pauses; single-threaded dispatcher per city; serializable transactions.",
+   "scale_10x_100x": "10x par same rules; 100x par per-city DB shards par bhi constraints local rehte hain (ek driver ek city mein).",
+   "production_improvements": "Production mein invariant checker as a periodic job (query: workers with >1 active job) aur alert."
+  }
+ },
+ {
+  "id": "MIRVO-042",
+  "project_slug": "p29-ride-food",
+  "category": "Concurrency & Distributed Systems",
+  "difficulty": "Advanced",
+  "question": "What happens if the rider cancels at the same instant the driver accepts?",
+  "answer_hinglish": "Do writes race kar rahe hain: rider ka cancel (trip state machine, RIDER_CANCEL) aur driver ka accept (dispatch store ka acceptOffer, phir trip MATCH).\n\nOrder of truth: accept pehle dispatch store mein jeetta hai (offer + job + worker atomic). Phir DispatchService owner ko onAssigned(job, worker) bolta hai -- rides module trip ko SEARCHING -> MATCHED version check ke saath move karne ki koshish karta hai. Agar rider ka cancel pehle commit ho gaya tha, trip CANCELLED hai, MATCH illegal hai -> owner \"gone\" return karta hai -> dispatch job cancel karta hai aur worker free (IDLE). Driver app ko offer gone dikhta hai. Rider ka cancel jeeta: SEARCHING se cancel = no fee, saga void.\n\nAgar accept + MATCHED pehle commit hua aur cancel baad mein: cancel MATCHED se legal hai (FEE_CANCEL_STATES), flat cancel fee capture hoti hai (pendingTripPaymentAction: CANCELLED + cancelFee > 0 -> capture), hold se kabhi zyada nahi. Rider ko fee pehle dikhayi jaati hai (\"cancel with the fee stated first\").\n\nExactly ek jeetta hai kyunki dono trip par version-checked conditional transitions hain (optimistic concurrency). Crash accept aur owner record ke beech ho toh reconcile pass (unacknowledged ASSIGNED job) owner se dobara poochta hai -- \"gone\" toh cancel. Integration test: \"accept vs cancel vs expire at the same instant: exactly one outcome sticks\".",
+  "why_needed": "PLAN ka favourite interview question: \"model the life cycle of a ride; what if the rider cancels while the driver is accepting?\" -- jawab mein race ka exact resolution chahiye.",
+  "real_world_analogy": "Do log ek hi auto ko haath dete hain -- jo pehle baith gaya uska; doosre ko \"sorry, gaadi gayi\" -- aur agar aap baithne ke baad utre toh minimum charge.",
+  "how_it_works": "Trip transition: UPDATE ... WHERE id AND version = expected AND state = from. Haarne wala 0 rows paata hai, re-read karke decide karta hai.",
+  "in_this_project": "server/src/modules/dispatch/service.ts::JobOwner (onAssigned \"ok\" | \"gone\"), rides/service.ts, packages/core/src/trip-state.ts::FEE_CANCEL_STATES, pendingTripPaymentAction; server/test-int/dispatch-concurrency.int.test.ts; dispatch-guards.test.ts \"a trip transition with a stale version is refused even when the state still matches\".",
+  "implementation_files": [
+   "projects/29-ride-food/server/src/modules/dispatch/service.ts::JobOwner",
+   "projects/29-ride-food/packages/core/src/trip-state.ts::FEE_CANCEL_STATES",
+   "projects/29-ride-food/packages/core/src/trip-state.ts::pendingTripPaymentAction",
+   "projects/29-ride-food/server/test-int/dispatch-concurrency.int.test.ts",
+   "projects/29-ride-food/server/test/dispatch-guards.test.ts"
+  ],
+  "code_example": "// real, packages/core/src/trip-state.ts (trimmed)\nif (state === \"CANCELLED\") return cancelFee > 0 ? \"capture\" : \"void\";\nif (state === \"NO_DRIVERS\") return \"void\";",
+  "code_language": "typescript",
+  "advantages": [
+   "Exactly-one outcome, deterministic",
+   "Fee rule state se derive",
+   "Crash window reconcile se closed"
+  ],
+  "disadvantages": [
+   "Driver ko kabhi kabhi accept ke baad 'gone' dikhta hai (bad UX par correct)",
+   "Do modules ke writes alag transactions mein (repair logic chahiye)"
+  ],
+  "common_mistakes": [
+   "Cancel aur accept ko lock ke bina check-then-write",
+   "Cancel jeete toh bhi driver ko assigned chhod dena"
+  ],
+  "follow_up_questions": [
+   "Why not do the dispatch accept and the trip MATCH in one transaction?",
+   "How is the driver compensated if the rider cancels after MATCHED?",
+   "What does reconcile do if the owner is unreachable?"
+  ],
+  "concepts": [
+   "race condition",
+   "optimistic concurrency",
+   "compensation"
+  ],
+  "advanced": {
+   "architecture_tradeoffs": "Do writes (dispatch, rides) alag transactions mein isliye ki modules alag schemas own karte hain; ek transaction boundary todta. Price: reconcile pass aur 'gone' path. Memory/pg mein dono same semantics.",
+   "failure_scenarios": "Accept commit, crash before onAssigned: reconcile 2 s baad. Cancel commit, onAssigned 'gone': cancelJob. Dono concurrent: version check.",
+   "alternatives": "Ek transaction across schemas (monolith mein possible par boundary toot-ti), saga for assignment, single writer per trip.",
+   "scale_10x_100x": "Scale par same pattern; jobs aur trips agar alag DBs mein hon toh yahi two-step + reconcile hi chalega.",
+   "production_improvements": "Reconcile count ka metric, 'gone after accept' rate dashboard, aur driver ke liye cancellation compensation rule."
+  }
+ }
+]

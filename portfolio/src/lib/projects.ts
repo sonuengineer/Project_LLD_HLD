@@ -662,6 +662,25 @@ export const PROJECTS: ProjectInfo[] = [
     docs: ["README", "PLAN"],
     benches: [],
   },
+  {
+    num: 27, slug: "p29-ride-food", dir: "projects/29-ride-food", name: "Mirvo -- Ride-Hailing + Food Delivery on One Platform",
+    tagline: "Three apps (Ride, Food, Ops) on one modular monolith: geohash dispatch where an offer can be accepted only once, an outbox into Redis Streams, payment sagas that never guess an unknown outcome, and failure drills you can run and watch recover.",
+    stack: ["TypeScript", "Node.js 20", "Express 4", "PostgreSQL", "Redis Streams", "WebSocket (ws)", "React 18", "Vite", "MapLibre GL", "Vitest", "Playwright"],
+    features: [
+      "Own geohash grid index with a ring search that stops only when the covered radius proves the K nearest are found -- checked against brute force on random points; the top 5 are ranked by A* road ETA over two fictional seeded cities",
+      "Dispatch accept is one transaction of conditional UPDATEs in a fixed lock order (job -> offer -> worker), with partial unique indexes as the backstop: 20 parallel accepts on real Postgres give exactly one assignment",
+      "Transactional outbox (SKIP LOCKED + LISTEN/NOTIFY) into Redis Streams; consumer groups with XAUTOCLAIM after 30 s, inbox dedupe, a DLQ after 5 deliveries, and recovery when Redis loses its groups",
+      "Payment sagas against the repo's payments service: a fixed authorisation key, per-round step keys, PENDING plus lookup for unknown outcomes, backoff with jitter, ATTENTION and a one-time DLQ replay after 4 refusals",
+      "Integer money everywhere: fares in paise with an upper-bound hold, surge in tenths (1.0-2.5x, at most 0.2x per step), HMAC-signed quotes, the final fare from the server-side odometer",
+      "Realtime over WebSocket: 'changed' notices plus HTTP re-read, positions conflated every 200 ms, slow clients skipped at 64 KB and closed at 1 MB, resync on every subscribe",
+      "A simulator that is a client of the public API keeps both cities moving; Mirvo Ops shows KPIs, queues, two SLOs with a fast-burn rule, and five failure drills that revert by TTL and measure recovery",
+      "151 deliberate code breaks, all caught; surviving ones along the way (for example a stale DLQ replay) each closed with a new test",
+    ],
+    tests: "250 unit + 174 component/screen + 87 Postgres/Redis integration + 14 against real payments + 66 Playwright with axe (390 and 1280 px); 151 mutants all caught; a 28-minute soak with all 5 drills recovered but 1 simulator error, so the soak check still fails (S4-16); the 2-hour run not done yet",
+    run: "cd projects/29-ride-food && npm install && npm run dev",
+    docs: ["README", "PLAN"],
+    benches: [],
+  },
 ];
 
 export const bySlug = (slug: string) => PROJECTS.find((p) => p.slug === slug);
