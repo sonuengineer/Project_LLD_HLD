@@ -384,8 +384,8 @@ export function DriverHomeScreen() {
   }
 
   return (
-    <DriverShell title="Drive">
-      <div className="grid gap-4 lg:grid-cols-[1fr_22rem]">
+    <DriverShell title="Drive" wide>
+      <div className="grid gap-4 lg:grid-cols-[1fr_24rem]">
         <div className="order-2 lg:order-1">
           {map.data ? (
             <CityMap
@@ -395,12 +395,12 @@ export function DriverHomeScreen() {
               route={leg ? route.data?.coords : undefined}
               zones={online && !trip ? zones.data?.cells : undefined}
               focus={focus}
-              className="h-[42dvh] rounded-xl border border-line lg:h-[70dvh]"
+              className="h-[42dvh] overflow-hidden rounded-2xl shadow-e1 ring-1 ring-line lg:h-[calc(100dvh-7rem)]"
             />
           ) : map.isError ? (
             <ErrorState compact title="Could not load the map" message={errorMessage(map.error)} onRetry={() => void map.refetch()} />
           ) : (
-            <Skeleton className="h-[42dvh] w-full rounded-xl lg:h-[70dvh]" />
+            <Skeleton className="h-[42dvh] w-full rounded-2xl lg:h-[calc(100dvh-7rem)]" />
           )}
         </div>
         <div className="order-1 space-y-3 lg:order-2" aria-live="polite">

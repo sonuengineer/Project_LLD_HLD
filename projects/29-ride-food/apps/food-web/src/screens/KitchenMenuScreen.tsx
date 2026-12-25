@@ -85,25 +85,26 @@ export function KitchenMenuScreen() {
                 {q.data.menu.items
                   .filter((i) => i.sectionId === s.id)
                   .map((i) => (
-                    <div key={i.id} className="flex flex-wrap items-center gap-3 px-4 py-3">
-                      <FoodArt imageKey={i.imageKey} className={cn("h-12 w-12 shrink-0", !i.isAvailable && "grayscale")} />
+                    <div key={i.id} className="flex items-center gap-3 px-4 py-3">
+                      <FoodArt imageKey={i.imageKey} rounded="rounded-xl" className={cn("h-14 w-14 shrink-0", !i.isAvailable && "grayscale")} />
                       <div className="min-w-0 flex-1">
                         <p className="truncate text-body font-semibold text-ink">{i.name}</p>
-                        <p className="text-label text-ink">
-                          {formatMinor(i.price)} {!i.isAvailable && <Badge className="ml-1">Sold out</Badge>}
+                        <p className="flex flex-wrap items-center gap-x-2 text-label text-ink">
+                          <span className="tabular-nums">{formatMinor(i.price)}</span>
+                          {!i.isAvailable && <Badge>Sold out</Badge>}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPriceText(rupeesText(i.price));
+                              setEditing(i);
+                            }}
+                            aria-label={`Edit price of ${i.name}`}
+                            className="rounded px-1 text-caption font-semibold text-accent-700 underline-offset-2 hover:underline"
+                          >
+                            Edit price
+                          </button>
                         </p>
                       </div>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => {
-                          setPriceText(rupeesText(i.price));
-                          setEditing(i);
-                        }}
-                        aria-label={`Edit price of ${i.name}`}
-                      >
-                        Edit price
-                      </Button>
                       <Switch
                         checked={i.isAvailable}
                         label={`${i.name} available`}

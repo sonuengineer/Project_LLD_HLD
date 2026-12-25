@@ -1,6 +1,6 @@
 // The rider's trip: live status over the WebSocket ("changed" -> re-read over HTTP; "pos" -> move the car), the
 // driver and car, the price hold, cancel (with the fee rule spelled out), the receipt and a rating once it ends.
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
 import { Car, Star, WifiOff } from "lucide-react";
@@ -8,7 +8,6 @@ import { DRIVER_TRIP_STATES, FARE_RULES, FEE_CANCEL_STATES, isTripTerminal, type
 import {
   Badge,
   Button,
-  Card,
   CityMap,
   Dialog,
   ErrorState,
@@ -24,7 +23,8 @@ import {
   type TimelineStep,
 } from "@mirvo/ui";
 import { RiderShell } from "../../components/Shells";
-import { DriverPortrait } from "../../components/VehicleArt";
+import { DriverPortrait, VehicleArt } from "../../components/VehicleArt";
+import { useDesktop } from "../../lib/media";
 import { api } from "../../lib/api";
 import { errorMessage, isApiError } from "../../lib/errors";
 import { PAYMENT_LABEL, PRODUCT_LABEL, TRIP_LABEL, clockTime, km, shortId, tripHeadline } from "../../lib/format";
@@ -100,8 +100,8 @@ function RatingPicker({ trip }: { trip: TripView }) {
 function Receipt({ t }: { t: TripView }) {
   const charged = t.state === "COMPLETED" ? (t.fareFinal ?? 0) : t.cancelFee;
   return (
-    <Card className="p-4" role="region" aria-label="Receipt">
-      <h2 className="text-heading text-ink">Receipt</h2>
+    <section className="rounded-2xl bg-white p-4 ring-1 ring-line" role="region" aria-label="Receipt">
+      <h2 className="text-heading font-bold text-ink">Receipt</h2>
       <dl className="mt-3 space-y-2 text-label">
         {t.state === "COMPLETED" && (
           <>
@@ -131,7 +131,7 @@ function Receipt({ t }: { t: TripView }) {
             <Price value={t.quotedUpper} />
           </dd>
         </div>
-        <div className="flex justify-between border-t border-line pt-2 text-body font-semibold text-ink">
+        <div className="flex justify-between border-t border-dashed border-line-strong pt-3 text-heading font-bold text-ink">
           <dt>Charged</dt>
           <dd>
             <Price value={charged} strong />
@@ -143,11 +143,11 @@ function Receipt({ t }: { t: TripView }) {
         </div>
       </dl>
       <PaymentStatus className="mt-3" state={t.paymentState} progress={t.paymentProgress} subject="ride" />
-    </Card>
+    </section>
   );
 }
 
-function TripMap({ t }: { t: TripView }) {
+function TripMap({ t, insets }: { t: TripView; insets: { top?: number; bottom?: number; left?: number } }) {
   const map = useQuery({ queryKey: ["city-map", t.cityId], queryFn: () => api().cityMap(t.cityId), staleTime: Infinity });
   const leg = t.state === "MATCHED" ? "to-pickup" : "to-drop";
   const route = useQuery({
@@ -166,9 +166,14 @@ function TripMap({ t }: { t: TripView }) {
     return out;
   }, [t.pickup, t.dropoff, t.state, t.driverName, p]);
   const focus = useMemo(() => [t.pickup, t.dropoff], [t.pickup, t.dropoff]);
-  if (map.isError) return <ErrorState compact title="Could not load the map" message={errorMessage(map.error)} onRetry={() => void map.refetch()} />;
-  if (!map.data) return <Skeleton className="h-[38dvh] w-full rounded-xl lg:h-[70dvh]" />;
-  return <CityMap data={map.data} label="Map of your ride" markers={markers} route={route.data?.coords} focus={focus} className="h-[38dvh] rounded-xl border border-line lg:h-[70dvh]" />;
+  if (map.isError)
+    return (
+      <div className="p-4 lg:ml-[26rem]">
+        <ErrorState compact title="Could not load the map" message={errorMessage(map.error)} onRetry={() => void map.refetch()} />
+      </div>
+    );
+  if (!map.data) return <Skeleton className="h-full w-full rounded-none" />;
+  return <CityMap data={map.data} label="Map of your ride" markers={markers} route={route.data?.coords} focus={focus} insets={insets} className="h-full w-full" />;
 }
 
 export function TripScreen() {
@@ -177,6 +182,17 @@ export function TripScreen() {
   const toast = useToast();
   const status = useConnection("rider");
   const [confirm, setConfirm] = useState(false);
+  const desktop = useDesktop();
+  // the part of the map under the sheet (or beside the panel) does not count when fitting the route
+  const [sheet, setSheet] = useState<HTMLElement | null>(null);
+  const [sheetH, setSheetH] = useState(320);
+  useEffect(() => {
+    if (!sheet) return;
+    const obs = new ResizeObserver(() => setSheetH(Math.round(sheet.offsetHeight / 20) * 20));
+    obs.observe(sheet);
+    return () => obs.disconnect();
+  }, [sheet]);
+  const insets = useMemo(() => (desktop ? { left: 416 } : { bottom: sheetH }), [desktop, sheetH]);
   const q = useQuery({
     queryKey: ["ride", id],
     queryFn: () => api("rider").ride(id!),
@@ -235,104 +251,117 @@ export function TripScreen() {
   const done = isTripTerminal(t.state);
 
   return (
-    <RiderShell title="Your ride" back="/ride/trips" wide>
-      <div className="grid gap-4 lg:grid-cols-[1fr_24rem]">
-        <div className="order-2 lg:order-1">
-          <TripMap t={t} />
-        </div>
-        <div className="order-1 space-y-3 lg:order-2">
-          <Card className="p-4" aria-live="polite">
-            <div className="flex items-start justify-between gap-2">
-              <div>
+    <RiderShell title="Your ride" back="/ride/trips" bleed>
+      <div className="relative h-[calc(100dvh-7.5rem)] min-h-[30rem] overflow-hidden lg:h-[calc(100dvh-3.5rem)]">
+        <TripMap t={t} insets={insets} />
+
+        <section
+          ref={setSheet}
+          aria-label="Ride details"
+          className="absolute inset-x-0 bottom-0 max-h-[62%] overflow-y-auto overscroll-contain rounded-t-2xl bg-surface-sunken px-4 pb-4 pt-2 shadow-[0_-12px_40px_rgb(15_23_42/0.18)] lg:inset-x-auto lg:bottom-auto lg:left-4 lg:top-4 lg:max-h-[calc(100%-2rem)] lg:w-[25rem] lg:rounded-2xl lg:px-4 lg:pt-4 lg:shadow-e3"
+        >
+          <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-slate-300 lg:hidden" aria-hidden="true" />
+          <div className="space-y-3">
+            <div className="rounded-2xl bg-white p-4 shadow-e1 ring-1 ring-line" aria-live="polite">
+              <div className="flex items-start justify-between gap-2">
                 <p className="text-caption text-ink-muted">
                   {PRODUCT_LABEL[t.product]} . {shortId(t.id)}
                 </p>
-                <h1 className="text-title text-ink">{head.title}</h1>
+                <Badge tone={label.tone} dot>
+                  {label.label}
+                </Badge>
               </div>
-              <Badge tone={label.tone} dot>
-                {label.label}
-              </Badge>
+              <h1 className="mt-1 text-title text-ink">{head.title}</h1>
+              <p className="mt-1 text-body text-ink-muted">{head.body}</p>
+              {t.state === "SEARCHING" && (
+                <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-accent-100" aria-hidden="true">
+                  <div className="h-full w-1/3 animate-pulse rounded-full bg-accent-500" />
+                </div>
+              )}
+              {!(t.state === "COMPLETED" || (t.state === "CANCELLED" && t.cancelFee > 0)) && (
+                <PaymentStatus className="mt-3" state={t.paymentState} progress={t.paymentProgress} nothingOwed={nothingOwed(t)} subject="ride" />
+              )}
             </div>
-            <p className="mt-1 text-body text-ink-muted">{head.body}</p>
-            {!(t.state === "COMPLETED" || (t.state === "CANCELLED" && t.cancelFee > 0)) && (
-              <PaymentStatus className="mt-3" state={t.paymentState} progress={t.paymentProgress} nothingOwed={nothingOwed(t)} subject="ride" />
-            )}
-            {t.state === "SEARCHING" && (
-              <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-accent-100" aria-hidden="true">
-                <div className="h-full w-full animate-pulse rounded-full bg-accent-500" />
-              </div>
-            )}
-          </Card>
 
-          {t.driverName && DRIVER_TRIP_STATES.has(t.state) && (
-            <Card className="flex items-center gap-3 p-4" role="region" aria-label="Your driver">
-              <DriverPortrait name={t.driverName} className="h-14 w-14 shrink-0 ring-2 ring-accent-200" />
-              <div className="min-w-0 flex-1">
-                <p className="text-label font-semibold text-ink">{t.driverName}</p>
+            {t.driverName && DRIVER_TRIP_STATES.has(t.state) && (
+              <section className="rounded-2xl bg-white p-4 shadow-e1 ring-1 ring-line animate-rise-in" role="region" aria-label="Your driver">
+                <div className="flex items-center gap-3">
+                  <DriverPortrait name={t.driverName} className="h-14 w-14 shrink-0 ring-2 ring-accent-200" />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-heading font-bold text-ink">{t.driverName}</p>
+                    {t.vehicle && (
+                      <p className="truncate text-caption text-ink-muted">
+                        <Car className="mr-1 inline h-3.5 w-3.5" aria-hidden="true" />
+                        {t.vehicle.colour} {t.vehicle.model}
+                      </p>
+                    )}
+                  </div>
+                  <VehicleArt product={t.product} className="h-10 w-20 shrink-0" />
+                </div>
                 {t.vehicle && (
-                  <p className="truncate text-caption text-ink-muted">
-                    <Car className="mr-1 inline h-3.5 w-3.5" aria-hidden="true" />
-                    {t.vehicle.colour} {t.vehicle.model}
+                  <p className="mt-3 flex items-center justify-between rounded-xl bg-slate-50 px-3 py-2">
+                    <span className="text-caption text-ink-muted">Number plate</span>
+                    <span className="rounded-md border-2 border-ink bg-white px-2 py-0.5 font-mono text-label font-bold tracking-wider text-ink">{t.vehicle.plate}</span>
                   </p>
                 )}
                 {t.driverOnline === false && (
-                  <p className="mt-1 flex items-center gap-1 text-caption text-amber-900">
+                  <p className="mt-2 flex items-center gap-1 text-caption text-amber-900">
                     <WifiOff className="h-3.5 w-3.5" aria-hidden="true" /> Driver's connection dropped. Their position will update when they are back.
                   </p>
                 )}
+              </section>
+            )}
+
+            <div className="rounded-2xl bg-white p-4 shadow-e1 ring-1 ring-line">
+              <ol className="relative space-y-3 text-label">
+                <span className="absolute left-[4px] top-3 h-[calc(100%-1.5rem)] w-0.5 bg-slate-200" aria-hidden="true" />
+                <li className="relative flex gap-3">
+                  <span className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full bg-green-600 ring-2 ring-white" aria-hidden="true" />
+                  <span className="min-w-0">
+                    <span className="block text-caption text-ink-muted">Pickup: </span>
+                    <span className="font-semibold text-ink">{t.pickup.label}</span>
+                  </span>
+                </li>
+                <li className="relative flex gap-3">
+                  <span className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-sm bg-accent-700 ring-2 ring-white" aria-hidden="true" />
+                  <span className="min-w-0">
+                    <span className="block text-caption text-ink-muted">Drop-off: </span>
+                    <span className="font-semibold text-ink">{t.dropoff.label}</span>
+                  </span>
+                </li>
+              </ol>
+              {!done && (
+                <p className="mt-3 border-t border-dashed border-line-strong pt-3 text-caption text-ink-muted">
+                  Estimated <Price value={t.quotedFare} strong />, at most <Price value={t.quotedUpper} /> (held on your card, not charged yet).
+                </p>
+              )}
+            </div>
+
+            {(t.state === "COMPLETED" || (t.state === "CANCELLED" && t.cancelFee > 0)) && <Receipt t={t} />}
+            {t.state === "COMPLETED" && (
+              <div className="rounded-2xl bg-white p-4 shadow-e1 ring-1 ring-line">
+                <RatingPicker trip={t} />
               </div>
-              {t.vehicle && <span className="rounded-md border-2 border-ink px-2 py-1 font-mono text-label font-bold tracking-wider text-ink">{t.vehicle.plate}</span>}
-            </Card>
-          )}
-
-          <Card className="p-4">
-            <ol className="space-y-2 text-label">
-              <li className="flex gap-2">
-                <span className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full bg-green-600" aria-hidden="true" />
-                <span>
-                  <span className="text-ink-muted">Pickup: </span>
-                  {t.pickup.label}
-                </span>
-              </li>
-              <li className="flex gap-2">
-                <span className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full bg-accent-700" aria-hidden="true" />
-                <span>
-                  <span className="text-ink-muted">Drop-off: </span>
-                  {t.dropoff.label}
-                </span>
-              </li>
-            </ol>
-            {!done && (
-              <p className="mt-3 text-caption text-ink-muted">
-                Estimated <Price value={t.quotedFare} />, at most <Price value={t.quotedUpper} /> (held on your card, not charged yet).
-              </p>
             )}
-          </Card>
 
-          {(t.state === "COMPLETED" || (t.state === "CANCELLED" && t.cancelFee > 0)) && <Receipt t={t} />}
-          {t.state === "COMPLETED" && (
-            <Card className="p-4">
-              <RatingPicker trip={t} />
-            </Card>
-          )}
+            <div className="rounded-2xl bg-white p-4 shadow-e1 ring-1 ring-line">
+              <Timeline steps={steps(t)} label="Ride progress" />
+            </div>
 
-          <Card className="p-4">
-            <Timeline steps={steps(t)} label="Ride progress" />
-          </Card>
-
-          <div className="flex flex-col gap-2">
-            {canCancel && (
-              <Button variant="outline" onClick={() => setConfirm(true)}>
-                Cancel ride
-              </Button>
-            )}
-            {done && (
-              <Link to="/ride" className={buttonClasses("primary", "lg")}>
-                Book another ride
-              </Link>
-            )}
+            <div className="flex flex-col gap-2">
+              {canCancel && (
+                <Button variant="outline" onClick={() => setConfirm(true)}>
+                  Cancel ride
+                </Button>
+              )}
+              {done && (
+                <Link to="/ride" className={buttonClasses("primary", "lg")}>
+                  Book another ride
+                </Link>
+              )}
+            </div>
           </div>
-        </div>
+        </section>
       </div>
 
       <Dialog

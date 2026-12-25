@@ -179,7 +179,7 @@ export function Switch({ checked, onChange, label, disabled, showLabel }: Switch
     >
       <span className={cn("relative h-6 w-11 rounded-full transition-colors duration-base", checked ? "bg-accent-600" : "bg-slate-300")}>
         <span
-          className={cn("absolute top-0.5 h-5 w-5 rounded-full bg-white shadow-e1 transition-transform duration-base ease-standard", checked ? "translate-x-[22px]" : "translate-x-0.5")}
+          className={cn("absolute left-0 top-0.5 h-5 w-5 rounded-full bg-white shadow-e1 transition-transform duration-base ease-standard", checked ? "translate-x-[22px]" : "translate-x-0.5")}
         />
       </span>
       {showLabel && <span className="text-label text-ink">{label}</span>}

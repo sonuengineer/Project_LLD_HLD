@@ -2,6 +2,14 @@ import { Link } from "react-router-dom";
 import { ArrowRight, BadgeCheck, Car, Gauge, MapPinned, Navigation, ShieldCheck, Timer } from "lucide-react";
 import { Button, Card, Logo } from "@mirvo/ui";
 import { useStartRider } from "../components/RequireSession";
+import { DriverPortrait, VehicleArt } from "../components/VehicleArt";
+import type { RideProduct } from "@mirvo/core";
+
+const FLEET: { product: RideProduct; name: string; line: string }[] = [
+  { product: "go", name: "Go", line: "Everyday hatchbacks at the lowest fare" },
+  { product: "comfort", name: "Comfort", line: "Roomier sedans with more legroom" },
+  { product: "xl", name: "XL", line: "Six seats for groups and luggage" },
+];
 
 const STEPS = [
   { icon: MapPinned, title: "Set your pickup and drop", body: "Search a street or a landmark, or tap the map. You see three car types with their prices straight away." },
@@ -85,20 +93,39 @@ export function Landing() {
             </div>
 
             <div className="relative mx-auto w-full max-w-md lg:max-w-none">
-              <div className="aspect-[4/3] overflow-hidden rounded-2xl shadow-e2">
+              <div className="aspect-[4/3] overflow-hidden rounded-3xl shadow-e3 ring-1 ring-line">
                 <HeroMap />
               </div>
-              <Card className="absolute -bottom-4 left-4 right-4 flex items-center gap-3 p-3 sm:left-10 sm:right-auto sm:w-72" aria-hidden="true">
-                <span className="flex h-10 w-10 items-center justify-center rounded-full bg-accent-600 text-white">
-                  <Timer className="h-5 w-5" />
-                </span>
-                <div>
-                  <p className="text-label text-ink">Arriving in 4 min</p>
-                  <p className="text-caption text-ink-muted">Teal hatchback, HL 21 K 4410</p>
+              <Card className="absolute -bottom-6 left-4 right-4 flex items-center gap-3 rounded-2xl p-3 shadow-e3 sm:left-8 sm:right-auto sm:w-[22rem]" aria-hidden="true">
+                <DriverPortrait name="Ravi Kumar" className="h-12 w-12 shrink-0" />
+                <div className="min-w-0 flex-1">
+                  <p className="text-label font-bold text-ink">Arriving in 4 min</p>
+                  <p className="truncate text-caption text-ink-muted">Teal hatchback, HL 21 K 4410</p>
                 </div>
+                <VehicleArt product="go" className="h-10 w-20 shrink-0" />
               </Card>
+              <span className="absolute right-4 top-4 inline-flex items-center gap-1.5 rounded-full bg-ink px-3 py-1.5 text-caption font-bold text-white shadow-e2" aria-hidden="true">
+                <Timer className="h-3.5 w-3.5 text-green-400" /> Price held for 2:00
+              </span>
             </div>
           </div>
+        </section>
+
+        <section aria-labelledby="fleet" className="mx-auto max-w-6xl px-4 pt-14 sm:px-6">
+          <h2 id="fleet" className="text-title text-ink">
+            Three ways to ride
+          </h2>
+          <ul className="mt-6 grid gap-4 sm:grid-cols-3">
+            {FLEET.map((f) => (
+              <li key={f.product} className="flex items-center gap-4 rounded-2xl bg-gradient-to-br from-accent-50 to-white p-4 ring-1 ring-line sm:flex-col sm:items-start sm:p-5">
+                <VehicleArt product={f.product} className="h-14 w-28 shrink-0 sm:h-20 sm:w-40" />
+                <div>
+                  <h3 className="text-heading font-bold text-ink">{f.name}</h3>
+                  <p className="text-body text-ink-muted">{f.line}</p>
+                </div>
+              </li>
+            ))}
+          </ul>
         </section>
 
         <section aria-labelledby="how" className="mx-auto max-w-6xl px-4 py-14 sm:px-6">
@@ -141,7 +168,7 @@ export function Landing() {
         </section>
 
         <section className="mx-auto max-w-6xl px-4 py-14 sm:px-6">
-          <Card className="flex flex-col items-start gap-4 bg-accent-700 p-6 text-white sm:flex-row sm:items-center sm:justify-between sm:p-8">
+          <div className="flex flex-col items-start gap-4 rounded-2xl bg-gradient-to-br from-accent-600 to-accent-900 p-6 text-white shadow-e2 sm:flex-row sm:items-center sm:justify-between sm:p-8">
             <div>
               <h2 className="text-title">Be the driver too</h2>
               <p className="mt-1 text-body text-white">Open the driver app in another tab, go online, then book a ride here and accept your own offer.</p>
@@ -149,7 +176,7 @@ export function Landing() {
             <Link to="/drive/start" className="inline-flex h-12 items-center gap-2 rounded-lg bg-white px-5 text-body font-semibold text-accent-800 hover:bg-accent-50">
               Open the driver app <ArrowRight className="h-5 w-5" aria-hidden="true" />
             </Link>
-          </Card>
+          </div>
         </section>
       </main>
 

@@ -45,7 +45,7 @@ export function RiderShell({ title, back, actions, children, wide, bleed }: { ti
   );
 }
 
-export function DriverShell({ title, actions, children }: { title: string; actions?: ReactNode; children: ReactNode }) {
+export function DriverShell({ title, actions, children, wide }: { title: string; actions?: ReactNode; children: ReactNode; wide?: boolean }) {
   const { pathname } = useLocation();
   const status = useConnection("driver");
   const nav: NavItem[] = [
@@ -73,6 +73,7 @@ export function DriverShell({ title, actions, children }: { title: string; actio
       nav={nav}
       renderLink={renderLink}
       banner={<ConnectionBanner status={status} />}
+      wide={wide}
     >
       {children}
     </AppShell>

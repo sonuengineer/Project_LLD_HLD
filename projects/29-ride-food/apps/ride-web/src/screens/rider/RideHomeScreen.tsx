@@ -14,6 +14,7 @@ import { RiderShell } from "../../components/Shells";
 import { api } from "../../lib/api";
 import { errorMessage, isApiError } from "../../lib/errors";
 import { CITIES, TRIP_LABEL, mins, surgeText } from "../../lib/format";
+import { useDesktop } from "../../lib/media";
 
 const CITY_KEY = "mirvo.ride.city";
 /** Re-price a little before the 2 minute quote expires, so an idle screen never shows a dead price. */
@@ -77,18 +78,6 @@ function FleetStrip() {
       ))}
     </div>
   );
-}
-
-/** True from the desktop breakpoint up, where the booking panel sits beside the map's middle instead of over its foot. */
-function useDesktop(): boolean {
-  const [wide, setWide] = useState(() => window.matchMedia("(min-width: 1024px)").matches);
-  useEffect(() => {
-    const m = window.matchMedia("(min-width: 1024px)");
-    const on = () => setWide(m.matches);
-    m.addEventListener("change", on);
-    return () => m.removeEventListener("change", on);
-  }, []);
-  return wide;
 }
 
 /** The pretend cards, each with a line on what it shows off (the select's hint). */

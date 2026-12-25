@@ -83,7 +83,7 @@ export function KitchenShell({ title, actions, children }: { title: string; acti
   );
 }
 
-export function CourierShell({ title, back, actions, children }: { title: string; back?: string; actions?: ReactNode; children: ReactNode }) {
+export function CourierShell({ title, back, actions, children, wide }: { title: string; back?: string; actions?: ReactNode; children: ReactNode; wide?: boolean }) {
   const { pathname } = useLocation();
   const navigate = useNavigate();
   const status = useConnection("courier");
@@ -113,6 +113,7 @@ export function CourierShell({ title, back, actions, children }: { title: string
       nav={nav}
       renderLink={renderLink}
       banner={<ConnectionBanner status={status} />}
+      wide={wide}
     >
       {children}
     </AppShell>

@@ -10,6 +10,17 @@ const STEPS = [
   { icon: Truck, title: "Track it to your door", body: "A courier is matched as the food gets ready, and you watch them on the map. The card is charged only on delivery." },
 ];
 
+const CUISINE_STRIP: [string, string][] = [
+  ["Biryani", "dish:biryani:1"],
+  ["Dosa", "dish:dosa:2"],
+  ["Curries", "dish:curry:5"],
+  ["Noodles", "dish:noodles:4"],
+  ["Pizza", "dish:pizza:1"],
+  ["Burgers", "dish:burger:1"],
+  ["Salads", "dish:salad:1"],
+  ["Desserts", "dish:cake:1"],
+];
+
 const PROMISES = [
   { icon: BadgeCheck, title: "Prices checked on our side", body: "If a price changes while you shop, you see the new total before you pay. Never a surprise charge." },
   { icon: ShieldCheck, title: "Tap twice, order once", body: "A slow network or a double tap cannot place the same order twice." },
@@ -66,22 +77,37 @@ export function Landing() {
             </div>
 
             <div className="relative mx-auto w-full max-w-md lg:max-w-none" aria-hidden="true">
-              <div className="grid grid-cols-3 gap-3 sm:gap-4">
-                {["dish:biryani:2", "dish:pizza:1", "dish:dosa:1", "dish:burger:1", "dish:curry:5", "dish:cake:1"].map((k, i) => (
-                  <FoodArt key={k} imageKey={k} rounded="rounded-2xl" className={i % 2 ? "translate-y-5 shadow-e2" : "shadow-e2"} />
-                ))}
+              <div className="grid h-[22rem] grid-cols-5 grid-rows-2 gap-3 sm:h-[26rem] sm:gap-4">
+                <FoodArt imageKey="art:biryani:0" eager rounded="rounded-3xl" className="col-span-3 row-span-2 h-full w-full shadow-e3" />
+                <FoodArt imageKey="dish:dosa:1" eager rounded="rounded-3xl" className="col-span-2 h-full w-full shadow-e2" />
+                <FoodArt imageKey="dish:pizza:1" eager rounded="rounded-3xl" className="col-span-2 h-full w-full shadow-e2" />
               </div>
-              <Card className="absolute -bottom-4 left-4 right-4 flex items-center gap-3 p-3 sm:left-10 sm:right-auto sm:w-72">
-                <span className="flex h-10 w-10 items-center justify-center rounded-full bg-accent-600 text-white">
+              <span className="absolute left-4 top-4 inline-flex items-center gap-1.5 rounded-full bg-white px-3 py-1.5 text-caption font-bold text-ink shadow-e2">
+                <Clock3 className="h-3.5 w-3.5 text-green-700" /> 25-35 min
+              </span>
+              <Card className="absolute -bottom-5 left-4 right-4 flex items-center gap-3 rounded-2xl p-3 shadow-e3 sm:left-8 sm:right-auto sm:w-80">
+                <FoodArt imageKey="dish:biryani:2" rounded="rounded-xl" className="h-12 w-12 shrink-0" />
+                <div className="min-w-0 flex-1">
+                  <p className="text-label font-bold text-ink">On the way to you</p>
+                  <p className="truncate text-caption text-ink-muted">Saffron Handi, 2 items</p>
+                </div>
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-accent-600 text-white">
                   <Truck className="h-5 w-5" />
                 </span>
-                <div>
-                  <p className="text-label text-ink">On the way to you</p>
-                  <p className="text-caption text-ink-muted">Saffron Handi, 2 items</p>
-                </div>
               </Card>
             </div>
           </div>
+        </section>
+
+        <section aria-label="Cuisines" className="mx-auto max-w-6xl px-4 pt-12 sm:px-6">
+          <ul className="grid grid-cols-4 gap-x-2 gap-y-5 sm:grid-cols-8">
+            {CUISINE_STRIP.map(([label, key]) => (
+              <li key={label} className="flex min-w-0 flex-col items-center gap-2">
+                <FoodArt imageKey={key} rounded="rounded-full" className="h-[4.5rem] w-[4.5rem] shadow-e2 sm:h-20 sm:w-20" />
+                <span className="text-caption font-semibold text-ink">{label}</span>
+              </li>
+            ))}
+          </ul>
         </section>
 
         <section aria-labelledby="how" className="mx-auto max-w-6xl px-4 py-14 sm:px-6">
@@ -124,7 +150,7 @@ export function Landing() {
         </section>
 
         <section className="mx-auto max-w-6xl px-4 py-14 sm:px-6">
-          <Card className="flex flex-col items-start gap-4 bg-accent-700 p-6 text-white sm:flex-row sm:items-center sm:justify-between sm:p-8">
+          <div className="flex flex-col items-start gap-4 rounded-2xl bg-gradient-to-br from-accent-700 to-accent-900 p-6 text-white shadow-e2 sm:flex-row sm:items-center sm:justify-between sm:p-8">
             <div>
               <h2 className="text-title">Run a kitchen for an hour</h2>
               <p className="mt-1 text-body text-white">Open the kitchen console in another tab, then order as a guest and accept your own order.</p>
@@ -132,7 +158,7 @@ export function Landing() {
             <Link to="/kitchen/start" className="inline-flex h-12 items-center gap-2 rounded-lg bg-white px-5 text-body font-semibold text-accent-800 hover:bg-accent-50">
               Open the kitchen console <ArrowRight className="h-5 w-5" aria-hidden="true" />
             </Link>
-          </Card>
+          </div>
         </section>
       </main>
 

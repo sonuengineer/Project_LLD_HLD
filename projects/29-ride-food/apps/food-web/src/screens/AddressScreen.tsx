@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
-import { MapPin } from "lucide-react";
+import { Home, MapPin } from "lucide-react";
 import { Button, Card, Checkbox, EmptyState, ErrorState, LoadingRegion, Skeleton, Tabs } from "@mirvo/ui";
+import { ActionBar } from "../components/ActionBar";
 import { EaterShell } from "../components/Shells";
 import { api } from "../lib/api";
 import { getAddress, setAddress } from "../lib/address";
@@ -27,8 +28,13 @@ export function AddressScreen() {
 
   return (
     <EaterShell title="Delivery address" back={saved ? "/eat" : undefined}>
-      <h2 className="text-title text-ink">Where should we deliver?</h2>
-      <p className="mt-1 text-body text-ink-muted">Pick a city and one of its addresses. All places here are fictional.</p>
+      <div className="relative -mx-4 -mt-4 overflow-hidden bg-gradient-to-br from-accent-50 via-white to-amber-50 px-4 pb-6 pt-6 sm:-mx-6 sm:px-6 lg:mx-0 lg:mt-0 lg:rounded-2xl">
+        <span className="absolute -right-6 -top-6 flex h-32 w-32 items-center justify-center rounded-full bg-accent-100/70" aria-hidden="true">
+          <MapPin className="h-12 w-12 text-accent-600" />
+        </span>
+        <h2 className="relative max-w-[16rem] text-title text-ink sm:max-w-none">Where should we deliver?</h2>
+        <p className="relative mt-1 max-w-[17rem] text-body text-ink-muted sm:max-w-md">Pick a city and one of its addresses. All places here are fictional.</p>
+      </div>
 
       <div className="mt-5">
         {cities.isPending ? (
@@ -56,7 +62,7 @@ export function AddressScreen() {
               value: c.id,
               label: c.name,
               content: (
-                <Card className="divide-y divide-line px-3" role="radiogroup" aria-label={`Addresses in ${c.name}`}>
+                <Card className="divide-y divide-line rounded-2xl px-4 shadow-e1" role="radiogroup" aria-label={`Addresses in ${c.name}`}>
                   {c.places.map((p) => (
                     <Checkbox
                       key={p.id}
@@ -65,8 +71,8 @@ export function AddressScreen() {
                       checked={placeId === p.id}
                       onChange={() => setPlaceId(p.id)}
                       label={
-                        <span className="flex items-center gap-2">
-                          <MapPin className="h-4 w-4 text-ink-subtle" aria-hidden="true" />
+                        <span className="flex items-center gap-2 font-semibold">
+                          <Home className="h-4 w-4 text-accent-700" aria-hidden="true" />
                           {p.label}
                         </span>
                       }
@@ -80,11 +86,11 @@ export function AddressScreen() {
         )}
       </div>
 
-      <div className="sticky bottom-20 mt-6 lg:bottom-4">
+      <ActionBar>
         <Button size="lg" fullWidth disabled={!chosen} onClick={save}>
           {chosen ? `Deliver to ${chosen.label}` : "Choose an address"}
         </Button>
-      </div>
+      </ActionBar>
     </EaterShell>
   );
 }

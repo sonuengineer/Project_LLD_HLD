@@ -5,16 +5,21 @@ import { useEffect, useId, useRef, useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link, Navigate, useSearchParams } from "react-router-dom";
 import { ChefHat, Clock3, Search, UtensilsCrossed, X } from "lucide-react";
-import { SEARCH_LIMITS, formatMinor, type SearchHit } from "@mirvo/core";
+import { SEARCH_LIMITS, formatMinor, type RestaurantCard, type SearchHit } from "@mirvo/core";
 import { Badge, Button, EmptyState, ErrorState, IconButton, LoadingRegion, Skeleton, Tag, cn } from "@mirvo/ui";
+import { RatingChip } from "../components/DietTags";
+import { FoodArt } from "../components/FoodArt";
 import { EaterShell } from "../components/Shells";
 import { useAddress } from "../lib/address";
 import { api } from "../lib/api";
 import { errorMessage } from "../lib/errors";
 import { recentSearches, useRecentSearches } from "../lib/recent";
+import { useCityRestaurants } from "../lib/restaurants";
 
 export const SEARCH_DEBOUNCE_MS = 300;
-const SUGGESTIONS = ["Biryani", "Dosa", "Paneer", "Noodles", "Burger"];
+const SUGGESTIONS = ["Biryani", "Dosa", "Paneer", "Noodles", "Burger", "Pizza"];
+/** A photo for each idea to try (files in public/photos). */
+const IDEA_PHOTO: Record<string, string> = { Biryani: "dish:biryani:1", Dosa: "dish:dosa:2", Paneer: "dish:curry:5", Noodles: "dish:noodles:4", Burger: "dish:burger:1", Pizza: "dish:pizza:1" };
 
 export const hitLink = (h: SearchHit) => (h.kind === "dish" && h.itemId ? `/eat/r/${h.restaurantId}?item=${encodeURIComponent(h.itemId)}` : `/eat/r/${h.restaurantId}`);
 
@@ -23,7 +28,7 @@ function hitLabel(h: SearchHit): string {
   return `${h.title}, ${what}${h.isOpen ? "" : ", closed"}`;
 }
 
-function HitRow({ h, onPick }: { h: SearchHit; onPick: () => void }) {
+function HitRow({ h, card, onPick }: { h: SearchHit; card?: RestaurantCard; onPick: () => void }) {
   return (
     <li>
       <Link
@@ -31,22 +36,35 @@ function HitRow({ h, onPick }: { h: SearchHit; onPick: () => void }) {
         onClick={onPick}
         aria-label={hitLabel(h)}
         data-kind={h.kind}
-        className="flex min-h-16 items-center gap-3 rounded-lg px-2 py-3 hover:bg-slate-50"
+        className="group flex min-h-16 items-center gap-3 rounded-xl px-2 py-3 hover:bg-white hover:shadow-e1"
       >
-        <span
-          className={cn(
-            "flex h-10 w-10 shrink-0 items-center justify-center rounded-full",
-            h.kind === "restaurant" ? "bg-accent-50 text-accent-800" : "bg-amber-50 text-amber-900",
-            !h.isOpen && "bg-slate-100 text-slate-700",
-          )}
-        >
-          {h.kind === "restaurant" ? <ChefHat className="h-5 w-5" aria-hidden="true" /> : <UtensilsCrossed className="h-5 w-5" aria-hidden="true" />}
-        </span>
+        {h.kind === "restaurant" && card ? (
+          <FoodArt imageKey={card.imageKey} rounded="rounded-xl" className={cn("h-14 w-14 shrink-0", !h.isOpen && "grayscale")} />
+        ) : (
+          <span
+            className={cn(
+              "flex h-14 w-14 shrink-0 items-center justify-center rounded-xl",
+              h.kind === "restaurant" ? "bg-accent-50 text-accent-800" : "bg-amber-50 text-amber-900",
+              !h.isOpen && "bg-slate-100 text-slate-700",
+            )}
+          >
+            {h.kind === "restaurant" ? <ChefHat className="h-6 w-6" aria-hidden="true" /> : <UtensilsCrossed className="h-6 w-6" aria-hidden="true" />}
+          </span>
+        )}
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-body font-semibold text-ink">{h.title}</span>
-          <span className="block truncate text-caption text-ink-muted">{h.kind === "dish" ? `Dish at ${h.restaurantName}` : "Restaurant"}</span>
+          <span className="block truncate text-body font-bold text-ink group-hover:text-accent-700">{h.title}</span>
+          <span className="block truncate text-caption text-ink-muted">
+            {h.kind === "dish" ? `Dish at ${h.restaurantName}` : card ? card.cuisines.join(", ") : "Restaurant"}
+          </span>
+          {h.kind === "restaurant" && card?.delivery && h.isOpen && (
+            <span className="mt-1 inline-flex items-center gap-1 text-caption font-semibold text-ink">
+              <Clock3 className="h-3.5 w-3.5 text-green-700" aria-hidden="true" />
+              {card.delivery.eta.minMinutes}-{card.delivery.eta.maxMinutes} min
+            </span>
+          )}
         </span>
         <span className="flex shrink-0 flex-col items-end gap-1">
+          {h.kind === "restaurant" && card && <RatingChip rating10={card.rating10} />}
           {h.price !== null && <span className="text-label font-semibold tabular-nums text-ink">{formatMinor(h.price)}</span>}
           {!h.isOpen && <Badge tone="neutral">Closed</Badge>}
         </span>
@@ -63,6 +81,7 @@ export function SearchScreen() {
   const recent = useRecentSearches();
   const input = useRef<HTMLInputElement>(null);
   const inputId = useId();
+  const covers = useCityRestaurants(address);
 
   // search as you type, once the typing pauses
   useEffect(() => {
@@ -102,11 +121,11 @@ export function SearchScreen() {
           if (text.trim()) run(text);
         }}
       >
-        <label htmlFor={inputId} className="text-label text-ink">
+        <label htmlFor={inputId} className="sr-only">
           Search dishes and kitchens
         </label>
-        <div className="mt-1.5 flex h-12 items-center gap-2 rounded-lg border border-line-strong bg-white px-3 transition-shadow focus-within:shadow-focus">
-          <Search className="h-5 w-5 shrink-0 text-ink-subtle" aria-hidden="true" />
+        <div className="flex h-[3.25rem] items-center gap-2 rounded-2xl bg-white pl-4 pr-2 shadow-e2 ring-1 ring-line transition-shadow focus-within:shadow-focus">
+          <Search className="h-5 w-5 shrink-0 text-accent-600" aria-hidden="true" />
           <input
             ref={input}
             id={inputId}
@@ -135,7 +154,7 @@ export function SearchScreen() {
             </IconButton>
           )}
         </div>
-        <p className="mt-1 text-caption text-ink-muted">
+        <p className="mt-2 px-1 text-caption text-ink-muted">
           In {address.cityName}. Results open the kitchen's menu.
         </p>
       </form>
@@ -145,7 +164,7 @@ export function SearchScreen() {
           {recent.length > 0 && (
             <section aria-labelledby="recent-h">
               <div className="flex items-center justify-between gap-3">
-                <h2 id="recent-h" className="text-heading text-ink">
+                <h2 id="recent-h" className="text-heading font-bold text-ink">
                   Recent searches
                 </h2>
                 <Button variant="ghost" size="sm" onClick={() => recentSearches.clear()}>
@@ -165,14 +184,16 @@ export function SearchScreen() {
             </section>
           )}
           <section aria-labelledby="ideas-h">
-            <h2 id="ideas-h" className="text-heading text-ink">
+            <h2 id="ideas-h" className="text-heading font-bold text-ink">
               Ideas to try
             </h2>
-            <div className="mt-2 flex flex-wrap gap-2">
+            <div className="mt-3 grid grid-cols-3 gap-3 sm:grid-cols-6">
               {SUGGESTIONS.map((s) => (
-                <Tag key={s} onClick={() => run(s)}>
-                  {s}
-                </Tag>
+                <button key={s} type="button" onClick={() => run(s)} className="group relative aspect-square overflow-hidden rounded-2xl text-left shadow-e1">
+                  <FoodArt imageKey={IDEA_PHOTO[s]!} rounded="rounded-none" className="absolute inset-0 h-full w-full transition-transform duration-slow ease-standard group-hover:scale-105" />
+                  <span className="absolute inset-x-0 bottom-0 h-2/3 bg-gradient-to-t from-black/75 to-transparent" aria-hidden="true" />
+                  <span className="absolute bottom-2 left-2.5 text-label font-bold text-white">{s}</span>
+                </button>
               ))}
             </div>
           </section>
@@ -181,7 +202,7 @@ export function SearchScreen() {
         <LoadingRegion label="Searching" className="mt-6 space-y-3">
           {Array.from({ length: 5 }, (_, i) => (
             <div key={i} className="flex items-center gap-3">
-              <Skeleton className="h-10 w-10 rounded-full" />
+              <Skeleton className="h-14 w-14 rounded-xl" />
               <div className="flex-1 space-y-2">
                 <Skeleton className="h-4 w-1/2" />
                 <Skeleton className="h-3 w-1/3" />
@@ -220,9 +241,9 @@ export function SearchScreen() {
               }
             />
           ) : (
-            <ul aria-label="Search results" aria-busy={stale || undefined} data-testid="search-results" className={cn("mt-2 divide-y divide-line", stale && "opacity-60")}>
+            <ul aria-label="Search results" aria-busy={stale || undefined} data-testid="search-results" className={cn("mt-2 space-y-1", stale && "opacity-60")}>
               {data.items.map((h) => (
-                <HitRow key={`${h.kind}:${h.itemId ?? h.restaurantId}`} h={h} onPick={remember} />
+                <HitRow key={`${h.kind}:${h.itemId ?? h.restaurantId}`} h={h} card={covers.get(h.restaurantId)} onPick={remember} />
               ))}
             </ul>
           )}
