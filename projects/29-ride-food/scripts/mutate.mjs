@@ -203,11 +203,18 @@ const MUTANTS = [
   ["GG2", SRV + "platform/guest-gate.ts", 'const addr = ip ?? "unknown";', 'const addr = ip ?? "127.0.0.1";', "a request without an address is treated as exempt"],
   ["GG3", SRV + "platform/guest-gate.ts", "      if (!all.allowed) {", "      if (false) {", "no total cap: any number of visitors"],
   ["GG4", SRV + "modules/identity/routes.ts", "      const body = objectBody(req.body);", "      if (admit) await admit(req.ip);\n      const body = objectBody(req.body);", "invalid sign-ups use up the visitor's allowance"],
-  // ---- guest retention (S6-10)
-  ["RT1", SRV + "worker.ts", "  guestMs: 24 * 3600_000,", "  guestMs: 0,", "guests are deleted the moment they expire, not a day later"],
-  ["RT2", SRV + "worker.ts", "      const n = await this.system.identity.pruneExpiredGuests(RETENTION.guestMs, 5000);", "      const n = 0;", "the hourly pass never deletes guests"],
-  ["RT3", SRV + "modules/identity/store.ts", "      if (n >= limit) break;\n", "", "one pass deletes more than its batch"],
-  ["RT4", SRV + "modules/identity/store.ts", "a.expiresAt >= before) continue;", "a.expiresAt >= before + 120_000) continue;", "guests still inside the grace day are deleted"],
+  // ---- guest retention (S6-10; named RT1-RT4 at first, which clashed with the realtime mutants)
+  ["GR1", SRV + "worker.ts", "  guestMs: 24 * 3600_000,", "  guestMs: 0,", "guests are deleted the moment they expire, not a day later"],
+  ["GR2", SRV + "worker.ts", "      const n = await this.system.identity.pruneExpiredGuests(RETENTION.guestMs, 5000);", "      const n = 0;", "the hourly pass never deletes guests"],
+  ["GR3", SRV + "modules/identity/store.ts", "      if (n >= limit) break;\n", "", "one pass deletes more than its batch"],
+  ["GR4", SRV + "modules/identity/store.ts", "a.expiresAt >= before) continue;", "a.expiresAt >= before + 120_000) continue;", "guests still inside the grace day are deleted"],
+  // ---- demo reset and sockets per address (S6-12)
+  ["MR1", SRV + "modules/food/service.ts", "if (!s || (s.price === item.price && s.isAvailable === item.isAvailable)) continue;", "if (!s || s.price === item.price) continue;", "an item a kitchen marked sold out stays sold out after the reset"],
+  ["MR2", SRV + "modules/food/service.ts", "      if (have.isOpen !== want.isOpen) {", "      if (false) {", "a restaurant a kitchen closed stays closed after the reset"],
+  ["MR3", SRV + "modules/food/service.ts", "if (!s || (s.price === item.price && s.isAvailable === item.isAvailable)) continue;", "if (!s) continue;", "the reset rewrites every item every hour: every kitchen tab gets a version conflict"],
+  ["WA1", SRV + "modules/realtime/server.ts", "(this.perAddress.get(address) ?? 0) >= this.opts.maxPerAddress", "(this.perAddress.get(address) ?? 0) > this.opts.maxPerAddress", "one socket more than the cap per address"],
+  ["WA2", SRV + "modules/realtime/server.ts", "      if (n <= 0) this.perAddress.delete(c.address);\n      else this.perAddress.set(c.address, n);\n", "", "a closed tab never frees its slot: an address is locked out for good"],
+  ["WA3", SRV + "modules/realtime/server.ts", "for (let i = 0; i < chain.length - 1; i++) if (!trust(chain[i]!, i)) return chain[i]!;", "if (chain.length > 1) return chain[1]!;", "the address is taken from X-Forwarded-For even when the peer is not a trusted proxy (a forged header gets new slots)"],
   ["OW1", OPSW + "lib/ops.ts", "if (res.status === 401 && token !== null && token === getToken()) setToken(null);", "if (false) setToken(null);", "a 401 no longer drops the ops token"],
   ["OW2", OPSW + "screens/SignInScreen.tsx", "await ops.whoami(token);", "", "sign-in stores a token without checking it"],
   ["OW3", OPSW + "screens/ActivityScreen.tsx", "{r.attentionSince !== null && (", "{r.attentionSince === null && (", "attention badge on the wrong orders"],
@@ -260,6 +267,15 @@ const selected = MUTANTS.filter(([id]) => !only || only.includes(id));
 
 const before = hashSrc();
 let problems = 0;
+// ids are how --only picks mutants and how PLAN cites them: each must be unique
+const seen = new Set();
+for (const [id] of MUTANTS) {
+  if (seen.has(id)) {
+    console.log(`${id}: id used twice`);
+    problems++;
+  }
+  seen.add(id);
+}
 for (const [id, file, find] of selected) {
   const n = count(readFileSync(join(root, file), "utf8"), find);
   if (n !== 1) {

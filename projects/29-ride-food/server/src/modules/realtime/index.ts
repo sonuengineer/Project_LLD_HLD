@@ -2,7 +2,7 @@
 import type { AccountView } from "@mirvo/core";
 import type { TopicAuthorizer } from "./server.js";
 
-export { RealtimeServer, DEFAULT_REALTIME, type LocationSink, type RealtimeOptions, type RealtimeStats, type TopicAuthorizer } from "./server.js";
+export { RealtimeServer, DEFAULT_REALTIME, clientAddress, type LocationSink, type RealtimeOptions, type RealtimeStats, type TopicAuthorizer } from "./server.js";
 
 /** The inbox a signed-in account reads: a kitchen shares its restaurant's inbox, everyone else has their own. */
 export function inboxRecipient(account: AccountView): string {

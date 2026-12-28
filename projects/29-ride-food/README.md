@@ -43,8 +43,8 @@ its mock provider, no real money. Runs on one free Oracle A1 server next to anot
 Checked live with `npm run test:live` (PLAN S6-6, S6-7): a food order delivered on a phone screen, a ride matched,
 driven and paid, a worker-kill drill recovered in Mirvo Ops, and the abuse limits (headers, ops token, body size, rate
 limits that a forged X-Forwarded-For cannot dodge, WebSocket hello timeout and message size). Guest caps per address
-and in total: S6-9. Expired guest accounts are deleted after a day: S6-10. Not built yet: the hourly menu reset and WebSockets per
-address of PLAN 7.3 (S6-8).
+and in total: S6-9. Expired guest accounts are deleted after a day: S6-10. Every hour the seeded menus go back to
+their seed prices, availability and opening, and one address holds at most 10 open WebSockets: S6-12.
 
 | Food: home | Food: delivered | Ride: driver matched | Ride: receipt | Ops: drill recovered |
 |---|---|---|---|---|
@@ -193,7 +193,8 @@ DATABASE_URL=... REDIS_URL=... PAYMENTS_URL=... PAYMENTS_ADMIN_TOKEN=... node se
   `POST /ops/dlq/:id/replay`).
 - Limits: `RATE_READ_BURST` / `RATE_READ_PER_SEC` / `RATE_WRITE_BURST` / `RATE_WRITE_PER_SEC`; `STREAM_POLL_MS` (250).
 - Guest caps (S6-9): `GUEST_PER_ADDRESS_PER_HOUR` (10), `GUEST_ACTIVE_CAP` (200 per 2 h), `GUEST_EXEMPT_CIDRS`
-  (default `127.0.0.0/8,::1/128`; uncounted addresses such as the simulator's network). `TRUST_PROXY` (default
+  (default `127.0.0.0/8,::1/128`; uncounted addresses such as the simulator's network, for the WebSocket cap too).
+  `WS_PER_ADDRESS` (10 open WebSockets per visitor address, S6-12). `TRUST_PROXY` (default
   `loopback`; behind a proxy on a Docker bridge `loopback, uniquelocal`, S6-1).
 - Stage 4 in this setup: give the api `CHAOS_URL=http://127.0.0.1:4299 CHAOS_TOKEN=<the proxy's token>` so the payment
   drills drive the proxy, run the worker under a supervisor that restarts it (the worker-kill drill makes it exit with

@@ -6,7 +6,9 @@ import { WebSocket } from "ws";
 import { ManualClock, WS_PATH, type ServerMessage } from "@mirvo/core";
 import { createApp } from "../src/app.js";
 import { memorySystem, type System } from "../src/compose.js";
-import { RealtimeServer, topicAuthorizer } from "../src/modules/realtime/index.js";
+import type { IncomingMessage } from "node:http";
+import { RealtimeServer, clientAddress, topicAuthorizer } from "../src/modules/realtime/index.js";
+import { addressMatcher } from "../src/platform/guest-gate.js";
 import { key } from "./helpers.js";
 
 const T0 = Date.UTC(2026, 11, 14, 12, 0, 0);
@@ -295,5 +297,86 @@ describe("realtime", () => {
     extra.send({ type: "hello", token });
     expect((await extra.closed).code).toBe(4429);
     expect(rt.stats().authenticated).toBe(6);
+  });
+});
+
+// S6-12: at most N open sockets per visitor address, counted at the upgrade; the address follows the same trust rule
+// as req.ip, exempt ranges (the simulator's network) are not counted.
+describe("realtime: sockets per visitor address", () => {
+  const reqOf = (peer: string, xff?: string) => ({ socket: { remoteAddress: peer }, headers: xff === undefined ? {} : { "x-forwarded-for": xff } }) as unknown as IncomingMessage;
+  const loopbackOnly = (a: string) => a === "127.0.0.1";
+
+  it("the address: the first untrusted hop from the right, like req.ip", () => {
+    expect(clientAddress(reqOf("127.0.0.1"), loopbackOnly)).toBe("127.0.0.1");
+    // behind the proxy: the visitor the proxy wrote
+    expect(clientAddress(reqOf("127.0.0.1", "198.51.100.4"), loopbackOnly)).toBe("198.51.100.4");
+    // a forged left part stays left of the hop the proxy appended
+    expect(clientAddress(reqOf("127.0.0.1", "10.9.9.9, 198.51.100.4"), loopbackOnly)).toBe("198.51.100.4");
+    // straight from the internet (peer not trusted): its header is ignored
+    expect(clientAddress(reqOf("203.0.113.9", "198.51.100.4"), loopbackOnly)).toBe("203.0.113.9");
+    // everything trusted: the leftmost
+    expect(clientAddress(reqOf("127.0.0.1", "10.0.0.2, 10.0.0.1"), () => true)).toBe("10.0.0.2");
+  });
+
+  it("past the cap an address is refused with 429 at the upgrade; other addresses, a freed slot and exempt ranges still connect", async () => {
+    const app = createApp({ ...sys, trustProxy: "loopback" });
+    const srv = app.listen(0, "127.0.0.1");
+    await new Promise<void>((r) => srv.once("listening", () => r()));
+    const trust = app.get("trust proxy fn") as (addr: string, hop: number) => boolean;
+    const exempt = addressMatcher(["192.168.0.0/16"]);
+    const capped = new RealtimeServer(
+      {
+        authenticate: sys.identity.authenticate,
+        authorize: async () => true,
+        bus: sys.bus,
+        locations: { ingestLocation: async () => ({ accepted: false, topic: null }), touch: () => undefined },
+        clock,
+        log: () => undefined,
+        addressOf: (req) => {
+          const ip = clientAddress(req, trust);
+          return exempt(ip) ? null : ip;
+        },
+      },
+      { maxPerAddress: 3, helloTimeoutMs: 10_000 },
+    );
+    capped.attach(srv);
+    const wsUrl = `ws://127.0.0.1:${(srv.address() as AddressInfo).port}${WS_PATH}`;
+    const open: WebSocket[] = [];
+    /** Resolves "open" or the refused status code. */
+    const dial = (xff: string) =>
+      new Promise<number | "open">((resolve) => {
+        const ws = new WebSocket(wsUrl, { headers: { "x-forwarded-for": xff } });
+        ws.once("open", () => {
+          open.push(ws);
+          resolve("open");
+        });
+        ws.once("unexpected-response", (_req, res) => {
+          resolve(res.statusCode ?? 0);
+          res.resume();
+        });
+        ws.once("error", () => resolve(0));
+      });
+    try {
+      // a burst of 6 at once from one visitor: exactly the cap gets in
+      const burst = await Promise.all(Array.from({ length: 6 }, () => dial("198.51.100.4")));
+      expect(burst.filter((r) => r === "open")).toHaveLength(3);
+      expect(burst.filter((r) => r === 429)).toHaveLength(3);
+      expect(await dial("198.51.100.5")).toBe("open");
+      // a closed tab frees its slot
+      const first = open[0]!;
+      const gone = new Promise((r) => first.once("close", r));
+      first.close();
+      await gone;
+      await sleep(20);
+      expect(await dial("198.51.100.4")).toBe("open");
+      expect(await dial("198.51.100.4")).toBe(429);
+      // the exempt range (the simulator's network) is not counted
+      const sim = await Promise.all(Array.from({ length: 5 }, () => dial("192.168.4.4")));
+      expect(sim.every((r) => r === "open")).toBe(true);
+    } finally {
+      for (const ws of open) ws.terminate();
+      await capped.close();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
   });
 });

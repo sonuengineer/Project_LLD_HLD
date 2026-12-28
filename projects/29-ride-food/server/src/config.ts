@@ -35,6 +35,8 @@ export interface Config {
   opsToken: string | null;
   rateLimits: RateLimitConfig;
   guestLimits: GuestLimitConfig;
+  /** Open WebSockets per visitor address (S6-12); GUEST_EXEMPT_CIDRS are not counted. */
+  wsPerAddress: number;
   /** Worker: stream poll interval. */
   pollMs: number;
   // ---- stage 4 ----
@@ -111,6 +113,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       activeCap: num(env, "GUEST_ACTIVE_CAP", DEFAULT_GUEST_LIMITS.activeCap, 1, 1_000_000),
       exempt: env.GUEST_EXEMPT_CIDRS ? env.GUEST_EXEMPT_CIDRS.split(",").map((c) => c.trim()).filter((c) => c.length > 0) : DEFAULT_GUEST_LIMITS.exempt,
     },
+    wsPerAddress: num(env, "WS_PER_ADDRESS", 10, 1, 10_000),
     pollMs: num(env, "STREAM_POLL_MS", 250, 20, 60_000),
     chaosUrl: opt(env.CHAOS_URL),
     chaosToken: secret(env.CHAOS_TOKEN, "CHAOS_TOKEN"),

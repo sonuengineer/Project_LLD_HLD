@@ -1,4 +1,4 @@
-// Live: the abuse limits of PLAN 7.3 that are built, checked from outside through Caddy. Requests here are refused
+// Live: the abuse limits of PLAN 7.3, checked from outside through Caddy. Requests here are refused
 // ones (bad role, too big, no token), so they create no data; the write bucket refills in about 10 s.
 import { expect, test } from "@playwright/test";
 import WebSocket from "ws";
@@ -75,4 +75,37 @@ test("WebSocket: a socket that never says hello is closed after 5 s, a message o
   const big = await socket(baseURL!);
   big.ws.send("x".repeat(5_000));
   expect(await big.closed).toBe(1009); // message too big
+});
+
+test("WebSocket: at most 10 open sockets per visitor address; a forged X-Forwarded-For gets no new slot", async ({ baseURL }) => {
+  const url = baseURL!.replace(/^http/, "ws") + "/api/v1/ws";
+  /** "open" or the refused status; open sockets are closed by the server's hello timeout (5 s) anyway. */
+  const dial = (headers: Record<string, string> = {}) =>
+    new Promise<{ ws: WebSocket; result: number | "open" }>((res) => {
+      const ws = new WebSocket(url, { origin: baseURL!, headers });
+      ws.once("open", () => res({ ws, result: "open" }));
+      ws.once("unexpected-response", (_req, r) => {
+        r.resume();
+        res({ ws, result: r.statusCode ?? 0 });
+      });
+      ws.once("error", () => res({ ws, result: 0 }));
+    });
+  const opened = [];
+  try {
+    for (let i = 0; i < 10; i++) opened.push(await dial());
+    expect(opened.map((o) => o.result)).toEqual(Array(10).fill("open"));
+    expect((await dial()).result).toBe(429);
+    expect((await dial({ "X-Forwarded-For": "198.51.100.77" })).result).toBe(429);
+    // a closed tab frees its slot
+    const first = opened.shift()!.ws;
+    const gone = new Promise((r) => first.once("close", r));
+    first.close();
+    await gone;
+    await new Promise((r) => setTimeout(r, 300));
+    const again = await dial();
+    opened.push(again);
+    expect(again.result).toBe("open");
+  } finally {
+    for (const o of opened) o.ws.terminate();
+  }
 });

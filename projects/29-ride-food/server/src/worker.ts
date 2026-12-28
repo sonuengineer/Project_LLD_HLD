@@ -6,7 +6,9 @@
 //   consumers  one consumer group per concern, each reading the streams of every city it cares about:
 //                food-saga / ride-saga   run the payment saga of the order / trip the event is about
 //                notify / menu-cache / menu-search   (registered by their modules)
-//   sweeps     the workflows' tick (sagas whose backoff ran out, kitchen timeouts, a lost event), retention.
+//   sweeps     the workflows' tick (sagas whose backoff ran out, kitchen timeouts, a lost event), retention, and
+//              the hourly demo reset of the seeded menus (S6-12).
+import { buildSeedCatalogue, type SeedCatalogue } from "./modules/food/index.js";
 import { listCities } from "./modules/geo/index.js";
 import type { System } from "./compose.js";
 import { StreamConsumer, type EventHandler } from "./platform/consumer.js";
@@ -62,6 +64,8 @@ export interface WorkerOptions {
   sweepMs: number;
   /** Retention pass interval. */
   pruneMs?: number;
+  /** Demo reset interval (seeded menus back to the seed). */
+  resetMs?: number;
 }
 
 export class WorkerRole {
@@ -70,6 +74,7 @@ export class WorkerRole {
   private stopListen: (() => Promise<void>) | null = null;
   private pumping: Promise<void> | null = null;
   private pumpAgain = false;
+  private seed: SeedCatalogue | null = null;
 
   constructor(
     private readonly system: System,
@@ -139,6 +144,13 @@ export class WorkerRole {
     if (guests > 0) this.system.log({ level: "info", msg: "retention: expired guests deleted", count: guests });
   }
 
+  /** Seeded restaurants back to the seed: open / closed, prices, availability (what a kitchen guest can change). */
+  async resetDemo(): Promise<void> {
+    this.seed ??= buildSeedCatalogue();
+    const r = await this.system.food.restoreSeed(this.seed);
+    if (r.restaurants + r.items + r.skipped > 0) this.system.log({ level: "info", msg: "demo reset: seed menus restored", ...r });
+  }
+
   async start(): Promise<void> {
     await this.init();
     const log = (what: string) => (e: unknown) => this.system.log({ level: "error", msg: `${what} failed`, error: (e as Error).message });
@@ -149,6 +161,7 @@ export class WorkerRole {
     every(this.opts.pollMs, () => this.pump(), "relay");
     every(this.opts.sweepMs, () => this.sweep(), "sweep");
     every(this.opts.pruneMs ?? 3600_000, () => this.prune(), "retention");
+    every(this.opts.resetMs ?? 3600_000, () => this.resetDemo(), "demo reset");
     wake();
   }
 

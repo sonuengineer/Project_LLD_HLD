@@ -6,7 +6,8 @@
 // worker role after the worker-kill drill, and (SIMULATOR=1) the traffic simulator against this process's own port.
 import { boot } from "./boot.js";
 import { createApp } from "./app.js";
-import { RealtimeServer, topicAuthorizer } from "./modules/realtime/index.js";
+import { RealtimeServer, clientAddress, topicAuthorizer } from "./modules/realtime/index.js";
+import { addressMatcher } from "./platform/guest-gate.js";
 import { startHeartbeat } from "./platform/metrics.js";
 import { Simulator } from "./simulator/simulator.js";
 import { WorkerRole } from "./worker.js";
@@ -28,17 +29,28 @@ const server = app.listen(config.port, config.host, () => {
   });
 });
 
-const realtime = new RealtimeServer({
-  authenticate: system.identity.authenticate,
-  authorize: topicAuthorizer({
-    canFollowTrip: (a, id) => system.rides.canFollow(a, id),
-    canFollowOrder: (a, id) => system.food.canFollow(a, id),
-  }),
-  bus: system.bus,
-  locations: { ingestLocation: (id, p) => system.dispatch.ingestLocation(id, p), touch: (id, now) => system.fleet.touch(id, now) },
-  clock: system.clock,
-  log: system.log,
-});
+// the WebSocket counts the same visitor address as req.ip (Express's compiled trust rule) and exempts the same
+// ranges as the guest caps (the simulator's network)
+const trust = app.get("trust proxy fn") as (addr: string, hop: number) => boolean;
+const wsExempt = addressMatcher(config.guestLimits.exempt);
+const realtime = new RealtimeServer(
+  {
+    authenticate: system.identity.authenticate,
+    authorize: topicAuthorizer({
+      canFollowTrip: (a, id) => system.rides.canFollow(a, id),
+      canFollowOrder: (a, id) => system.food.canFollow(a, id),
+    }),
+    bus: system.bus,
+    locations: { ingestLocation: (id, p) => system.dispatch.ingestLocation(id, p), touch: (id, now) => system.fleet.touch(id, now) },
+    clock: system.clock,
+    log: system.log,
+    addressOf: (req) => {
+      const ip = clientAddress(req, trust);
+      return wsExempt(ip) ? null : ip;
+    },
+  },
+  { maxPerAddress: config.wsPerAddress },
+);
 realtime.attach(server);
 
 const every = (ms: number, fn: () => Promise<unknown> | void) =>

@@ -42,6 +42,7 @@ import type { PricingService } from "../pricing/index.js";
 import type { AlertSink } from "../../platform/alerts.js";
 import { topics } from "../../platform/bus.js";
 import { ApiError, badRequest, conflict, notFound } from "../../platform/errors.js";
+import type { SeedCatalogue } from "./seed-data.js";
 import { COURIER_STATES, type FoodStore, type OrderPatch } from "./store.js";
 
 const COURIER_ACTIVE: readonly Order["state"][] = ["ACCEPTED", "PREPARING", "READY", "PICKED_UP"];
@@ -280,6 +281,41 @@ export class FoodService implements JobOwner {
     if (!updated) throw notFound("Restaurant");
     await this.menuChanged(r.id, r.cityId);
     return updated;
+  }
+
+  // ---- demo reset (S6-12) -------------------------------------------------------------------------------------
+
+  /**
+   * Puts the seeded restaurants back as the seed has them: open / closed, and every item's price and availability.
+   * Only what drifted is written, through the same store calls as a kitchen's edit, so the version moves on (a
+   * kitchen tab with the old version gets VERSION_CONFLICT and reloads) and the menu events reach the cache and the
+   * search index. An item a kitchen is editing at that moment (version moved under us) is left for the next pass.
+   */
+  async restoreSeed(seed: SeedCatalogue): Promise<{ restaurants: number; items: number; skipped: number }> {
+    const out = { restaurants: 0, items: 0, skipped: 0 };
+    const seedMenus = new Map(seed.menus.map((m) => [m.restaurantId, m]));
+    for (const want of seed.restaurants) {
+      const have = await this.store.getRestaurant(want.id);
+      if (!have) continue;
+      let changed = false;
+      if (have.isOpen !== want.isOpen) {
+        await this.store.setRestaurantOpen(want.id, want.isOpen);
+        out.restaurants++;
+        changed = true;
+      }
+      const seedItems = new Map((seedMenus.get(want.id)?.items ?? []).map((i) => [i.id, i]));
+      for (const item of (await this.store.getMenu(want.id))?.items ?? []) {
+        const s = seedItems.get(item.id);
+        if (!s || (s.price === item.price && s.isAvailable === item.isAvailable)) continue;
+        const res = await this.store.updateItem(want.id, item.id, item.version, { price: s.price, isAvailable: s.isAvailable });
+        if (res.ok) {
+          out.items++;
+          changed = true;
+        } else out.skipped++;
+      }
+      if (changed) await this.menuChanged(want.id, want.cityId);
+    }
+    return out;
   }
 
   // ---- realtime access ---------------------------------------------------------------------------------------

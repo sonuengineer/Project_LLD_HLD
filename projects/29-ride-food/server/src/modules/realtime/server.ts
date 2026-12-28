@@ -11,7 +11,8 @@
 // message costs freshness, not correctness (a reconnect re-subscribes and re-fetches). Positions are the exception:
 // they are high-rate, so each connection keeps only the LATEST position per topic and worker and flushes on a short
 // interval, skipping a flush while the socket's send buffer is full (a slow phone gets fewer, fresher points instead
-// of an ever-growing queue). Messages are capped at 4 KB, connections per process and per account are capped.
+// of an ever-growing queue). Messages are capped at 4 KB; connections per process, per account and per visitor
+// address are capped (the address cap is checked at the upgrade, before any handshake work: HTTP 429).
 // Auth is by message, not cookie, so a cross-site page cannot ride on the user's session (no CSWSH).
 import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
@@ -43,6 +44,8 @@ export interface RealtimeOptions {
   dropBufferedBytes: number;
   /** Minimum gap between two accepted location pings from one connection. */
   minLocGapMs: number;
+  /** Open sockets per visitor address (S6-12); exempt addresses (addressOf answers null) are not counted. */
+  maxPerAddress: number;
   /** Stage 3: per-connection message budget (token bucket): burst and refill per second. Past it: RATE_LIMITED, then closed. */
   msgBurst: number;
   msgPerSec: number;
@@ -54,6 +57,7 @@ export const DEFAULT_REALTIME: RealtimeOptions = {
   heartbeatMs: 30_000,
   maxConnections: 2_000,
   maxPerAccount: 6,
+  maxPerAddress: 10,
   maxTopics: 24,
   maxBufferedBytes: 64 * 1024,
   dropBufferedBytes: 1024 * 1024,
@@ -65,8 +69,27 @@ export const DEFAULT_REALTIME: RealtimeOptions = {
 const TOPIC_RE = /^((trip|order|kitchen|worker|menu):[A-Za-z0-9_-]{1,64}|inbox:(restaurant:)?[A-Za-z0-9_-]{1,64})$/;
 const WORKER_ROLES = new Set(["driver", "courier"]);
 
+/**
+ * The visitor's address of an upgrade request, with the same rule Express uses for req.ip: walk from the socket's
+ * peer leftwards through X-Forwarded-For while the hop is trusted; the first untrusted hop is the visitor (all
+ * trusted: the leftmost). `trust` is the app's compiled "trust proxy fn", so HTTP and WebSocket agree on who it is.
+ */
+export function clientAddress(req: IncomingMessage, trust: (addr: string, hop: number) => boolean): string {
+  const xff = req.headers["x-forwarded-for"];
+  const hops = (Array.isArray(xff) ? xff.join(",") : (xff ?? ""))
+    .split(",")
+    .map((h) => h.trim())
+    .filter((h) => h.length > 0)
+    .reverse();
+  const chain = [req.socket.remoteAddress ?? "", ...hops];
+  for (let i = 0; i < chain.length - 1; i++) if (!trust(chain[i]!, i)) return chain[i]!;
+  return chain[chain.length - 1]!;
+}
+
 interface Conn {
   ws: WebSocket;
+  /** Counted visitor address; null = exempt or no address rule. */
+  address: string | null;
   account: AccountView | null;
   topics: Set<string>;
   /** Latest position per `${topic}|${workerId}` waiting for the next flush. */
@@ -93,6 +116,7 @@ export class RealtimeServer {
   private readonly conns = new Set<Conn>();
   private readonly byTopic = new Map<string, Set<Conn>>();
   private readonly perAccount = new Map<string, number>();
+  private readonly perAddress = new Map<string, number>();
   private readonly unlisten: () => void;
   private readonly flushTimer: NodeJS.Timeout;
   private readonly heartbeatTimer: NodeJS.Timeout;
@@ -108,6 +132,8 @@ export class RealtimeServer {
       locations: LocationSink;
       clock: Clock;
       log: Logger;
+      /** The visitor address to count for an upgrade; null = not counted (exempt). Absent = no per-address cap. */
+      addressOf?: (req: IncomingMessage) => string | null;
     },
     opts: Partial<RealtimeOptions> = {},
   ) {
@@ -132,7 +158,13 @@ export class RealtimeServer {
         socket.end("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nConnection: close\r\n\r\n");
         return;
       }
-      this.wss.handleUpgrade(req, socket, head, (ws) => this.open(ws));
+      const address = this.deps.addressOf ? this.deps.addressOf(req) : null;
+      if (address !== null && (this.perAddress.get(address) ?? 0) >= this.opts.maxPerAddress) {
+        // the SDK sees a failed connect and backs off (0.5 s doubling to 15 s); a closed tab frees a slot
+        socket.end("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      this.wss.handleUpgrade(req, socket, head, (ws) => this.open(ws, address));
     });
   }
 
@@ -152,9 +184,10 @@ export class RealtimeServer {
 
   // ---- connection life cycle -----------------------------------------------------------------------------------
 
-  private open(ws: WebSocket): void {
-    const c: Conn = { ws, account: null, topics: new Set(), pending: new Map(), alive: true, lastLoc: 0, helloTimer: null, chain: Promise.resolve(), budget: new MessageBudget(this.opts.msgBurst, this.opts.msgPerSec, () => this.deps.clock.now()), overBudget: 0 };
+  private open(ws: WebSocket, address: string | null): void {
+    const c: Conn = { ws, address, account: null, topics: new Set(), pending: new Map(), alive: true, lastLoc: 0, helloTimer: null, chain: Promise.resolve(), budget: new MessageBudget(this.opts.msgBurst, this.opts.msgPerSec, () => this.deps.clock.now()), overBudget: 0 };
     this.conns.add(c);
+    if (address !== null) this.perAddress.set(address, (this.perAddress.get(address) ?? 0) + 1);
     c.helloTimer = setTimeout(() => ws.close(4408, "hello timeout"), this.opts.helloTimeoutMs);
     ws.on("pong", () => {
       c.alive = true;
@@ -183,6 +216,11 @@ export class RealtimeServer {
     if (!this.conns.delete(c)) return;
     if (c.helloTimer) clearTimeout(c.helloTimer);
     for (const t of c.topics) this.removeSub(c, t);
+    if (c.address !== null) {
+      const n = (this.perAddress.get(c.address) ?? 1) - 1;
+      if (n <= 0) this.perAddress.delete(c.address);
+      else this.perAddress.set(c.address, n);
+    }
     if (c.account) {
       const n = (this.perAccount.get(c.account.id) ?? 1) - 1;
       if (n <= 0) this.perAccount.delete(c.account.id);
