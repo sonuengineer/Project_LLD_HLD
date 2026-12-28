@@ -96,7 +96,7 @@ MIRVO_LIVE_SHOTS="$(pwd)/docs/screenshots" npm run test:live
 Result: food order delivered on a 390 px screen (about 2 minutes), ride matched by a simulated driver, driven, paid and
 rated, worker-kill drill "Recovered" (the worker container's RestartCount went to 1; api and NeoCBS untouched), all
 abuse-limit checks green (PLAN S6-7). From the internet, ports 4290, 4299, 5432, 6379 and 8000 are closed.
-Not built yet (PLAN S6-8): guest caps per address and in total, the guest cleanup job, WebSockets per address.
+Not built at the first deploy (PLAN S6-8): guest caps per address and in total, the guest cleanup job, WebSockets per address, the hourly menu reset -- all built since (9.7-9.9).
 
 ## 9.7 Redeploy with the guest caps (2026-12-25, commit fc1e651)
 
@@ -128,7 +128,21 @@ containers recreated and healthy, Caddy validated and reloaded, NeoCBS uptimes u
 - The backlog (about 370k) clears at 100k per hour, so in about 4 more passes; after that each pass deletes only
   the guests that expired a day earlier.
 
-## 9.9 Remove it again
+## 9.9 Redeploy with the demo reset and sockets per address (2026-12-28, commit 0f5a3a2)
+
+`deploy-a1.sh` without `--seed`, no migration: containers recreated and healthy, Caddy validated and reloaded, NeoCBS
+uptimes unchanged. With this, PLAN 7.3's abuse limits are all built (S6-8 done).
+
+- Live suite 9/9, with the new test: from one address 10 WebSockets open through Caddy, the 11th and one with a
+  forged X-Forwarded-For get 429, a closed one frees its slot. The simulator's sockets (private network, exempt)
+  connected without a refusal.
+- Reset checked live: as a kitchen guest, `kv-03-i01` changed from 29900 to 30000 paise (version 3). The worker's
+  first pass at 13:14 UTC logged `demo reset: seed menus restored` items 1; the item was back at 29900 (version 4),
+  and the public menu through the api's cache showed 29900 too (the worker's menu event reached the cache).
+- Retention, same pass: another 100,000 expired guests deleted; accounts 338,804 at 12:10 UTC (from 738,573 in the
+  morning). Postgres 247 MiB right after the deploy, 192 MiB an hour later (limit 320 MiB).
+
+## 9.10 Remove it again
 
 ```bash
 cd /srv/apps/mirvo/projects/29-ride-food/deploy && docker compose -f a1.compose.yml --env-file a1.env down -v
