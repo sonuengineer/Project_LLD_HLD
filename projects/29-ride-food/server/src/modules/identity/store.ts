@@ -16,6 +16,8 @@ export interface IdentityStore {
   createAccountWithSession(account: AccountRow, tokenHash: string, sessionExpiresAt: number): Promise<void>;
   /** The account of a session that has not expired at `now`, else null. */
   findSession(tokenHash: string, now: number): Promise<AccountView | null>;
+  /** Deletes up to `limit` guest accounts that expired before `before` (their sessions go with them). Returns the count. */
+  pruneExpiredGuests(before: number, limit: number): Promise<number>;
 }
 
 const view = (a: AccountRow): AccountView => ({
@@ -40,6 +42,18 @@ export class MemoryIdentityStore implements IdentityStore {
     if (!s || now >= s.expiresAt) return null;
     const a = this.accounts.get(s.accountId);
     return a ? view(a) : null;
+  }
+
+  async pruneExpiredGuests(before: number, limit: number) {
+    let n = 0;
+    for (const [id, a] of this.accounts) {
+      if (n >= limit) break;
+      if (!a.isGuest || a.expiresAt === null || a.expiresAt >= before) continue;
+      this.accounts.delete(id);
+      for (const [hash, s] of this.sessions) if (s.accountId === id) this.sessions.delete(hash);
+      n++;
+    }
+    return n;
   }
 }
 
@@ -80,5 +94,15 @@ export class PgIdentityStore implements IdentityStore {
     const row = r.rows[0];
     if (!row) return null;
     return { id: row.id, role: row.role, displayName: row.display_name, restaurantId: row.restaurant_id, expiresAt: row.expires_at?.getTime() ?? null };
+  }
+
+  async pruneExpiredGuests(before: number, limit: number) {
+    // a bounded batch (index accounts_guest_expires, migration 011); sessions follow by ON DELETE CASCADE
+    const r = await this.pool.query(
+      `DELETE FROM identity.accounts WHERE id IN (
+         SELECT id FROM identity.accounts WHERE is_guest AND expires_at < $1 ORDER BY expires_at LIMIT $2)`,
+      [new Date(before), limit],
+    );
+    return r.rowCount ?? 0;
   }
 }

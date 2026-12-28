@@ -24,6 +24,8 @@ export const RETENTION = {
   outboxMs: 7 * 24 * 3600_000,
   /** Inbox records: longer than any redelivery or replay can arrive. */
   inboxMs: 14 * 24 * 3600_000,
+  /** Guest accounts and their sessions, counted from the moment they expired (PLAN 7.3, S6-10). */
+  guestMs: 24 * 3600_000,
 } as const;
 
 function roundOf(payload: Record<string, unknown>): number {
@@ -126,6 +128,8 @@ export class WorkerRole {
     const now = this.system.clock.now();
     await this.system.outbox.prune(now - RETENTION.outboxMs, 5000);
     await this.system.inbox.prune(now - RETENTION.inboxMs, 5000);
+    const guests = await this.system.identity.pruneExpiredGuests(RETENTION.guestMs, 5000);
+    if (guests > 0) this.system.log({ level: "info", msg: "retention: expired guests deleted", count: guests });
   }
 
   async start(): Promise<void> {

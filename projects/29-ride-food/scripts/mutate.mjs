@@ -202,6 +202,11 @@ const MUTANTS = [
   ["GG2", SRV + "platform/guest-gate.ts", 'const addr = ip ?? "unknown";', 'const addr = ip ?? "127.0.0.1";', "a request without an address is treated as exempt"],
   ["GG3", SRV + "platform/guest-gate.ts", "      if (!all.allowed) {", "      if (false) {", "no total cap: any number of visitors"],
   ["GG4", SRV + "modules/identity/routes.ts", "      const body = objectBody(req.body);", "      if (admit) await admit(req.ip);\n      const body = objectBody(req.body);", "invalid sign-ups use up the visitor's allowance"],
+  // ---- guest retention (S6-10)
+  ["RT1", SRV + "worker.ts", "  guestMs: 24 * 3600_000,", "  guestMs: 0,", "guests are deleted the moment they expire, not a day later"],
+  ["RT2", SRV + "worker.ts", "    const guests = await this.system.identity.pruneExpiredGuests(RETENTION.guestMs, 5000);", "    const guests = 0;", "the hourly pass never deletes guests"],
+  ["RT3", SRV + "modules/identity/store.ts", "      if (n >= limit) break;\n", "", "one pass deletes more than its batch"],
+  ["RT4", SRV + "modules/identity/store.ts", "a.expiresAt >= before) continue;", "a.expiresAt >= before + 120_000) continue;", "guests still inside the grace day are deleted"],
   ["OW1", OPSW + "lib/ops.ts", "if (res.status === 401 && token !== null && token === getToken()) setToken(null);", "if (false) setToken(null);", "a 401 no longer drops the ops token"],
   ["OW2", OPSW + "screens/SignInScreen.tsx", "await ops.whoami(token);", "", "sign-in stores a token without checking it"],
   ["OW3", OPSW + "screens/ActivityScreen.tsx", "{r.attentionSince !== null && (", "{r.attentionSince === null && (", "attention badge on the wrong orders"],

@@ -43,7 +43,8 @@ its mock provider, no real money. Runs on one free Oracle A1 server next to anot
 Checked live with `npm run test:live` (PLAN S6-6, S6-7): a food order delivered on a phone screen, a ride matched,
 driven and paid, a worker-kill drill recovered in Mirvo Ops, and the abuse limits (headers, ops token, body size, rate
 limits that a forged X-Forwarded-For cannot dodge, WebSocket hello timeout and message size). Guest caps per address
-and in total: S6-9. Not built yet: the guest cleanup job and WebSockets per address of PLAN 7.3 (S6-8).
+and in total: S6-9. Expired guest accounts are deleted after a day: S6-10. Not built yet: the hourly menu reset and WebSockets per
+address of PLAN 7.3 (S6-8).
 
 | Food: home | Food: delivered | Ride: driver matched | Ride: receipt | Ops: drill recovered |
 |---|---|---|---|---|

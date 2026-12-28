@@ -37,5 +37,8 @@ export class IdentityService {
     };
   }
 
+  /** Retention: guest accounts expired more than `keepMs` ago are deleted, at most `limit` per call. */
+  pruneExpiredGuests = async (keepMs: number, limit: number): Promise<number> => this.store.pruneExpiredGuests(this.clock.now() - keepMs, limit);
+
   authenticate = async (token: string): Promise<AccountView | null> => this.store.findSession(hashToken(token), this.clock.now());
 }
