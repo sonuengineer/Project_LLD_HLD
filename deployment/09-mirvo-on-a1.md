@@ -111,7 +111,24 @@ NeoCBS 4 containers healthy, uptimes unchanged; 9.2 GB available afterwards.
   around the clock hour: PLAN S6-9), so `npm run test:live` from the same address can fail during that time.
 - Seen: every simulator restart adds about 900 guest rows; the guest cleanup job (PLAN S6-8) is still open.
 
-## 9.8 Remove it again
+## 9.8 Redeploy with guest retention and the simulator fix (2026-12-28, commit 854c11c)
+
+Found before the deploy (read-only query): 737,809 guest accounts, 457,008 expired over a day ago. Since 2026-12-25
+the simulator had signed up 259,199 guests a day (3 a second, its rate limit): a renewed actor's api client still
+read the first session's token, so every call answered 401 and it signed up again (PLAN S6-11).
+
+`deploy-a1.sh` without `--seed`: migration `011_guest_retention.sql` applied (partial index `accounts_guest_expires`),
+containers recreated and healthy, Caddy validated and reloaded, NeoCBS uptimes unchanged, 9.1 GB available.
+
+- New accounts per 10 minutes: 1,800 before, 2 after (both from the live suite).
+- Live suite 8/8 (ops test run on its own with `MIRVO_LIVE_OPS_TOKEN` read from `a1.env` over ssh, not printed).
+- The ops drill restarts the worker, which restarts its hourly timer: the first retention pass ran at 08:18 UTC,
+  not an hour after the deploy. It logged `retention: expired guests deleted` count 100000 in about 10 s; accounts
+  738,573 -> 638,573; Postgres 175 MiB of 320 MiB.
+- The backlog (about 370k) clears at 100k per hour, so in about 4 more passes; after that each pass deletes only
+  the guests that expired a day earlier.
+
+## 9.9 Remove it again
 
 ```bash
 cd /srv/apps/mirvo/projects/29-ride-food/deploy && docker compose -f a1.compose.yml --env-file a1.env down -v
