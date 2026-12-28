@@ -472,8 +472,8 @@ describe("simulator control and planner", () => {
 });
 
 /** A real api (HTTP + WebSocket, worker, dispatcher on timers) with a simulator pointed at it. */
-async function simulated(config: Partial<SimConfig>) {
-  const sys: System = memorySystem({ log: () => undefined, seed: 3, payments: new ChaosPayments(new FakePayments()) });
+async function simulated(config: Partial<SimConfig>, clock: { now(): number } = { now: () => Date.now() }) {
+  const sys: System = memorySystem({ clock, log: () => undefined, seed: 3, payments: new ChaosPayments(new FakePayments()) });
   const control = new MemorySimControl({ paused: false, rate: 4 });
   const s3 = stage3(sys, { opsToken: OPS, rateLimits: null, sim: control });
   const worker = new WorkerRole(sys, s3.consumers, { consumerName: "sim-t", pollMs: 200, sweepMs: 500 });
@@ -490,7 +490,13 @@ async function simulated(config: Partial<SimConfig>) {
   rt.attach(server);
   await worker.start();
   const dispatch = setInterval(() => void sys.dispatcher.tick().catch(() => undefined), 300);
-  const sim = new Simulator({ apiUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, control, log: () => undefined, config });
+  // counts the simulator's guest sign-ups (POST /guests)
+  const signUps = { n: 0 };
+  const counting: typeof fetch = (input, init) => {
+    if (init?.method === "POST" && String(input).endsWith("/api/v1/guests")) signUps.n++;
+    return fetch(input, init);
+  };
+  const sim = new Simulator({ apiUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, control, log: () => undefined, config, fetch: counting });
   const close = async () => {
     await sim.stop();
     clearInterval(dispatch);
@@ -498,7 +504,7 @@ async function simulated(config: Partial<SimConfig>) {
     await rt.close();
     await new Promise<void>((r) => server.close(() => r()));
   };
-  return { sim, control, close };
+  return { sim, control, close, signUps };
 }
 
 describe("simulator against a real api", () => {
@@ -527,6 +533,32 @@ describe("simulator against a real api", () => {
       await new Promise((r) => setTimeout(r, 1500));
       expect(sim.status().totals.ridesRequested).toBe(before.ridesRequested);
       expect(sim.status().totals.ordersPlaced).toBe(before.ordersPlaced);
+    } finally {
+      await close();
+    }
+  }, 40_000);
+
+  it("when the guest sessions end (2 h), every actor signs up again ONCE and carries on with the new session", async () => {
+    // seen on the A1: after the first expiry the actors kept calling with the old token, got 401, signed up again,
+    // and looped -- a new guest every 1/3 s for days, capped only by the rate limit
+    let offset = 0;
+    const { sim, close, signUps } = await simulated(
+      { cities: ["harbourline"], driversPerCity: 2, couriersPerCity: 1, kitchensPerCity: 1, ridersPerCity: 1, eatersPerCity: 1, tickMs: 200, ridesPerMin: 60, ordersPerMin: 60 },
+      { now: () => Date.now() + offset },
+    );
+    const population = 2 + 1 + 1 + 1 + 1;
+    try {
+      await sim.start();
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline && (signUps.n < population || (sim.status().cities[0]?.driversOnline ?? 0) < 2)) await new Promise((r) => setTimeout(r, 200));
+      expect(signUps.n).toBe(population);
+      offset = 2 * 60 * 60 * 1000 + 60_000; // every session has expired
+      await new Promise((r) => setTimeout(r, 6_000));
+      const afterExpiry = signUps.n - population;
+      expect(afterExpiry).toBeGreaterThanOrEqual(1); // the busy actors noticed and signed up again
+      expect(afterExpiry).toBeLessThanOrEqual(population); // at most once each, no loop
+      await new Promise((r) => setTimeout(r, 3_000));
+      expect(signUps.n - population).toBe(afterExpiry); // and it stays that way
     } finally {
       await close();
     }

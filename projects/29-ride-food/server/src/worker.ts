@@ -128,7 +128,14 @@ export class WorkerRole {
     const now = this.system.clock.now();
     await this.system.outbox.prune(now - RETENTION.outboxMs, 5000);
     await this.system.inbox.prune(now - RETENTION.inboxMs, 5000);
-    const guests = await this.system.identity.pruneExpiredGuests(RETENTION.guestMs, 5000);
+    // batches of 5,000 until a short one, at most 20 per pass: a backlog (a day of a looping simulator was 259k
+    // accounts) clears in hours without holding the small Postgres busy for long in one go
+    let guests = 0;
+    for (let i = 0; i < 20; i++) {
+      const n = await this.system.identity.pruneExpiredGuests(RETENTION.guestMs, 5000);
+      guests += n;
+      if (n < 5000) break;
+    }
     if (guests > 0) this.system.log({ level: "info", msg: "retention: expired guests deleted", count: guests });
   }
 

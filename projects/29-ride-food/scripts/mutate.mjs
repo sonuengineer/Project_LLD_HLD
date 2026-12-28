@@ -129,6 +129,7 @@ const MUTANTS = [
   ["RT2", SRV + "modules/realtime/index.ts", 'return account.role === "restaurant" && account.restaurantId === id;', 'return account.role === "restaurant";', "a kitchen can follow another kitchen's board"],
   ["RT3", SRV + "modules/realtime/server.ts", 'if (!WORKER_ROLES.has(c.account!.role)) return this.fail(c, "FORBIDDEN"', 'if (false) return this.fail(c, "FORBIDDEN"', "a rider can push fake locations"],
   ["RT4", "packages/sdk/src/realtime.ts", '        deliver(m.topic, { type: "resync", topic: m.topic });\n', "", "no resync once a topic is subscribed (a change before the subscription or while offline is missed)"],
+  ["SM3", SRV + "simulator/simulator.ts", "    a.api = this.client(() => a.token);\n", "", "after a session ends the actor keeps calling with the old token: a new guest every few hundred ms, forever"],
   // ---- food (stage 2)
   ["F8", SRV + "modules/food/service.ts", "if (o && o.courierId === courier.id && (o.state === \"ACCEPTED\" || o.state === \"PREPARING\")) {", "if (false) {", "picking up food that is not ready gives no clear answer"],
   ["F9", SRV + "modules/food/service.ts", "    if (o.courierId === null) await this.dispatch.releaseJob(o.id);\n", "", "marking food ready does not release the courier search"],
@@ -204,7 +205,7 @@ const MUTANTS = [
   ["GG4", SRV + "modules/identity/routes.ts", "      const body = objectBody(req.body);", "      if (admit) await admit(req.ip);\n      const body = objectBody(req.body);", "invalid sign-ups use up the visitor's allowance"],
   // ---- guest retention (S6-10)
   ["RT1", SRV + "worker.ts", "  guestMs: 24 * 3600_000,", "  guestMs: 0,", "guests are deleted the moment they expire, not a day later"],
-  ["RT2", SRV + "worker.ts", "    const guests = await this.system.identity.pruneExpiredGuests(RETENTION.guestMs, 5000);", "    const guests = 0;", "the hourly pass never deletes guests"],
+  ["RT2", SRV + "worker.ts", "      const n = await this.system.identity.pruneExpiredGuests(RETENTION.guestMs, 5000);", "      const n = 0;", "the hourly pass never deletes guests"],
   ["RT3", SRV + "modules/identity/store.ts", "      if (n >= limit) break;\n", "", "one pass deletes more than its batch"],
   ["RT4", SRV + "modules/identity/store.ts", "a.expiresAt >= before) continue;", "a.expiresAt >= before + 120_000) continue;", "guests still inside the grace day are deleted"],
   ["OW1", OPSW + "lib/ops.ts", "if (res.status === 401 && token !== null && token === getToken()) setToken(null);", "if (false) setToken(null);", "a 401 no longer drops the ops token"],

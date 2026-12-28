@@ -233,6 +233,9 @@ export class Simulator {
     const s = await this.guest(role, "restaurantId" in a ? a.restaurantId : undefined);
     a.token = s.token;
     a.accountId = s.accountId;
+    // the actor's client must read the ACTOR's token: the one copied in at creation reads the first session's token,
+    // so after the first expiry every call went out with the old token, got 401 and signed up again, in a loop
+    a.api = this.client(() => a.token);
     if ("rt" in a) {
       a.rt?.stop();
       a.rt = this.realtime(a, "kind" in a ? `worker:${a.accountId}` : `kitchen:${(a as KitchenActor).restaurantId}`, () => (a.dirty = true));
