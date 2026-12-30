@@ -142,7 +142,30 @@ uptimes unchanged. With this, PLAN 7.3's abuse limits are all built (S6-8 done).
 - Retention, same pass: another 100,000 expired guests deleted; accounts 338,804 at 12:10 UTC (from 738,573 in the
   morning). Postgres 247 MiB right after the deploy, 192 MiB an hour later (limit 320 MiB).
 
-## 9.10 Remove it again
+## 9.10 Docker build cache, and the platform table retention (2026-12-30, commit 68ecb9f)
+
+An audit of both Oracle servers in the morning (read-only) found the A1 healthy and two things to act on:
+
+- `docker builder prune -f` on the A1 freed 10.46 GB of old build cache (disk 27 GB -> 17 GB used, 79 GB free).
+  Images, containers and volumes were not touched.
+- Four Mirvo tables had doubled in a day (outbox 44 -> 84 MB, platform.inbox 22 -> 43 MB, notifications.inbox
+  30 -> 59 MB, idempotency_keys 25 -> 49 MB; mirvo database 553 MB). PLAN S6-13 adds their retention.
+
+`deploy-a1.sh` without `--seed`: migration 012 (index `inbox_created` on `notifications.inbox`), containers recreated
+and healthy, Caddy validated and reloaded, NeoCBS uptimes unchanged. Postgres 151 MiB right after the deploy.
+
+- Live suite 9/9 (the ops drill restarted the worker at 10:11 UTC, which moves the hourly timers).
+- Before the first pass: 41,390 idempotency keys, 7,538 older than 2 days; 100,076 notifications, none older than
+  7 days yet (Mirvo went live on 2026-12-25).
+- The first pass at 11:11:56 UTC logged `retention: old rows deleted` with idempotency 8,489 (two batches in one
+  pass), outbox 0, inbox 0, notifications 0 (their windows are not full yet), and `retention: expired guests
+  deleted` 77. Left: 33,857 keys, 37 of them over 2 days old (crossed the line after the pass).
+- One `event handler failed` warning at 10:14:24 UTC, right after the drill's restart: `order.placed` in the
+  food-saga group hit `sagas_kind_owner_id_key` (the saga row already existed). The redelivery 30 s later processed
+  it (platform.inbox has food-saga at 10:14:54). Not from this change; noted as an open item (the saga insert could
+  treat an existing row as already started instead of failing once).
+
+## 9.11 Remove it again
 
 ```bash
 cd /srv/apps/mirvo/projects/29-ride-food/deploy && docker compose -f a1.compose.yml --env-file a1.env down -v
