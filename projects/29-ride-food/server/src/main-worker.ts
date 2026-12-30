@@ -13,7 +13,7 @@ if (!config.databaseUrl || !config.redisUrl) {
   system.log({ level: "error", msg: "the worker process needs DATABASE_URL and REDIS_URL (memory mode runs the worker inside main-api)" });
   process.exit(2);
 }
-const worker = new WorkerRole(system, s3.consumers, { consumerName: `worker-${process.pid}`, pollMs: config.pollMs, sweepMs: config.tickMs });
+const worker = new WorkerRole(system, s3.consumers, { consumerName: `worker-${process.pid}`, pollMs: config.pollMs, sweepMs: config.tickMs, notifications: s3.inboxStore });
 await worker.start();
 system.log({ level: "info", msg: "mirvo worker running", consumers: s3.consumers.map((c) => c.group) });
 

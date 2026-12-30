@@ -205,9 +205,17 @@ const MUTANTS = [
   ["GG4", SRV + "modules/identity/routes.ts", "      const body = objectBody(req.body);", "      if (admit) await admit(req.ip);\n      const body = objectBody(req.body);", "invalid sign-ups use up the visitor's allowance"],
   // ---- guest retention (S6-10; named RT1-RT4 at first, which clashed with the realtime mutants)
   ["GR1", SRV + "worker.ts", "  guestMs: 24 * 3600_000,", "  guestMs: 0,", "guests are deleted the moment they expire, not a day later"],
-  ["GR2", SRV + "worker.ts", "      const n = await this.system.identity.pruneExpiredGuests(RETENTION.guestMs, 5000);", "      const n = 0;", "the hourly pass never deletes guests"],
+  ["GR2", SRV + "worker.ts", "    const guests = await this.drain((n) => this.system.identity.pruneExpiredGuests(RETENTION.guestMs, n));", "    const guests = 0;", "the hourly pass never deletes guests"],
   ["GR3", SRV + "modules/identity/store.ts", "      if (n >= limit) break;\n", "", "one pass deletes more than its batch"],
   ["GR4", SRV + "modules/identity/store.ts", "a.expiresAt >= before) continue;", "a.expiresAt >= before + 120_000) continue;", "guests still inside the grace day are deleted"],
+  // ---- platform retention (S6-13)
+  ["RN1", SRV + "worker.ts", "      if (n < size) break;", "      break;", "one batch per table per pass: the consumer inbox grows faster than it is pruned"],
+  ["RN2", SRV + "worker.ts", "  idempotencyMs: 2 * 24 * 3600_000,", "  idempotencyMs: 0,", "idempotency keys deleted at once: a retry places the order again"],
+  ["RN3", SRV + "worker.ts", "  notificationMs: 7 * 24 * 3600_000,", "  notificationMs: 0,", "notifications vanish from the inbox at once"],
+  ["RN4", SRV + "worker.ts", "export const PRUNE_MAX_BATCHES = 20;", "export const PRUNE_MAX_BATCHES = 1_000;", "a pass has no cap: one backlog holds the small Postgres busy for long"],
+  ["RN5", SRV + "platform/idempotency.ts", ".sort((a, b) => a[1] - b[1]).slice(0, limit);", ".sort((a, b) => a[1] - b[1]);", "one idempotency DELETE ignores its batch size"],
+  ["RN6", SRV + "platform/idempotency.ts", "    this.created.set(k, now);\n", "", "keys never learn when they were claimed and are never pruned"],
+  ["RN7", SRV + "modules/notifications/index.ts", "this.items.filter((x) => x.createdAt < before)", "this.items.filter((x) => x.createdAt < before + 120_000)", "notifications still inside the week are deleted"],
   // ---- demo reset and sockets per address (S6-12)
   ["MR1", SRV + "modules/food/service.ts", "if (!s || (s.price === item.price && s.isAvailable === item.isAvailable)) continue;", "if (!s || s.price === item.price) continue;", "an item a kitchen marked sold out stays sold out after the reset"],
   ["MR2", SRV + "modules/food/service.ts", "      if (have.isOpen !== want.isOpen) {", "      if (false) {", "a restaurant a kitchen closed stays closed after the reset"],

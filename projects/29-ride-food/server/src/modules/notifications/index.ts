@@ -37,6 +37,8 @@ export interface InboxStore {
   page(recipient: string, beforeSeq: number | null, limit: number): Promise<{ items: (InboxItemView & { seq: number })[]; unread: number }>;
   markRead(recipient: string, id: string, at: number): Promise<boolean>;
   markAllRead(recipient: string, upTo: number, at: number): Promise<number>;
+  /** Retention: deletes at most `limit` items created before `before`, oldest first. Returns how many. */
+  prune(before: number, limit: number): Promise<number>;
 }
 
 interface MemItem extends InboxItemView {
@@ -75,6 +77,11 @@ export class MemoryInboxStore implements InboxStore {
     let n = 0;
     for (const x of this.items) if (x.recipient === recipient && x.readAt === null && x.createdAt <= upTo) (x.readAt = at), n++;
     return n;
+  }
+  async prune(before: number, limit: number) {
+    const old = new Set(this.items.filter((x) => x.createdAt < before).sort((a, b) => a.createdAt - b.createdAt || a.seq - b.seq).slice(0, limit));
+    for (let i = this.items.length - 1; i >= 0; i--) if (old.has(this.items[i]!)) this.items.splice(i, 1);
+    return old.size;
   }
 }
 
@@ -117,6 +124,15 @@ export class PgInboxStore implements InboxStore {
   }
   async markAllRead(recipient: string, upTo: number, at: number) {
     const r = await this.pool.query("UPDATE notifications.inbox SET read_at = $3 WHERE recipient = $1 AND read_at IS NULL AND created_at <= $2", [recipient, new Date(upTo), new Date(at)]);
+    return r.rowCount ?? 0;
+  }
+  async prune(before: number, limit: number) {
+    // a bounded batch, oldest first, through inbox_created (migration 012)
+    const r = await this.pool.query(
+      `DELETE FROM notifications.inbox WHERE id IN (
+         SELECT id FROM notifications.inbox WHERE created_at < $1 ORDER BY created_at LIMIT $2)`,
+      [new Date(before), limit],
+    );
     return r.rowCount ?? 0;
   }
 }

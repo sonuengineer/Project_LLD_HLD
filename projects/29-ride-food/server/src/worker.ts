@@ -28,7 +28,17 @@ export const RETENTION = {
   inboxMs: 14 * 24 * 3600_000,
   /** Guest accounts and their sessions, counted from the moment they expired (PLAN 7.3, S6-10). */
   guestMs: 24 * 3600_000,
+  /** Idempotency keys (S6-13): a client retries within minutes; two days is far past that, and the order row's
+   *  UNIQUE (eater_id, idempotency_key) still stops a second order. */
+  idempotencyMs: 2 * 24 * 3600_000,
+  /** In-app notifications (S6-13): a week of history. A redelivered event older than that is already dropped by
+   *  the consumer inbox (inboxMs), so pruning cannot bring a notification back. */
+  notificationMs: 7 * 24 * 3600_000,
 } as const;
+
+/** Rows per DELETE, and DELETEs per table per pass: up to 100,000 rows a table an hour, in short statements. */
+export const PRUNE_BATCH = 5000;
+export const PRUNE_MAX_BATCHES = 20;
 
 function roundOf(payload: Record<string, unknown>): number {
   const r = payload.round;
@@ -66,6 +76,10 @@ export interface WorkerOptions {
   pruneMs?: number;
   /** Demo reset interval (seeded menus back to the seed). */
   resetMs?: number;
+  /** Rows per retention DELETE (default PRUNE_BATCH; tests make it small). */
+  pruneBatch?: number;
+  /** The in-app notification store, pruned with the rest (it lives in the stage-3 runtime, not in System). */
+  notifications?: { prune(before: number, limit: number): Promise<number> };
 }
 
 export class WorkerRole {
@@ -131,17 +145,30 @@ export class WorkerRole {
 
   async prune(): Promise<void> {
     const now = this.system.clock.now();
-    await this.system.outbox.prune(now - RETENTION.outboxMs, 5000);
-    await this.system.inbox.prune(now - RETENTION.inboxMs, 5000);
-    // batches of 5,000 until a short one, at most 20 per pass: a backlog (a day of a looping simulator was 259k
-    // accounts) clears in hours without holding the small Postgres busy for long in one go
-    let guests = 0;
-    for (let i = 0; i < 20; i++) {
-      const n = await this.system.identity.pruneExpiredGuests(RETENTION.guestMs, 5000);
-      guests += n;
-      if (n < 5000) break;
-    }
+    const notifications = this.opts.notifications;
+    const deleted = {
+      outbox: await this.drain((n) => this.system.outbox.prune(now - RETENTION.outboxMs, n)),
+      inbox: await this.drain((n) => this.system.inbox.prune(now - RETENTION.inboxMs, n)),
+      idempotency: await this.drain((n) => this.system.idempotency.prune(now - RETENTION.idempotencyMs, n)),
+      notifications: notifications ? await this.drain((n) => notifications.prune(now - RETENTION.notificationMs, n)) : 0,
+    };
+    const guests = await this.drain((n) => this.system.identity.pruneExpiredGuests(RETENTION.guestMs, n));
     if (guests > 0) this.system.log({ level: "info", msg: "retention: expired guests deleted", count: guests });
+    if (Object.values(deleted).some((n) => n > 0)) this.system.log({ level: "info", msg: "retention: old rows deleted", ...deleted });
+  }
+
+  /** Batches until a short one, at most PRUNE_MAX_BATCHES: a backlog (a day of a looping simulator was 259k
+   *  accounts; the consumer inbox gets about 130k rows a day) clears in hours without holding the small Postgres busy
+   *  for long in one go. One batch a pass could never keep up with a table that grows faster than that. */
+  private async drain(batch: (limit: number) => Promise<number>): Promise<number> {
+    const size = this.opts.pruneBatch ?? PRUNE_BATCH;
+    let total = 0;
+    for (let i = 0; i < PRUNE_MAX_BATCHES; i++) {
+      const n = await batch(size);
+      total += n;
+      if (n < size) break;
+    }
+    return total;
   }
 
   /** Seeded restaurants back to the seed: open / closed, prices, availability (what a kitchen guest can change). */

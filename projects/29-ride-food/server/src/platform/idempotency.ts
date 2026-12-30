@@ -21,10 +21,14 @@ export interface IdempotencyStore {
   complete(accountId: string, key: string, token: string, status: number, body: unknown): Promise<boolean>;
   /** Deletes the claim, only if `token` still holds it. */
   release(accountId: string, key: string, token: string): Promise<void>;
+  /** Retention: deletes at most `limit` keys created before `before`, oldest first. Returns how many. */
+  prune(before: number, limit: number): Promise<number>;
 }
 
 export class MemoryIdempotencyStore implements IdempotencyStore {
   private readonly rows = new Map<string, IdempotencyRecord>();
+  /** When each key was first claimed (the Postgres created_at); a retake keeps it. */
+  private readonly created = new Map<string, number>();
   private k(a: string, key: string) {
     return `${a}\0${key}`;
   }
@@ -36,6 +40,7 @@ export class MemoryIdempotencyStore implements IdempotencyStore {
     const k = this.k(accountId, key);
     if (this.rows.has(k)) return false;
     this.rows.set(k, { requestHash, state: "IN_PROGRESS", claimedAt: now, claimToken: token, responseStatus: null, responseBody: null });
+    this.created.set(k, now);
     return true;
   }
   async retake(accountId: string, key: string, oldToken: string, newToken: string, now: number) {
@@ -56,7 +61,18 @@ export class MemoryIdempotencyStore implements IdempotencyStore {
   async release(accountId: string, key: string, token: string) {
     const k = this.k(accountId, key);
     const r = this.rows.get(k);
-    if (r && r.state === "IN_PROGRESS" && r.claimToken === token) this.rows.delete(k);
+    if (r && r.state === "IN_PROGRESS" && r.claimToken === token) {
+      this.rows.delete(k);
+      this.created.delete(k);
+    }
+  }
+  async prune(before: number, limit: number) {
+    const old = [...this.created].filter(([, at]) => at < before).sort((a, b) => a[1] - b[1]).slice(0, limit);
+    for (const [k] of old) {
+      this.rows.delete(k);
+      this.created.delete(k);
+    }
+    return old.length;
   }
 }
 
@@ -89,8 +105,8 @@ export class PgIdempotencyStore implements IdempotencyStore {
   }
   async claim(accountId: string, key: string, requestHash: string, token: string, now: number) {
     const r = await this.pool.query(
-      `INSERT INTO platform.idempotency_keys (account_id, key, request_hash, state, claim_token, claimed_at)
-       VALUES ($1, $2, $3, 'IN_PROGRESS', $4, $5) ON CONFLICT (account_id, key) DO NOTHING`,
+      `INSERT INTO platform.idempotency_keys (account_id, key, request_hash, state, claim_token, claimed_at, created_at)
+       VALUES ($1, $2, $3, 'IN_PROGRESS', $4, $5, $5) ON CONFLICT (account_id, key) DO NOTHING`,
       [accountId, key, requestHash, token, new Date(now)],
     );
     return r.rowCount === 1;
@@ -116,6 +132,15 @@ export class PgIdempotencyStore implements IdempotencyStore {
       "DELETE FROM platform.idempotency_keys WHERE account_id = $1 AND key = $2 AND state = 'IN_PROGRESS' AND claim_token = $3",
       [accountId, key, token],
     );
+  }
+  async prune(before: number, limit: number) {
+    // a bounded batch, oldest first, through idempotency_keys_created (migration 001)
+    const r = await this.pool.query(
+      `DELETE FROM platform.idempotency_keys WHERE (account_id, key) IN (
+         SELECT account_id, key FROM platform.idempotency_keys WHERE created_at < $1 ORDER BY created_at LIMIT $2)`,
+      [new Date(before), limit],
+    );
+    return r.rowCount ?? 0;
   }
 }
 

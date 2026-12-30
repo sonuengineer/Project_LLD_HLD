@@ -77,7 +77,7 @@ let workerStartedAt: number | null = null;
 let generation = 0;
 async function startWorker() {
   generation++;
-  const w = new WorkerRole(system, s3.consumers, { consumerName: `api-${process.pid}-${generation}`, pollMs: config.pollMs, sweepMs: config.tickMs });
+  const w = new WorkerRole(system, s3.consumers, { consumerName: `api-${process.pid}-${generation}`, pollMs: config.pollMs, sweepMs: config.tickMs, notifications: s3.inboxStore });
   await w.start();
   worker = w;
   workerStartedAt = system.clock.now();
