@@ -120,7 +120,6 @@ sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
 
 ## 10.6 Not done (yet)
 
-- Alerts (push or mail when something goes red). The page only shows the state when opened.
 - Resource cost measured: each run is a few seconds of one process per minute; `docker stats --no-stream` is
   the slowest part (about 2 s).
 
@@ -226,3 +225,30 @@ and drops a request body it refuses early, so a refusal does not reset the conne
 Windows). Tests: 63 Python. Checked live: wrong current password 401, too short 400; change to a random
 temporary password: this device stays in, a second signed-in device gets 401, old password 401, new one
 200; changed back the same way; A2 actions still work.
+
+## 10.9 Telegram alerts
+
+```
+A1: collector (every minute) -> alert.py: rules.py on a1.json + a2.json -> Telegram (at most 1 message a minute)
+A2: collector (every minute) -> alert.py: only "can I reach the A1 ops page?" (if the A1 is down it can not warn)
+```
+
+- Rules: `rules.py` is `www/rules.js` in Python. Each problem has a stable key (`disk`, `site:NeoCBS`,
+  `container:mirvo-api-1`, ...). `test/fixtures/rules-cases.json` (16 cases) runs in both test suites, so the
+  page and the alerts always agree on what is wrong.
+- When: a problem is announced once it is there on 2 checks in a row (bad) or 5 (warn); one slow answer sends
+  nothing. A warn that turns bad is announced again. Fixed problems are announced once, with how long they
+  lasted. All changes of one minute go in one message. At most 12 messages an hour; the rest waits.
+- A failed send (network, Telegram down) is kept and tried again the next minute; nothing is marked as sent
+  until Telegram says ok.
+- State: `/srv/ops/status/alert-state.json` (no secrets; the page shows "on / off / last message" from it).
+- Secret: `/srv/ops/auth/telegram.json` (600) = bot token + chat id, on both servers. Without it the alerts
+  run but send nothing, and the page says "Off".
+- Page: "Telegram alerts" panel under the summary, with a "Send test alert" button (agent action `test-alert`,
+  no command).
+
+Connect (once): the owner creates a bot with @BotFather, puts the token in a local file, sends the bot a
+message; then on the A1 `python3 /srv/ops/alert.py setup TOKEN_FILE /srv/ops/auth/telegram.json` finds the
+chat, writes the file and sends a hello message; the same file is copied to the A2.
+
+Tests: `test/test_alert.py` (15) and `test/test_rules.py` (4); all Python 82, Node 31.

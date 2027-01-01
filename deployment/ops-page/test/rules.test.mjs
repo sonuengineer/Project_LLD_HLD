@@ -2,6 +2,7 @@
 // Run: node --test deployment/ops-page/test/rules.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { evaluate, containerLevel, isFinishedJob, siteLevel, formatBytes, formatDuration, formatAge } from "../www/rules.js";
 
 const NOW = Date.parse("2027-01-01T06:00:00Z");
@@ -114,7 +115,7 @@ test("sites: 4xx, 5xx or no answer is down; over 3 s is slow", () => {
   assert.equal(siteLevel({ status: 502, ms: 50 }), "bad");
   assert.equal(siteLevel({ status: null, ms: 10000, error: "URLError: timed out" }), "bad");
   const r = evaluate(healthy({ sites: [{ name: "Voice", status: 502, ms: 40, error: null }] }), NOW);
-  assert.deepEqual(r.problems, [{ level: "bad", text: "Voice down (502)" }]);
+  assert.deepEqual(r.problems, [{ level: "bad", key: "site:Voice", text: "Voice down (502)" }]);
 });
 
 test("a build cache of 5 GB or more warns", () => {
@@ -125,7 +126,9 @@ test("a build cache of 5 GB or more warns", () => {
 
 test("collector errors are shown as warnings", () => {
   const r = evaluate(healthy({ errors: ["pull a2.json: URLError: timed out"] }), NOW);
-  assert.deepEqual(r.problems, [{ level: "warn", text: "Collector: pull a2.json: URLError: timed out" }]);
+  assert.deepEqual(r.problems, [
+    { level: "warn", key: "collector:pull a2.json", text: "Collector: pull a2.json: URLError: timed out" },
+  ]);
 });
 
 test("the worst problem decides the level", () => {
@@ -145,3 +148,16 @@ test("formatting", () => {
   assert.equal(formatAge(20_000), "20 s ago");
   assert.equal(formatAge(5 * 60_000), "5m ago");
 });
+
+// The same cases run against rules.py (test/test_rules.py): both engines must agree.
+const shared = JSON.parse(readFileSync(new URL("./fixtures/rules-cases.json", import.meta.url), "utf8"));
+for (const c of shared.cases) {
+  test(`shared case: ${c.name}`, () => {
+    const r = evaluate(c.status, c.now_ms);
+    assert.equal(r.level, c.level);
+    assert.deepEqual(
+      r.problems.map((p) => [p.level, p.key]),
+      c.problems,
+    );
+  });
+}

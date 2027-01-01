@@ -41,31 +41,33 @@ export function siteLevel(s, limits = LIMITS) {
   return "ok";
 }
 
-// One server's JSON -> { level, problems: [{ level, text }] }.
+// One server's JSON -> { level, problems: [{ level, key, text }] }.
+// key names the thing that is wrong and stays the same while its numbers change (alerts use it).
+// deployment/ops-page/rules.py is the same logic in Python; test/fixtures/rules-cases.json keeps them equal.
 export function evaluate(st, nowMs, limits = LIMITS) {
   const problems = [];
-  const add = (level, text) => problems.push({ level, text });
+  const add = (level, key, text) => problems.push({ level, key, text });
 
-  if (!st) return { level: "bad", problems: [{ level: "bad", text: "No status file yet" }] };
+  if (!st) return { level: "bad", problems: [{ level: "bad", key: "missing", text: "No status file yet" }] };
 
   const age = nowMs - st.collected_at_ms;
-  if (age > limits.staleMs) add("bad", `No report for ${Math.round(age / 60000)} min`);
+  if (age > limits.staleMs) add("bad", "stale", `No report for ${Math.round(age / 60000)} min`);
 
   const d = st.disk;
   if (d) {
-    if (d.used_pct >= limits.diskBadPct) add("bad", `Disk ${d.used_pct}% full`);
-    else if (d.used_pct >= limits.diskWarnPct) add("warn", `Disk ${d.used_pct}% full`);
+    if (d.used_pct >= limits.diskBadPct) add("bad", "disk", `Disk ${d.used_pct}% full`);
+    else if (d.used_pct >= limits.diskWarnPct) add("warn", "disk", `Disk ${d.used_pct}% full`);
   }
 
   const m = st.memory;
   if (m && m.total_mb > 0) {
     const availPct = (m.available_mb * 100) / m.total_mb;
-    if (availPct < limits.memBadPct) add("bad", `Only ${Math.round(availPct)}% memory free`);
-    else if (availPct < limits.memWarnPct) add("warn", `Only ${Math.round(availPct)}% memory free`);
+    if (availPct < limits.memBadPct) add("bad", "memory", `Only ${Math.round(availPct)}% memory free`);
+    else if (availPct < limits.memWarnPct) add("warn", "memory", `Only ${Math.round(availPct)}% memory free`);
   }
 
   if (st.load && st.cpus && st.load[1] / st.cpus > limits.loadWarnPerCpu) {
-    add("warn", `High load ${st.load[1]} on ${st.cpus} CPUs`);
+    add("warn", "load", `High load ${st.load[1]} on ${st.cpus} CPUs`);
   }
 
   for (const c of st.containers || []) {
@@ -75,21 +77,21 @@ export function evaluate(st, nowMs, limits = LIMITS) {
     let why = c.state !== "running" ? stopped : c.health === "unhealthy" || c.health === "starting" ? c.health : "";
     if (!why && c.mem_pct >= limits.containerMemWarnPct) why = `memory ${c.mem_pct}% of limit`;
     if (!why) why = "restarted recently";
-    add(lvl, `${c.name}: ${why}`);
+    add(lvl, `container:${c.name}`, `${c.name}: ${why}`);
   }
 
   for (const s of st.sites || []) {
     const lvl = siteLevel(s, limits);
-    if (lvl === "bad") add("bad", `${s.name} down (${s.status ?? s.error})`);
-    else if (lvl === "warn") add("warn", `${s.name} slow (${s.ms} ms)`);
+    if (lvl === "bad") add("bad", `site:${s.name}`, `${s.name} down (${s.status ?? s.error})`);
+    else if (lvl === "warn") add("warn", `site:${s.name}`, `${s.name} slow (${s.ms} ms)`);
   }
 
   const cache = (st.docker_df || []).find((r) => r.type === "Build Cache");
   if (cache && cache.size_bytes >= limits.buildCacheWarnBytes) {
-    add("warn", `Build cache ${formatBytes(cache.size_bytes)}`);
+    add("warn", "build-cache", `Build cache ${formatBytes(cache.size_bytes)}`);
   }
 
-  for (const e of st.errors || []) add("warn", `Collector: ${e}`);
+  for (const e of st.errors || []) add("warn", `collector:${e.split(":")[0]}`, `Collector: ${e}`);
 
   const level = problems.reduce((acc, p) => worst(acc, p.level), "ok");
   return { level, problems };

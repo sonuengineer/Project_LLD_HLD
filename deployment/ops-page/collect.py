@@ -271,6 +271,15 @@ def main(argv):
     data = collect(cfg)
     for e in data["errors"]:
         print("collector: " + e, file=sys.stderr)
+    if cfg.get("alerts"):
+        # after the status files are written; an alert problem never breaks the collection itself
+        try:
+            import alert
+            note = alert.run(cfg)
+            if note != "nothing to send":
+                print("alerts: " + note, file=sys.stderr)
+        except Exception as e:
+            print("alerts: %s: %s" % (type(e).__name__, e), file=sys.stderr)
     return 0
 
 

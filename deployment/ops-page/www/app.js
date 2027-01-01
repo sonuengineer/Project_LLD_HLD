@@ -15,6 +15,7 @@ const SERVERS = [
   { id: "A2", file: "status/a2.json" },
 ];
 const HISTORY_FILE = "status/actions.json";
+const ALERT_FILE = "status/alert-state.json";
 const REFRESH_MS = 30000;
 const LEVEL_TEXT = { ok: "All good", warn: "Take a look", bad: "Problem" };
 
@@ -46,6 +47,11 @@ const ACTIONS = {
     explain: (s) =>
       `Removes image layers without a name on ${s} (left over from old builds). Tagged images, including the rollback backups, stay.`,
   },
+  "test-alert": {
+    label: "Send test alert",
+    icon: "bell",
+    explain: () => "Sends one test message to your Telegram chat.",
+  },
   restart: {
     label: "Restart",
     icon: "restart",
@@ -66,6 +72,7 @@ const ICONS = {
   check: "M5 12l5 5 9-10",
   alert: "M12 8v5M12 16h.01M10.3 3.9L2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z",
   clock: "M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z",
+  bell: "M6 8a6 6 0 0 1 12 0c0 7 3 8 3 8H3s3-1 3-8M10 20a2 2 0 0 0 4 0",
 };
 
 function icon(name, cls = "icon") {
@@ -113,7 +120,7 @@ function hostOf(url) {
 
 // ---------- state ----------
 
-const state = { statuses: [null, null], history: [], running: null, nowMs: Date.now() };
+const state = { statuses: [null, null], history: [], alerts: null, running: null, nowMs: Date.now() };
 
 // ---------- actions ----------
 
@@ -242,6 +249,31 @@ function hero() {
 
 function stat(value, label) {
   return el("div", { class: "stat" }, el("div", { class: "stat-value" }, value), el("div", { class: "stat-label" }, label));
+}
+
+function alertsPanel() {
+  const a = state.alerts;
+  const on = a?.enabled;
+  const err = a?.last_error;
+  const open = a ? Object.values(a.active || {}).filter((r) => r.notified).length : 0;
+  let text;
+  if (!a) text = "Not running yet";
+  else if (!on) text = "Off -- Telegram is not connected yet";
+  else if (err) text = `Problem sending: ${err}`;
+  else text = a.last_sent ? `On -- last message ${formatAge(state.nowMs - Date.parse(a.last_sent))}` : "On -- no alert sent yet";
+  const lvl = !a || !on ? "warn" : err ? "bad" : "ok";
+  return el(
+    "section",
+    { class: `alerts ${lvl}` },
+    el("div", { class: "alerts-icon" }, icon("bell")),
+    el(
+      "div",
+      { class: "grow" },
+      el("div", { class: "alerts-title" }, "Telegram alerts"),
+      el("div", { class: "muted small" }, text, open ? ` -- ${open} open problem${open > 1 ? "s" : ""} announced` : ""),
+    ),
+    on ? actionButton("A1", "test-alert", { compact: true }) : null,
+  );
 }
 
 function appsSection() {
@@ -439,6 +471,7 @@ function render() {
   const root = document.getElementById("app");
   root.replaceChildren(
     hero(),
+    alertsPanel(),
     appsSection(),
     el("div", { class: "section-head spaced" }, el("h2", {}, "Servers")),
     el("div", { class: "cards" }, SERVERS.map((s, i) => serverCard(s, state.statuses[i]))),
@@ -473,9 +506,15 @@ let timer = null;
 async function refresh() {
   const btn = document.getElementById("refresh");
   btn.classList.add("spinning");
-  const [a1, a2, hist] = await Promise.all([load(SERVERS[0].file), load(SERVERS[1].file), load(HISTORY_FILE)]);
+  const [a1, a2, hist, alerts] = await Promise.all([
+    load(SERVERS[0].file),
+    load(SERVERS[1].file),
+    load(HISTORY_FILE),
+    load(ALERT_FILE),
+  ]);
   state.statuses = [a1, a2];
   state.history = hist?.items || [];
+  state.alerts = alerts;
   state.nowMs = Date.now();
   state.updatedText = `checked ${new Date(state.nowMs).toLocaleTimeString()}`;
   render();

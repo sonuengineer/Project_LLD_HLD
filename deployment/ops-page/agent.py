@@ -38,6 +38,8 @@ ACTIONS = {
     "prune-images": {"label": "Remove unused images", "cmd": ["docker", "image", "prune", "-f"], "timeout": 600},
     "restart": {"label": "Restart container", "cmd": ["docker", "restart", "--timeout", "30"], "target": True,
                 "timeout": 180},
+    # sends one Telegram message; runs no command
+    "test-alert": {"label": "Send test alert", "cmd": None, "timeout": 30, "alert_test": True},
 }
 HISTORY_KEEP = 50
 MAX_BODY = 4096
@@ -127,6 +129,8 @@ class Agent:
         self.allow = set(self.acfg.get("restart_allow", []))
         self.run = run
         self.collect_fn = collect_fn or (lambda: collect.collect(cfg))
+        self.alert_test = lambda: __import__("alert").send_test(cfg) if cfg.get("alerts") else (
+            False, "alerts are not configured on " + cfg["server"])
         self.forward_fn = forward_fn
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.busy = threading.Lock()
@@ -139,6 +143,12 @@ class Agent:
             raise ActionError("another action is still running on " + self.name, 409)
         t0 = time.monotonic()
         try:
+            if ACTIONS[action].get("alert_test"):
+                try:
+                    ok, msg = self.alert_test()
+                except Exception as e:
+                    ok, msg = False, "failed: %s" % str(e)[:200]
+                return {"ok": ok, "message": msg, "output": "", "ms": int((time.monotonic() - t0) * 1000)}
             try:
                 output = self.run(cmd, ACTIONS[action]["timeout"]) if cmd else ""
                 result = {"ok": True, "message": summarize(action, target, output), "output": tail(output)}
