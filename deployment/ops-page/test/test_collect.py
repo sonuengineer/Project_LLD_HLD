@@ -208,6 +208,8 @@ class Collect(unittest.TestCase):
             data = collect.collect(cfg, run=fake_run(DOCKER, fail={"df"}), now=now)
             with open(os.path.join(d, "a9.json")) as f:
                 on_disk = json.load(f)
+            left_over = [f for f in os.listdir(d) if f.endswith(".tmp")]
+        self.assertEqual(left_over, [])
         self.assertEqual(on_disk["server"], "A9")
         self.assertEqual(on_disk["collected_at_ms"], int(now.timestamp() * 1000))
         self.assertEqual(len(on_disk["containers"]), 3)
@@ -216,7 +218,14 @@ class Collect(unittest.TestCase):
         # /proc and getloadavg only exist on Linux, so on Windows those sections add their own errors
         linux_only = {"uptime", "load", "memory"}
         self.assertEqual([x for x in labels if x not in linux_only], ["pull x.json", "docker df"])
-        self.assertFalse(os.path.exists(os.path.join(d, "a9.json.tmp")))
+        self.assertEqual(on_disk["actions"], {"enabled": False, "restart": []})
+
+    def test_the_restart_allow_list_is_published_for_the_page(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = {"server": "A9", "status_dir": d, "output": "a9.json",
+                   "agent": {"restart_allow": ["web", "api"]}}
+            data = collect.collect(cfg, run=fake_run(DOCKER))
+        self.assertEqual(data["actions"], {"enabled": True, "restart": ["api", "web"]})
 
 
 if __name__ == "__main__":

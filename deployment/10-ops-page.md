@@ -1,13 +1,14 @@
-# 10. Ops page for both Oracle servers (read-only)
+# 10. Ops page for both Oracle servers
 
 One page, usable from a phone, that shows whether `portfolio-a1` and `portfolio-a2` are healthy: containers
 (state, health, restarts, memory, CPU), machine memory / disk / load, Docker disk and build cache, the public
-sites, and the Mirvo Postgres database sizes. It only reads. It cannot restart, prune or change anything.
+sites, and the Mirvo Postgres database sizes. It links to every hosted app, and since step 2 (10.7) it has
+buttons for a fixed list of maintenance jobs.
 
 - URL: https://servers.mirvo-demo.duckdns.org (login `ops`; the password is in the owner's local notes file,
   not in this repo)
 - Code: `deployment/ops-page/`
-- Installed 2027-01-01.
+- Installed 2027-01-01 (step 1, read-only); step 2 (buttons, live app links, new design) the same day.
 
 ## 10.1 How it works
 
@@ -105,8 +106,9 @@ Checked after install (2027-01-01):
 
 ```bash
 # both servers
-sudo systemctl disable --now ops-collect.timer
-sudo rm /etc/systemd/system/ops-collect.service /etc/systemd/system/ops-collect.timer && sudo systemctl daemon-reload
+sudo systemctl disable --now ops-collect.timer ops-agent
+sudo rm /etc/systemd/system/ops-collect.service /etc/systemd/system/ops-collect.timer \
+  /etc/systemd/system/ops-agent.service && sudo systemctl daemon-reload
 sudo rm -rf /srv/ops
 # A1
 sudo sed -i '/^import \/etc\/caddy\/servers.caddy$/d' /etc/caddy/Caddyfile && sudo rm /etc/caddy/servers.caddy
@@ -118,8 +120,63 @@ sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
 
 ## 10.6 Not done (yet)
 
-- Buttons that act (prune build cache, restart one container). Planned as a second step: a fixed list of
-  actions run by the host, behind the same login, never a free command box.
 - Alerts (push or mail when something goes red). The page only shows the state when opened.
 - Resource cost measured: each run is a few seconds of one process per minute; `docker stats --no-stream` is
   the slowest part (about 2 s).
+
+## 10.7 Step 2: buttons (fixed actions) and live app links
+
+```
+Phone (logged in) -> POST /api/run {server, action, target}
+A1 Caddy: basic auth -> replaces the login header with the agent token -> ops-agent 127.0.0.1:8790
+A1 agent: server A1 -> runs the action here
+          server A2 -> POST https://voiceagnet.duckdns.org/_ops/run (run token) -> A2 Caddy -> A2 agent
+          then runs the collector (fresh numbers at once) and writes status/actions.json (last 50)
+```
+
+The only actions (`agent.py` ACTIONS), each a fixed argument list, no shell:
+
+| Button | Command | Notes |
+|---|---|---|
+| Refresh now | none (runs the collector) | |
+| Clean build cache | `docker builder prune -f` | unused cache only |
+| Deep clean | `docker builder prune -a -f` | all cache; next deploy builds from scratch |
+| Remove unused images | `docker image prune -f` | dangling only; tagged images (rollback backups) stay |
+| Restart (per container) | `docker restart --timeout 30 <name>` | only names on the server's `restart_allow` list |
+
+Restart lists: A1 -- Mirvo api, worker, simulator, chaos-proxy, payments api / worker / provider, NeoCBS web and
+api. A2 -- voice hub, video vault, Open WebUI, Ollama. Databases, Redis, ClamAV and SeaweedFS are left off on
+purpose: a restart there can lose in-flight work or needs care.
+
+Safety checks (tested in `test/test_agent.py`, 18 tests):
+
+- The agent listens on 127.0.0.1 only and wants a Bearer token on every request. On the A1 only Caddy knows it
+  (it replaces the login header); on the A2 the token is the A1's `/srv/ops/a2-run-token`, matched by Caddy
+  AND checked again by the agent. Wrong or missing token on the A2 falls through to the voice hub: 404.
+- CSRF: the browser sends the basic-auth login by itself, so the A1 agent also wants `Origin:
+  https://servers.mirvo-demo.duckdns.org`, `X-Ops-Request: 1` and a JSON body. A page on another site can not
+  set the custom header without a CORS preflight, which nothing answers.
+- One action at a time per server (409 while busy); body at most 4 KB; container names must match
+  `^[A-Za-z0-9][A-Za-z0-9_.-]*$` and the allow list.
+- Every action (success, failure, refusal by the A2) is in `status/actions.json` and on the page.
+
+Live app links: sites with an `open` URL in the config appear as tiles at the top (NeoCBS, Mirvo food / ride /
+ops, Voice demo, Video vault) and as links in each server's Sites list.
+
+New files on the servers: `/srv/ops/agent.py`, `/etc/systemd/system/ops-agent.service` (enabled), token files
+`/srv/ops/agent-token` (both, 600) and `/srv/ops/a2-run-token` (A1, 600). Caddy snippets updated from the
+templates (backups `servers.caddy.bak-20270101*`, `ops-pull.caddy.bak-20270101*`).
+
+Checked after install (2027-01-01, through the public URL with the login):
+
+- A1 refresh, A2 refresh (forwarded), A2 remove unused images ("Freed 0B"): ok, in the history.
+- Refused: restart `caddy` on A2 and `mirvo-postgres-1` on A1 (403, not on the list), action `exec` (400),
+  wrong Origin (403), missing `X-Ops-Request` (403), no login (401). A2 `/_ops/run` without or with a wrong
+  token: 404.
+- NeoCBS, Mirvo, voice hub, video vault 200 after both reloads.
+- Tests: `python -m unittest discover -s deployment/ops-page/test` (36) and
+  `node --test deployment/ops-page/test/rules.test.mjs` (15).
+
+Remove step 2 only: `sudo systemctl disable --now ops-agent` on both, delete the `handle /api/*` block from
+`servers.caddy` and the `@ops_run` part from `ops-pull.caddy`, validate, reload. Section 10.5 removes
+everything.

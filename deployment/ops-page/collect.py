@@ -186,7 +186,8 @@ def uptime_s(path="/proc/uptime"):
 
 def write_atomic(path, data):
     """Write JSON to a temp file then rename, so the page never reads half a file."""
-    tmp = path + ".tmp"
+    # unique per process: the timer and the ops agent may both write at the same moment
+    tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w") as f:
         json.dump(data, f, separators=(",", ":"))
     os.chmod(tmp, 0o644)
@@ -248,8 +249,12 @@ def collect(cfg, run=run_cmd, now=None):
         "disk": section(errors, "disk", disk, None),
         "containers": section(errors, "docker ps", lambda: containers(run, errors), []),
         "docker_df": section(errors, "docker df", lambda: docker_df(run), []),
-        "sites": [check_site(s["name"], s["url"]) for s in cfg.get("sites", [])],
+        "sites": [dict(check_site(s["name"], s["url"]), open=s.get("open"), about=s.get("about"))
+                  for s in cfg.get("sites", [])],
         "databases": dbs,
+        # which buttons the page may show for this server (the agent checks the same list again)
+        "actions": {"enabled": bool(cfg.get("agent")),
+                    "restart": sorted(cfg.get("agent", {}).get("restart_allow", []))},
         "errors": errors,
     }
     data["duration_ms"] = int((time.monotonic() - t0) * 1000)
