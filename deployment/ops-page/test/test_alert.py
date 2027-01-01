@@ -128,6 +128,23 @@ class WhenToSend(Runner):
         self.assertIn("Disk 95% full", self.sink.messages[0])
         self.assertIn("api: exited (code 1)", self.sink.messages[0])
 
+    def test_a_certificate_near_its_end_is_announced_like_any_problem(self):
+        def shop(days):
+            return status(sites=[{"name": "Shop", "status": 200, "ms": 50, "error": None,
+                                  "cert_host": "shop.test", "cert_days": days, "cert_error": None}])
+        for _ in range(5):
+            self.tick(shop(12.5))  # warn: needs 5 checks
+        self.assertEqual(len(self.sink.messages), 1)
+        self.assertIn("A1 -- take a look", self.sink.messages[0])
+        self.assertIn("- Certificate for shop.test expires in 12 days", self.sink.messages[0])
+        for _ in range(2):
+            self.tick(shop(4.9))  # worse: bad, sent again after 2 checks
+        self.assertEqual(len(self.sink.messages), 2)
+        self.assertIn("A1 -- PROBLEM", self.sink.messages[1])
+        self.assertIn("A1/cert:shop.test", self.state()["active"])
+        self.tick(shop(89.9))  # renewed
+        self.assertIn("A1 -- fixed", self.sink.messages[2])
+
     def test_a_server_that_stops_reporting_is_a_problem(self):
         self.tick(status())
         self.tick(None, minutes=4)  # no new status file for 4 minutes

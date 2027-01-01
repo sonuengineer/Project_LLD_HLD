@@ -13,6 +13,8 @@ export const LIMITS = {
   recentRestartMs: 60 * 60 * 1000, // started less than an hour ago
   backupWarnMs: 26 * 60 * 60 * 1000, // daily backup: one missed run + slack
   backupBadMs: 50 * 60 * 60 * 1000,
+  certWarnDays: 14, // Caddy renews at about 30 days left, so under 14 means renewal keeps failing
+  certBadDays: 5,
 };
 
 export const LEVELS = ["ok", "warn", "bad"];
@@ -50,6 +52,21 @@ export function backupLevel(b, nowMs, limits = LIMITS) {
   if (nowMs - at > limits.backupBadMs) return "bad";
   if (nowMs - at > limits.backupWarnMs) return "warn";
   return "ok";
+}
+
+// Days left on a site's TLS certificate -> ok / warn (under 14) / bad (under 5); not a number -> null.
+export function certLevel(days, limits = LIMITS) {
+  if (typeof days !== "number" || Number.isNaN(days)) return null;
+  if (days < limits.certBadDays) return "bad";
+  if (days < limits.certWarnDays) return "warn";
+  return "ok";
+}
+
+export function certText(host, days) {
+  if (days <= 0) return `Certificate for ${host} has expired`;
+  const n = Math.floor(days);
+  if (n < 1) return `Certificate for ${host} expires within a day`;
+  return `Certificate for ${host} expires in ${n} day${n === 1 ? "" : "s"}`;
 }
 
 // One server's JSON -> { level, problems: [{ level, key, text }] }.
@@ -95,6 +112,14 @@ export function evaluate(st, nowMs, limits = LIMITS) {
     const lvl = siteLevel(s, limits);
     if (lvl === "bad") add("bad", `site:${s.name}`, `${s.name} down (${s.status ?? s.error})`);
     else if (lvl === "warn") add("warn", `site:${s.name}`, `${s.name} slow (${s.ms} ms)`);
+  }
+
+  const certHosts = new Set(); // two sites on one host share one certificate: one problem per host
+  for (const s of st.sites || []) {
+    const lvl = certLevel(s.cert_days, limits);
+    if (lvl == null || !s.cert_host || certHosts.has(s.cert_host)) continue;
+    certHosts.add(s.cert_host);
+    if (lvl !== "ok") add(lvl, `cert:${s.cert_host}`, certText(s.cert_host, s.cert_days));
   }
 
   const cache = (st.docker_df || []).find((r) => r.type === "Build Cache");

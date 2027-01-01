@@ -3,8 +3,10 @@
 
 Runs every minute from a systemd timer on each Oracle server. It reads the
 machine (memory, disk, load), Docker (containers, health, restarts, disk use),
-the public sites and the Postgres database sizes, and writes one JSON file.
-It never changes anything: every command here only reads.
+the public sites (and the days left on their TLS certificates) and the Postgres
+database sizes, and writes one JSON file. It never changes anything: every command
+here only reads. Besides its output it writes only status/certs.json (when each
+certificate was last checked, so the handshake is not repeated every minute).
 
 On the A1 it also fetches the A2's JSON (pull), so the page reads both files
 from one place. Python standard library only, so nothing to install.
@@ -16,15 +18,21 @@ import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
 SCHEMA = 1
 USER_AGENT = "ops-collector/1"
+CERT_STATE = "certs.json"  # in status_dir: last certificate check per host
+CERT_RECHECK_S = 6 * 3600  # a certificate changes about every 60 days; Caddy renews it 30 days before the end
+CERT_RETRY_S = 10 * 60  # after a failed handshake, try again after 10 min (not every minute)
 
 _UNITS = {
     "B": 1,
@@ -158,6 +166,79 @@ def check_site(name, url, timeout=10):
     return {"name": name, "url": url, "status": code, "ms": ms, "error": error}
 
 
+def cert_target(url):
+    """https URL -> ("host" or "host:port", host, port); anything else -> None (no certificate to check)."""
+    try:
+        u = urllib.parse.urlsplit(url or "")
+        port = u.port or 443
+    except ValueError:
+        return None
+    if u.scheme != "https" or not u.hostname:
+        return None
+    return (u.hostname if port == 443 else "%s:%d" % (u.hostname, port)), u.hostname, port
+
+
+def fetch_cert_expiry(host, port=443, timeout=5, context=None):
+    """One TLS handshake with SNI = host (no HTTP request) -> the certificate's notAfter as epoch seconds.
+    The certificate is verified like a browser would; an invalid or expired one raises (so does any failure)."""
+    ctx = context or ssl.create_default_context()
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        with ctx.wrap_socket(sock, server_hostname=host) as tls:
+            cert = tls.getpeercert()
+    return float(ssl.cert_time_to_seconds(cert["notAfter"]))
+
+
+def cert_checks(sites, state_path, now_s, fetch=fetch_cert_expiry):
+    """Certificate days left per https host -> {key: {"host", "days", "error"}}.
+
+    One handshake per host at most every CERT_RECHECK_S (CERT_RETRY_S after a failure); in between the stored
+    notAfter is used, and the days left are counted again on every pass. The state file holds host names,
+    dates and error texts only."""
+    try:
+        with open(state_path) as f:
+            state = json.load(f).get("hosts", {})
+        if not isinstance(state, dict):
+            state = {}
+    except (OSError, ValueError, AttributeError):
+        state = {}
+    out, new_state, changed = {}, {}, False
+    for s in sites:
+        t = cert_target(s.get("url"))
+        if not t or t[0] in out:
+            continue
+        key, host, port = t
+        rec = state.get(key) if isinstance(state.get(key), dict) else None
+        wait = CERT_RETRY_S if rec and rec.get("error") else CERT_RECHECK_S
+        if rec is None or not isinstance(rec.get("checked_at"), (int, float)) or now_s - rec["checked_at"] >= wait \
+                or now_s < rec["checked_at"]:
+            try:
+                rec = {"checked_at": now_s, "not_after": fetch(host, port), "error": None}
+            except Exception as e:  # DNS, refused, timeout, handshake or verify failure
+                rec = {"checked_at": now_s, "not_after": None, "error": type(e).__name__ + ": " + str(e)[:120]}
+            changed = True
+        new_state[key] = rec
+        days = round((rec["not_after"] - now_s) / 86400, 2) if isinstance(rec.get("not_after"), (int, float)) else None
+        out[key] = {"host": key, "days": days, "error": None if days is not None else rec.get("error") or "unknown"}
+    if changed or set(new_state) != set(state):
+        write_atomic(state_path, {"schema": 1, "hosts": new_state})
+    return out
+
+
+def site_entries(cfg, errors, now, check=None, fetch=fetch_cert_expiry):
+    """The configured sites, each checked once, plus certificate days left for https ones."""
+    check = check or check_site
+    sites = cfg.get("sites", [])
+    rows = [dict(check(s["name"], s["url"]), open=s.get("open"), about=s.get("about")) for s in sites]
+    certs = section(errors, "certs", lambda: cert_checks(
+        sites, os.path.join(cfg["status_dir"], CERT_STATE), now.timestamp(), fetch), {})
+    for row in rows:
+        t = cert_target(row["url"])
+        if t:
+            c = certs.get(t[0]) or {"days": None, "error": "not checked"}
+            row.update(cert_host=t[0], cert_days=c["days"], cert_error=c["error"])
+    return rows
+
+
 def memory(meminfo_path="/proc/meminfo"):
     vals = {}
     with open(meminfo_path) as f:
@@ -218,7 +299,7 @@ def section(errors, label, fn, default):
         return default
 
 
-def collect(cfg, run=run_cmd, now=None):
+def collect(cfg, run=run_cmd, now=None, fetch_cert=fetch_cert_expiry):
     t0 = time.monotonic()
     now = now or datetime.now(timezone.utc)
     errors = []
@@ -249,8 +330,7 @@ def collect(cfg, run=run_cmd, now=None):
         "disk": section(errors, "disk", disk, None),
         "containers": section(errors, "docker ps", lambda: containers(run, errors), []),
         "docker_df": section(errors, "docker df", lambda: docker_df(run), []),
-        "sites": [dict(check_site(s["name"], s["url"]), open=s.get("open"), about=s.get("about"))
-                  for s in cfg.get("sites", [])],
+        "sites": site_entries(cfg, errors, now, fetch=fetch_cert),
         "databases": dbs,
         # which buttons the page may show for this server (the agent checks the same list again)
         "actions": {"enabled": bool(cfg.get("agent")),

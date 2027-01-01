@@ -45,6 +45,18 @@ class Texts(unittest.TestCase):
         self.assertEqual(self.text(containers=[{"name": "old", "state": "exited", "exit_code": 137}]),
                          ["old: exited (code 137)"])
 
+    def test_certificate_texts_match_the_page(self):
+        def cert(days):
+            return self.text(sites=[{"name": "Shop", "status": 200, "ms": 5, "error": None,
+                                     "cert_host": "shop.test", "cert_days": days}])
+        self.assertEqual(cert(9.7), ["Certificate for shop.test expires in 9 days"])
+        self.assertEqual(cert(1.2), ["Certificate for shop.test expires in 1 day"])
+        self.assertEqual(cert(0.4), ["Certificate for shop.test expires within a day"])
+        self.assertEqual(cert(-2), ["Certificate for shop.test has expired"])
+        self.assertEqual(cert(None), [])
+        self.assertIsNone(rules.cert_level(True))  # JSON true is not a number of days
+        self.assertEqual((rules.cert_level(14), rules.cert_level(13.9), rules.cert_level(4.99)), ("ok", "warn", "bad"))
+
     def test_format_bytes(self):
         self.assertEqual(rules.format_bytes(None), "-")
         self.assertEqual(rules.format_bytes(999), "999 B")

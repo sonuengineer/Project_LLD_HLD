@@ -3,7 +3,9 @@
 
 Listens on 127.0.0.1 only; Caddy is the only way in. There is no free command: an action is a name from
 ACTIONS, and the only argument any action takes is a container name that must be on the server's
-restart_allow list. Each action runs as a fixed argument list (no shell). One action at a time per server.
+restart_allow list. Each action runs as a fixed argument list (no shell). One action at a time per server;
+"logs" (read-only, at most LOGS_PARALLEL at once) does not wait for that lock, and its output is redacted
+(redact()) and never written to the history.
 
 On the A1 the agent also forwards actions meant for the A2 to the A2 agent (HTTPS, Bearer token), keeps
 the action history that the page shows, and handles the login (auth.py: /auth/login, /auth/logout, and
@@ -42,10 +44,98 @@ ACTIONS = {
     "test-alert": {"label": "Send test alert", "cmd": None, "timeout": 30, "alert_test": True},
     # dumps + verifies the configured databases (backup.py, in-process); runs no command of its own
     "backup-now": {"label": "Back up databases now", "cmd": None, "timeout": 900, "backup": True},
+    # read-only: the last 100 log lines of one container on the restart_allow list, redacted, not stored
+    "logs": {"label": "View logs", "cmd": ["docker", "logs", "--tail", "100", "--timestamps"], "target": True,
+             "timeout": 15, "logs": True},
 }
 HISTORY_KEEP = 50
 MAX_BODY = 4096
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+LOGS_MAX = 64 * 1024  # characters of log text sent to the page (the newest lines are kept)
+LOGS_LINE_MAX = 4000  # one very long line is cut, so it can not push every other line out
+LOGS_PARALLEL = 2  # log views at the same time per server (docker logs is cheap, but not unlimited)
+LOGS_MERGE_S = 600  # viewing the same container's logs again within 10 min updates one history entry
+FORWARD_READ_MAX = 1_000_000  # an answer from the other agent (logs: 64 KB of text, JSON-escaped)
+
+# ---------- log redaction ----------
+# Best effort: it catches the usual shapes of secrets in log lines, not every possible one. It runs on the
+# server that ran docker logs AND again on the A1 for forwarded logs. Over-redacting (a commit hash, a long id)
+# is accepted; the point is that tokens and passwords do not end up on a phone screen or a clipboard.
+
+R = "[REDACTED]"
+_KEY = (r"[A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key"
+        r"|client[_-]?secret|credentials?|authorization|auth[_-]?key|session[_-]?id|dsn)[A-Za-z0-9_.-]*")
+_REDACT_RULES = [
+    # ESC sequences (colours) and other control characters: the page shows text only
+    (re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]|[\x00-\x08\x0b-\x1f\x7f]"), ""),
+    # scheme://user:password@host
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:]*:[^\s/@]*@"), r"\1" + R + "@"),
+    # Cookie / Set-Cookie headers: the whole rest of the line
+    (re.compile(r"(?i)\b((?:set-)?cookie[\"']?\s*[:=]\s*)[^\r\n]+"), r"\1" + R),
+    # Bearer / Basic credentials anywhere (Basic only when the value has a capital, digit or +/=, so the word
+    # "basic" in a sentence stays)
+    (re.compile(r"(?i)\b(bearer)(\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1\2" + R),
+    (re.compile(r"\b([Bb]asic|BASIC)(\s+)(?=[A-Za-z0-9+/]*[A-Z0-9+/=])[A-Za-z0-9+/]{8,}={0,2}"), r"\1\2" + R),
+    # "password": "..." / 'api_key': '...'  (the quoted value, spaces included)
+    (re.compile(r"(?i)(?<![A-Za-z0-9_.-])(" + _KEY + r")([\"']?\s*[:=]\s*)\"(?:[^\"\\]|\\.)*\""),
+     r'\1\2"' + R + '"'),
+    (re.compile(r"(?i)(?<![A-Za-z0-9_.-])(" + _KEY + r")([\"']?\s*[:=]\s*)'(?:[^'\\]|\\.)*'"), r"\1\2'" + R + "'"),
+    # password=... / Authorization: Bearer ... / X-Api-Key: ...  (unquoted value, up to a space or separator)
+    (re.compile(r"(?i)(?<![A-Za-z0-9_.-])(" + _KEY + r")(\s*[:=]\s*(?:(?:bearer|basic|token|digest)\s+)?)"
+                r"(?![\"'])[^\s\"'&,;]+"), r"\1\2" + R),
+    # JWTs (header.payload.signature, base64url, the header always starts with eyJ)
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*"), R),
+    # long hex runs (keys, hashes; also container ids and commit hashes, accepted)
+    (re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{32,}(?![A-Za-z0-9])"), R),
+]
+_B64_RUN = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/_=-])")
+
+
+def _b64_secret(m):
+    """A long base64-looking run with upper case, lower case and a digit; not a path (leading /)."""
+    t = m.group(0)
+    if t.startswith("/") or not (re.search(r"[a-z]", t) and re.search(r"[A-Z]", t) and re.search(r"[0-9]", t)):
+        return t
+    return R
+
+
+def redact(text):
+    """Pure: log text -> the same text with secret-looking values replaced by [REDACTED]."""
+    text = text or ""
+    for rx, repl in _REDACT_RULES:
+        text = rx.sub(repl, text)
+    return _B64_RUN.sub(_b64_secret, text)
+
+
+def cap_logs(text, limit=LOGS_MAX, line_max=LOGS_LINE_MAX):
+    """Keep the newest whole lines that fit in limit characters; cut single lines longer than line_max."""
+    lines = [ln if len(ln) <= line_max else ln[:line_max] + " ... [line cut]" for ln in (text or "").splitlines()]
+    out, size = [], 0
+    for ln in reversed(lines):
+        if size + len(ln) + 1 > limit:
+            break
+        out.append(ln)
+        size += len(ln) + 1
+    return "\n".join(reversed(out))
+
+
+def prepare_logs(text):
+    """Redact first (so a cut never splits a secret that would then escape the patterns), then cap."""
+    return cap_logs(redact(text))
+
+
+def run_logs(cmd, timeout):
+    """docker logs: stdout and stderr merged in time order (each line starts with its --timestamps
+    timestamp, fixed width), decoded leniently. Raises CalledProcessError on a non-zero exit."""
+    out = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    lines = []
+    for stream in (out.stdout, out.stderr):
+        lines += (stream or b"").decode("utf-8", errors="replace").splitlines()
+    lines.sort(key=lambda ln: ln.split(" ", 1)[0] if ln[:2].isdigit() else "")  # stable: same-time lines keep order
+    text = "\n".join(lines)
+    if out.returncode != 0:
+        raise subprocess.CalledProcessError(out.returncode, cmd, output=text)
+    return text
 
 
 class ActionError(Exception):
@@ -75,6 +165,9 @@ def summarize(action, target, output):
         return "Status updated"
     if action == "restart":
         return "Restarted " + target
+    if action == "logs":
+        n = len(output.splitlines()) if output else 0
+        return "%d line%s" % (n, "" if n == 1 else "s")
     m = re.search(r"Total(?: reclaimed space)?:\s*([0-9.]+\s*[A-Za-z]+)", output or "")
     return "Freed " + m.group(1) if m else "Done"
 
@@ -108,7 +201,7 @@ def forward(url, token, action, target, timeout):
         "Authorization": "Bearer " + token, "Content-Type": "application/json", "User-Agent": "ops-agent/1"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read(100_000))
+            return json.loads(resp.read(FORWARD_READ_MAX))
     except urllib.error.HTTPError as e:
         try:
             data = json.loads(e.read(100_000))
@@ -124,7 +217,8 @@ def forward(url, token, action, target, timeout):
 
 
 class Agent:
-    def __init__(self, cfg, run=run_docker, collect_fn=None, forward_fn=forward, now=None, backup_fn=None):
+    def __init__(self, cfg, run=run_docker, collect_fn=None, forward_fn=forward, now=None, backup_fn=None,
+                 logs_run=run_logs):
         self.cfg = cfg
         self.acfg = cfg["agent"]
         self.name = cfg["server"]
@@ -136,12 +230,34 @@ class Agent:
         self.backup_fn = backup_fn or (lambda: __import__("backup").run_now(cfg))
         self.forward_fn = forward_fn
         self.now = now or (lambda: datetime.now(timezone.utc))
+        self.logs_run = logs_run
         self.busy = threading.Lock()
+        self.logs_slots = threading.BoundedSemaphore(LOGS_PARALLEL)
         self.history_lock = threading.Lock()
+
+    def view_logs(self, cmd):
+        """The logs action: read-only, so it neither waits for nor blocks the one-action lock (a log view during
+        a 15-minute backup is exactly when it is wanted), and it does not re-run the collector."""
+        if not self.logs_slots.acquire(blocking=False):
+            raise ActionError("too many log views at once on " + self.name + ", try again", 409)
+        t0 = time.monotonic()
+        try:
+            output = prepare_logs(self.logs_run(cmd, ACTIONS["logs"]["timeout"]))
+            result = {"ok": True, "message": summarize("logs", None, output), "output": output}
+        except subprocess.CalledProcessError as e:
+            result = {"ok": False, "message": "failed (exit %d)" % e.returncode, "output": prepare_logs(e.output)}
+        except subprocess.TimeoutExpired:
+            result = {"ok": False, "message": "timed out", "output": ""}
+        finally:
+            self.logs_slots.release()
+        result["ms"] = int((time.monotonic() - t0) * 1000)
+        return result
 
     def execute(self, action, target):
         """Run one action on this server. Busy -> 409."""
         cmd = build_command(action, target, self.allow)
+        if ACTIONS[action].get("logs"):
+            return self.view_logs(cmd)
         if not self.busy.acquire(blocking=False):
             raise ActionError("another action is still running on " + self.name, 409)
         t0 = time.monotonic()
@@ -196,13 +312,17 @@ class Agent:
             t0 = time.monotonic()
             result = self.forward_fn(fwd["url"], read_token(fwd["token_file"]), action, target,
                                      ACTIONS[action]["timeout"] + 30)
+            logs = ACTIONS[action].get("logs")
+            out = str(result.get("output", ""))
             result = {"ok": bool(result.get("ok")), "message": str(result.get("message", ""))[:300],
-                      "output": tail(str(result.get("output", ""))), "ms": int((time.monotonic() - t0) * 1000),
+                      # logs: redacted again here, so an older agent on the other server can not leak through
+                      "output": prepare_logs(out) if logs else tail(out), "ms": int((time.monotonic() - t0) * 1000),
                       **({"status": result["status"]} if "status" in result else {})}
-            try:
-                self.collect_fn()  # pulls the other server's fresh status
-            except Exception:
-                pass
+            if not logs:
+                try:
+                    self.collect_fn()  # pulls the other server's fresh status
+                except Exception:
+                    pass
         else:
             raise ActionError("unknown server")
         self.record(server, action, target, result)
@@ -212,7 +332,9 @@ class Agent:
         path = self.acfg.get("history")
         if not path:
             return
-        entry = {"at": self.now().isoformat(timespec="seconds"), "server": server, "action": action,
+        # never result["output"]: for logs that is the log text, which must not be stored
+        now = self.now()
+        entry = {"at": now.isoformat(timespec="seconds"), "server": server, "action": action,
                  "label": ACTIONS[action]["label"], "target": target or None, "ok": result["ok"],
                  "message": result["message"], "ms": result.get("ms")}
         with self.history_lock:
@@ -221,8 +343,21 @@ class Agent:
                     items = json.load(f).get("items", [])
             except (OSError, ValueError):
                 items = []
+            if action == "logs" and items and _same_recent_view(items[0], entry, now):
+                entry["views"] = int(items[0].get("views") or 1) + 1
+                entry["message"] += " (viewed %d times)" % entry["views"]
+                items = items[1:]  # the Refresh button in the logs dialog must not push real actions out
             items = ([entry] + items)[:HISTORY_KEEP]
             collect.write_atomic(path, {"schema": 1, "items": items})
+
+
+def _same_recent_view(prev, entry, now):
+    if (prev.get("action"), prev.get("server"), prev.get("target")) != ("logs", entry["server"], entry["target"]):
+        return False
+    try:
+        return 0 <= (now - datetime.fromisoformat(prev["at"])).total_seconds() <= LOGS_MERGE_S
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 class _AnyList:

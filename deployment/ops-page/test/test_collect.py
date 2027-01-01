@@ -3,6 +3,10 @@ HTTP server. Run: python -m unittest discover -s deployment/ops-page/test"""
 
 import json
 import os
+import shutil
+import socket
+import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -226,6 +230,192 @@ class Collect(unittest.TestCase):
                    "agent": {"restart_allow": ["web", "api"]}}
             data = collect.collect(cfg, run=fake_run(DOCKER))
         self.assertEqual(data["actions"], {"enabled": True, "restart": ["api", "web"]})
+
+
+DAY = 86400
+T_NOW = datetime(2027, 1, 1, 6, 0, tzinfo=timezone.utc).timestamp()
+
+
+class FakeFetch:
+    """Stands in for the TLS handshake: notAfter per host, or an exception."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.calls = []
+
+    def __call__(self, host, port):
+        self.calls.append((host, port))
+        a = self.answers[host]
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+
+SITES = [{"name": "Shop", "url": "https://shop.test/"}, {"name": "Shop API", "url": "https://shop.test/api/health"},
+         {"name": "Admin", "url": "https://admin.test:8443/"}, {"name": "Plain", "url": "http://plain.test/"}]
+
+
+class Certificates(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.state = os.path.join(self.dir.name, collect.CERT_STATE)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_targets(self):
+        self.assertEqual(collect.cert_target("https://shop.test/x"), ("shop.test", "shop.test", 443))
+        self.assertEqual(collect.cert_target("https://a.test:8443/"), ("a.test:8443", "a.test", 8443))
+        self.assertIsNone(collect.cert_target("http://shop.test/"))
+        self.assertIsNone(collect.cert_target("https://a.test:99999/"))  # bad port
+        self.assertIsNone(collect.cert_target(None))
+
+    def test_one_handshake_per_host_and_days_left(self):
+        fetch = FakeFetch({"shop.test": T_NOW + 62.5 * DAY, "admin.test": T_NOW + 3 * DAY})
+        out = collect.cert_checks(SITES, self.state, T_NOW, fetch)
+        self.assertEqual(fetch.calls, [("shop.test", 443), ("admin.test", 8443)])  # shop.test once, http none
+        self.assertEqual(out["shop.test"], {"host": "shop.test", "days": 62.5, "error": None})
+        self.assertEqual(out["admin.test:8443"]["days"], 3.0)
+        self.assertNotIn("plain.test", out)
+
+    def test_the_result_is_reused_for_six_hours_and_days_keep_counting_down(self):
+        fetch = FakeFetch({"shop.test": T_NOW + 10 * DAY, "admin.test": T_NOW + 10 * DAY})
+        collect.cert_checks(SITES, self.state, T_NOW, fetch)
+        later = T_NOW + collect.CERT_RECHECK_S - 60
+        out = collect.cert_checks(SITES, self.state, later, fetch)
+        self.assertEqual(len(fetch.calls), 2)  # no new handshake
+        self.assertEqual(out["shop.test"]["days"], round(10 - (collect.CERT_RECHECK_S - 60) / DAY, 2))
+        collect.cert_checks(SITES, self.state, T_NOW + collect.CERT_RECHECK_S, fetch)
+        self.assertEqual(len(fetch.calls), 4)  # six hours on: checked again
+
+    def test_a_failed_handshake_is_per_host_and_retried_after_ten_minutes(self):
+        fetch = FakeFetch({"shop.test": ssl.SSLError("handshake failed"), "admin.test": T_NOW + 40 * DAY})
+        out = collect.cert_checks(SITES, self.state, T_NOW, fetch)
+        self.assertIsNone(out["shop.test"]["days"])
+        self.assertIn("SSLError", out["shop.test"]["error"])
+        self.assertEqual(out["admin.test:8443"]["days"], 40.0)
+        collect.cert_checks(SITES, self.state, T_NOW + 60, fetch)
+        self.assertEqual(len(fetch.calls), 2)  # not every minute
+        fetch.answers["shop.test"] = T_NOW + 80 * DAY
+        out = collect.cert_checks(SITES, self.state, T_NOW + collect.CERT_RETRY_S, fetch)
+        self.assertEqual(fetch.calls[-1], ("shop.test", 443))
+        self.assertEqual(out["shop.test"]["days"], round(80 - collect.CERT_RETRY_S / DAY, 2))
+
+    def test_a_broken_state_file_is_ignored(self):
+        with open(self.state, "w") as f:
+            f.write("not json")
+        fetch = FakeFetch({"shop.test": T_NOW + DAY, "admin.test": T_NOW + DAY})
+        self.assertEqual(collect.cert_checks(SITES, self.state, T_NOW, fetch)["shop.test"]["days"], 1.0)
+        with open(self.state) as f:
+            self.assertEqual(set(json.load(f)["hosts"]), {"shop.test", "admin.test:8443"})
+
+    def test_site_entries_get_the_certificate_and_a_failure_breaks_nothing(self):
+        def check(name, url):
+            return {"name": name, "url": url, "status": 200, "ms": 5, "error": None}
+
+        fetch = FakeFetch({"shop.test": T_NOW + 20 * DAY, "admin.test": OSError("refused")})
+        cfg = {"status_dir": self.dir.name, "sites": SITES}
+        errors = []
+        now = datetime.fromtimestamp(T_NOW, timezone.utc)
+        rows = collect.site_entries(cfg, errors, now, check=check, fetch=fetch)
+        self.assertEqual(errors, [])
+        self.assertEqual([r["cert_days"] for r in rows[:3]], [20.0, 20.0, None])
+        self.assertEqual(rows[1]["cert_host"], "shop.test")
+        self.assertEqual(rows[2]["cert_error"], "OSError: refused")
+        self.assertNotIn("cert_days", rows[3])  # http: nothing to check
+        self.assertEqual(rows[2]["status"], 200)  # the site check itself is untouched
+
+    def test_an_unwritable_state_file_is_a_collector_warning_not_a_crash(self):
+        def check(name, url):
+            return {"name": name, "url": url, "status": 200, "ms": 5, "error": None}
+
+        cfg = {"status_dir": os.path.join(self.dir.name, "missing-dir"), "sites": SITES[:1]}
+        errors = []
+        rows = collect.site_entries(cfg, errors, datetime.fromtimestamp(T_NOW, timezone.utc), check=check,
+                                    fetch=FakeFetch({"shop.test": T_NOW + DAY}))
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].startswith("certs: "))
+        self.assertEqual((rows[0]["status"], rows[0]["cert_days"]), (200, None))
+
+    def test_collect_passes_the_handshake_through(self):
+        cfg = {"server": "A9", "status_dir": self.dir.name, "output": "a9.json",
+               "sites": [{"name": "Down", "url": "https://127.0.0.1:1/"}]}
+        fetch = FakeFetch({"127.0.0.1": T_NOW + 30 * DAY})
+        data = collect.collect(cfg, run=fake_run(DOCKER), now=datetime.fromtimestamp(T_NOW, timezone.utc),
+                               fetch_cert=fetch)
+        site = data["sites"][0]
+        self.assertIsNotNone(site["error"])  # nothing listens there: the HTTP check fails as before
+        self.assertEqual((site["cert_host"], site["cert_days"]), ("127.0.0.1:1", 30.0))
+        self.assertEqual(fetch.calls, [("127.0.0.1", 1)])
+
+
+class RealHandshake(unittest.TestCase):
+    """fetch_cert_expiry against a local TLS server (certificate made by openssl for this test only)."""
+
+    def serve_once(self, wrap):
+        lsock = socket.socket()
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(1)
+        self.addCleanup(lsock.close)
+
+        def accept():
+            try:
+                conn, _ = lsock.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    with wrap(conn) as tls:
+                        tls.recv(1)
+                except (OSError, ssl.SSLError):
+                    pass
+
+        t = threading.Thread(target=accept, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 5)
+        return lsock.getsockname()[1]
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
+    def test_reads_not_after_from_a_verified_certificate(self):
+        with tempfile.TemporaryDirectory() as d:
+            key, crt = os.path.join(d, "k.pem"), os.path.join(d, "c.pem")
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                            "-nodes", "-keyout", key, "-out", crt, "-days", "30", "-subj", "/CN=127.0.0.1",
+                            "-addext", "subjectAltName=IP:127.0.0.1"], check=True, capture_output=True)
+            server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_ctx.load_cert_chain(crt, key)
+            client_ctx = ssl.create_default_context(cafile=crt)
+            port = self.serve_once(lambda c: server_ctx.wrap_socket(c, server_side=True))
+            not_after = collect.fetch_cert_expiry("127.0.0.1", port, timeout=5, context=client_ctx)
+        days = (not_after - datetime.now(timezone.utc).timestamp()) / DAY
+        self.assertTrue(29 < days <= 30.01, days)
+
+    def test_a_server_without_tls_raises(self):
+        port = self.serve_once(lambda c: _Plain(c))
+        with self.assertRaises((ssl.SSLError, OSError)):
+            collect.fetch_cert_expiry("127.0.0.1", port, timeout=3)
+
+    def test_nothing_listening_raises(self):
+        with self.assertRaises(OSError):
+            collect.fetch_cert_expiry("127.0.0.1", 1, timeout=2)
+
+
+class _Plain:
+    """A non-TLS server: answers the TLS hello with plain HTTP text."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        self.conn.recv(1024)
+        self.conn.sendall(b"HTTP/1.0 400 Bad Request\r\n\r\n")
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def recv(self, n):
+        return b""
 
 
 if __name__ == "__main__":

@@ -479,3 +479,139 @@ while `/status/a1.json` and `/api/run` fail normally (not answered from a cache)
 
 Sections 10.10 to 10.12 were built side by side and merged together. Test totals after the merge:
 Python 132 (82 + 24 backup + 12 history + 14 PWA), Node 51 (31 + 7 backup rules + 13 charts).
+
+## 10.13 Certificate expiry and container logs
+
+Two additions, built together: the page and the alerts now warn before a TLS certificate runs out, and each
+container on the restart list has a logs button.
+
+### Certificate expiry
+
+```
+collector (every minute) -> per https site host: days left on its certificate -> site entry cert_host, cert_days
+                            (one TLS handshake per host at most every 6 h; status/certs.json remembers the rest)
+rules.py = www/rules.js  -> cert:<host>  warn under 14 days, bad under 5 days -> page + Telegram alerts
+```
+
+- What is read: `collect.py` `fetch_cert_expiry()` opens a TCP connection to the host (port from the URL,
+  default 443), does a TLS handshake with `ssl.create_default_context()` (SNI = host, 5 s timeout), reads
+  `notAfter` from the verified certificate and closes. No HTTP request is sent; the site check itself is the
+  same single GET as before.
+- Site entry (https only; `http://` sites get no cert fields): `cert_host` (`host`, or `host:port` when not
+  443), `cert_days` (float, days left, 2 decimals) or `null`, and `cert_error` (text when the check failed).
+  A failed handshake is per site like the other site errors; it never breaks the site check or the collector.
+  If the state file can not be written, the collector shows one `certs: ...` warning and the sites are still
+  reported (cert fields `null`).
+- Why a cache: a certificate changes about every 60 days and Caddy renews 30 days before the end, so a
+  handshake every minute (1440 a day per host) would measure the same date over and over. `status/certs.json`
+  (schema 1, per host: `checked_at`, `not_after`, `error`; host names and dates only, no secret) keeps the last
+  answer. A host is checked again after 6 hours (`CERT_RECHECK_S`), after a failure already after 10 minutes
+  (`CERT_RETRY_S`, so an unreachable host does not add a 5 s timeout to every minute). The days left are
+  counted from the stored `notAfter` on every pass, so the number still goes down each minute. Two sites on one
+  host (Mirvo food and Mirvo API) share one handshake.
+- Rules (`LIMITS` `cert_warn_days` 14 / `certWarnDays`, `cert_bad_days` 5 / `certBadDays`):
+
+| Key | Level | When | Text |
+|---|---|---|---|
+| `cert:<host>` | warn | under 14 days left | "Certificate for food.mirvo-demo.duckdns.org expires in 12 days" |
+| `cert:<host>` | bad | under 5 days left | "... expires in 3 days", "... expires within a day", "... has expired" |
+
+  Why 14 and 5: Caddy renews at about 30 days left and retries on its own, so under 14 days means renewal has
+  been failing for about two weeks (DuckDNS, rate limit, port 80 blocked); under 5 days it is urgent. One
+  problem per host, even when several sites use it. A failed check (`cert_days` null) raises no cert problem:
+  an expired or invalid certificate fails verification, and then the site check fails as well and is already
+  reported as "X down (URLError: ... certificate has expired)". The page shows "cert ?" with the error as a
+  tooltip.
+- Alerts: nothing to change in `alert.py`; it evaluates with `rules.py`, so a cert warning is announced after
+  5 checks, bad after 2, and "fixed" once the renewed certificate is seen (proven in `test_alert.py`). The A1
+  alerts cover both servers (it evaluates `a2.json` too).
+- Page: each https site row shows "cert 62 d" in small muted text; amber under 14 days, red under 5;
+  "cert expired" / "cert ?" when it applies. Tooltip: host and days left.
+
+### Container logs
+
+```
+Phone: logs icon next to a restart icon -> POST /api/run {server, action: "logs", target}
+A1 agent: server A1 -> docker logs --tail 100 --timestamps <name> -> redact -> cap 64 KB -> answer
+          server A2 -> forwarded as before -> A2 agent does the same -> A1 redacts again -> answer
+Page: dialog with the lines (textContent only), Copy, Refresh, Close
+```
+
+- Action `logs` (`agent.py` ACTIONS): label "View logs", fixed argument list `docker logs --tail 100
+  --timestamps <name>`, no shell, 15 s timeout. Target: only names on the server's existing `restart_allow`
+  list (no new config field; the page shows the icon only for those containers, the agent checks again).
+  Not a confirm action (it changes nothing).
+- Output: stdout and stderr are read separately and merged in time order by the `--timestamps` prefix (fixed
+  width), decoded as UTF-8 with replacement characters for bad bytes. Then `prepare_logs()`: first `redact()`,
+  then `cap_logs()` keeps the newest whole lines within 64 KB (a single line over 4000 characters is cut and
+  marked). Redaction runs before the cut so a cut can never leave half a secret that the patterns no longer
+  recognise. A failed `docker logs` (for example no such container) answers "failed (exit 1)" with its
+  redacted error text; a hang answers "timed out".
+- `redact()` (pure function, best effort): removes colour codes and control characters; replaces with
+  `[REDACTED]`: `scheme://user:pass@` credentials, `Cookie:` / `Set-Cookie:` header values, `Bearer ...` and
+  base64-looking `Basic ...` values, quoted and unquoted values of keys that contain password, passwd, secret,
+  token, api_key / apikey, access_key, private_key, client_secret, credential(s), authorization, auth_key,
+  session_id or dsn (`password=x`, `DB_TOKEN=x`, `X-Api-Key: x`, `"password": "a b c"`, `'api_key': 'x'`,
+  `Authorization: Bearer x`), JWTs (`eyJ...x.y.z`), hex runs of 32+ characters, and base64-like runs of 32+
+  characters that mix upper case, lower case and digits (paths starting with `/` are left alone). Accepted
+  over-redaction: commit hashes, container ids, long random ids. Left readable: UUIDs, normal paths, the
+  words "basic" and "token" in sentences.
+- History: a log view is recorded in `status/actions.json` ("View logs shop-api-1 -- 100 lines"), never the
+  text itself: `record()` stores label, target, ok, message and time only. Why record at all: looking at logs
+  can show customer data, so who-looked-when is worth keeping. Viewing the same container again within 10
+  minutes (the Refresh button) updates that one entry ("(viewed 3 times)") instead of adding new ones, so a
+  few refreshes can not push real actions out of the last 50.
+- Locking: logs do NOT take the one-action-at-a-time lock. It is read-only, and the moment you want logs is
+  often while something long runs (a 15-minute backup, a deep clean), which would otherwise answer 409.
+  Instead at most 2 log views run at once per server (`LOGS_PARALLEL`, 409 "too many log views at once" beyond
+  that), so a stuck Docker can not pile up processes. Logs do not re-run the collector.
+- A2 path: the same forward as the other actions (timeout 15 + 30 s). The A1 reads up to 1 MB of the A2's
+  answer (was 100 KB; 64 KB of non-ASCII log text is about 380 KB of JSON) and redacts the forwarded text
+  again, so even an older A2 agent can not leak unredacted text through the A1. Other actions still return
+  only the last 1500 characters of output.
+- Page: logs icon (document) left of the restart icon. The dialog shows "<container> on <server>", the answer
+  ("100 lines -- 17:09:49") and the lines in a monospace box (wraps long lines, scrolls vertically, starts at
+  the newest line at the bottom). Copy uses the clipboard API (falls back to selecting the box and the legacy
+  copy command); Refresh loads again; closing the dialog drops the text from the page and ignores an answer
+  still on its way. The logs fetch does not block the other buttons. Text is only ever set with
+  `textContent`. Checked at 540 px in headless Chrome with synthetic data: no horizontal overflow of the page
+  or the box.
+- CSP: no change. The dialog uses the existing `connect-src 'self'` (`/api/run`), no inline script or style,
+  and the clipboard API needs no CSP directive.
+
+### Install
+
+No Caddy change, no config change, no new systemd unit.
+
+```bash
+# both servers: collector + rules + agent
+#   copy collect.py, rules.py, agent.py to /srv/ops/
+sudo systemctl restart ops-agent      # new "logs" action (the A2 must have it too, or A2 logs answer "unknown action")
+python3 /srv/ops/collect.py /srv/ops/config.json && python3 -m json.tool /srv/ops/status/certs.json
+# A1 only: the page
+#   copy www/app.js, www/rules.js, www/style.css, www/index.html to /srv/ops/www/
+```
+
+The collector timer picks up the new `collect.py` at its next run; `status/certs.json` is created there
+(`ops-collect.service` and `ops-agent.service` already may write `/srv/ops/status`). The servers already make
+HTTPS requests to these hostnames every minute, so the handshake needs no firewall change.
+
+### Limits
+
+- Redaction is best effort: a secret in an unusual shape (a bare password with no key name, a short token, a
+  secret split over two lines) is shown. The logs are for the owner's own eyes on a signed-in page; do not
+  paste copied logs anywhere public without reading them.
+- The handshake time on the servers was not measured (UNCERTAIN: expected tens of milliseconds per host from
+  the server to its own public name; with the 6 h cache it is a few handshakes a day either way).
+- An expired certificate is reported through the site check (down), not as `cert:<host>`, because a verified
+  handshake can not read the date of a certificate it rejects.
+
+Tests: `test/test_collect.py` (+11: targets, one handshake per host, 6 h reuse with days still counting down,
+failure retried after 10 min, broken state file, site entries, unwritable state file, collector hook, a real
+handshake against a local TLS server with an openssl-made certificate (skipped only where no openssl binary exists), non-TLS server, nothing listening),
+`test/test_agent.py` (+16: redaction shapes, lines left alone, idempotent, cap keeps newest lines, redact before
+cut, stdout/stderr merge and bad bytes, allow list, never stored in history, failures, works while another
+action runs, at most 2 at once, history merge, forwarded logs redacted again, HTTP answer, a 64 KB non-ASCII
+log through a real forward), `test/test_alert.py` (+1: cert warn -> bad -> fixed messages),
+`test/test_rules.py` (+1: texts), `test/rules.test.mjs` (+1) and 8 new shared cases (30 in all).
+All Python 161, Node 60.

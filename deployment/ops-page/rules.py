@@ -19,6 +19,8 @@ LIMITS = {
     "recent_restart_ms": 60 * 60 * 1000,
     "backup_warn_ms": 26 * 60 * 60 * 1000,  # daily backup: one missed run + slack
     "backup_bad_ms": 50 * 60 * 60 * 1000,
+    "cert_warn_days": 14,  # Caddy renews at about 30 days left, so under 14 means renewal keeps failing
+    "cert_bad_days": 5,
 }
 LEVELS = ["ok", "warn", "bad"]
 
@@ -86,6 +88,27 @@ def backup_level(b, now_ms, limits=LIMITS):
     return "ok"
 
 
+def cert_level(days, limits=LIMITS):
+    """Days left on a site's TLS certificate -> ok / warn (under 14) / bad (under 5); not a number -> None."""
+    if isinstance(days, bool) or not isinstance(days, (int, float)) or days != days:  # days != days: NaN
+        return None
+    if days < limits["cert_bad_days"]:
+        return "bad"
+    if days < limits["cert_warn_days"]:
+        return "warn"
+    return "ok"
+
+
+def cert_text(host, days):
+    import math
+    if days <= 0:
+        return "Certificate for %s has expired" % host
+    n = int(math.floor(days))
+    if n < 1:
+        return "Certificate for %s expires within a day" % host
+    return "Certificate for %s expires in %d day%s" % (host, n, "" if n == 1 else "s")
+
+
 def format_bytes(n):
     if n is None:
         return "-"
@@ -150,6 +173,15 @@ def evaluate(st, now_ms, limits=LIMITS):
             add("bad", "site:" + s["name"], "%s down (%s)" % (s["name"], detail))
         elif lvl == "warn":
             add("warn", "site:" + s["name"], "%s slow (%s ms)" % (s["name"], s["ms"]))
+
+    cert_hosts = set()  # two sites on one host share one certificate: one problem per host
+    for s in st.get("sites") or []:
+        lvl = cert_level(s.get("cert_days"), limits)
+        if lvl is None or not s.get("cert_host") or s["cert_host"] in cert_hosts:
+            continue
+        cert_hosts.add(s["cert_host"])
+        if lvl != "ok":
+            add(lvl, "cert:" + s["cert_host"], cert_text(s["cert_host"], s["cert_days"]))
 
     cache = next((r for r in st.get("docker_df") or [] if r.get("type") == "Build Cache"), None)
     if cache and (cache.get("size_bytes") or 0) >= limits["build_cache_warn_bytes"]:

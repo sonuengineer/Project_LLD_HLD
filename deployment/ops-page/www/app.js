@@ -9,6 +9,7 @@ import {
   formatDuration,
   formatAge,
   backupLevel,
+  certLevel,
 } from "./rules.js";
 import { series, downsample, stats, uptime, formatUptime, siteNames, timeline, sparklineSvg, timelineSvg } from "./charts.js";
 
@@ -83,6 +84,7 @@ const ICONS = {
   clock: "M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z",
   database: "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3",
   bell: "M6 8a6 6 0 0 1 12 0c0 7 3 8 3 8H3s3-1 3-8M10 20a2 2 0 0 0 4 0",
+  logs: "M6 3h9l4 4v14H6zM15 3v4h4M9 11h7M9 15h7M9 19h4",
 };
 
 function icon(name, cls = "icon") {
@@ -215,6 +217,97 @@ function actionButton(server, action, { compact = false, target = null } = {}) {
   );
   return btn;
 }
+
+// ---------- container logs ----------
+// The logs icon next to a restart icon (same allow list). Read-only: it does not use state.running, so it works
+// while another action runs. The agent redacts the lines; they go into the page with textContent only and are
+// dropped from the page when the dialog closes.
+
+const logs = {
+  dialog: document.getElementById("logs"),
+  title: document.getElementById("logs-title"),
+  meta: document.getElementById("logs-meta"),
+  text: document.getElementById("logs-text"),
+  copy: document.getElementById("logs-copy"),
+  refresh: document.getElementById("logs-refresh"),
+  server: null,
+  target: null,
+  seq: 0,
+};
+
+function logsButton(server, name) {
+  return el("button", { type: "button", class: "icon-btn", title: `Logs of ${name}`, "aria-label": `Logs of ${name}`, onclick: () => openLogs(server, name) }, icon("logs"));
+}
+
+function openLogs(server, target) {
+  logs.server = server;
+  logs.target = target;
+  logs.title.textContent = `${target} on ${server}`;
+  logs.text.textContent = "";
+  logs.copy.disabled = true;
+  logs.dialog.showModal();
+  loadLogs();
+}
+
+async function loadLogs() {
+  const seq = ++logs.seq;
+  logs.refresh.disabled = true;
+  logs.meta.className = "muted small";
+  logs.meta.textContent = "Loading...";
+  let ok = false;
+  let message = "";
+  let output = "";
+  try {
+    const res = await fetch("api/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Ops-Request": "1" },
+      body: JSON.stringify({ server: logs.server, action: "logs", target: logs.target }),
+    });
+    if (res.status === 401) {
+      toLogin();
+      return;
+    }
+    const data = await res.json().catch(() => ({ ok: false, message: `HTTP ${res.status}` }));
+    ok = Boolean(data.ok);
+    message = data.message || `HTTP ${res.status}`;
+    output = typeof data.output === "string" ? data.output : "";
+  } catch {
+    message = "Could not reach the agent";
+  }
+  if (seq !== logs.seq) return; // closed, or a newer load started
+  logs.text.textContent = output || (ok ? "(no log lines)" : "");
+  logs.meta.className = ok ? "muted small" : "small logs-fail";
+  logs.meta.textContent = `${ok ? message : `Failed: ${message}`} -- ${new Date().toLocaleTimeString()}`;
+  logs.refresh.disabled = false;
+  logs.copy.disabled = !output;
+  logs.text.scrollTop = logs.text.scrollHeight; // newest lines are at the bottom
+}
+
+logs.refresh.addEventListener("click", loadLogs);
+document.getElementById("logs-close").addEventListener("click", () => logs.dialog.close());
+logs.dialog.addEventListener("close", () => {
+  logs.seq += 1; // an answer still on its way is dropped
+  logs.text.textContent = "";
+  logs.refresh.disabled = false;
+});
+logs.copy.addEventListener("click", async () => {
+  const text = logs.text.textContent;
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    copied = true;
+  } catch {
+    // older browsers: select the box and use the legacy copy command
+    const range = document.createRange();
+    range.selectNodeContents(logs.text);
+    const sel = getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    copied = document.execCommand("copy");
+  }
+  logs.copy.textContent = copied ? "Copied" : "Select and copy";
+  setTimeout(() => (logs.copy.textContent = "Copy"), 2000);
+});
 
 // ---------- history ----------
 // "Last 24 hours" in each server card: sparklines (memory, load, disk) and site uptime with a timeline bar, from
@@ -493,7 +586,7 @@ function serverCard(def, st) {
           st.sites.map((s) => {
             const lvl = siteLevel(s);
             const name = s.open ? el("a", { href: s.open, target: "_blank", rel: "noopener noreferrer" }, s.name, icon("external", "icon tiny")) : s.name;
-            return el("li", {}, dot(lvl), el("span", { class: "grow" }, name), el("span", { class: `code ${lvl}` }, s.status ?? "error"), el("span", { class: "num muted" }, `${s.ms} ms`));
+            return el("li", {}, dot(lvl), el("span", { class: "grow" }, name), certTag(s), el("span", { class: `code ${lvl}` }, s.status ?? "error"), el("span", { class: "num muted" }, `${s.ms} ms`));
           }),
         ),
       ),
@@ -525,6 +618,7 @@ function serverCard(def, st) {
                 el("div", { class: "cname" }, c.name, c.health ? el("span", { class: `tag ${c.health === "healthy" ? "ok" : "warn"}` }, c.health) : null, c.restarts ? el("span", { class: "tag warn" }, `${c.restarts} restarts`) : null),
                 el("div", { class: "cfacts", title: c.mem_usage || "" }, facts),
               ),
+              allow.has(c.name) ? logsButton(def.id, c.name) : null,
               allow.has(c.name) ? actionButton(def.id, "restart", { compact: true, target: c.name }) : null,
             );
           }),
@@ -543,6 +637,16 @@ function serverCard(def, st) {
     card.append(block("Docker disk", el("ul", { class: "rows" }, st.docker_df.map((r) => el("li", {}, el("span", { class: "grow" }, r.type), el("span", { class: "muted small" }, `${r.active}/${r.total} in use`), el("span", { class: "num" }, formatBytes(r.size_bytes)))))));
   }
   return card;
+}
+
+// "cert 62 d" in a site row (https sites only): muted while fine, amber / red under 14 / 5 days.
+function certTag(s) {
+  if (!("cert_days" in s)) return null;
+  const lvl = certLevel(s.cert_days);
+  if (lvl == null) return el("span", { class: "cert none", title: `Certificate not checked: ${s.cert_error || "unknown"}` }, "cert ?");
+  const d = Math.floor(s.cert_days);
+  const title = `TLS certificate of ${s.cert_host}: ${d} days left. Caddy renews it at about 30 days left.`;
+  return el("span", { class: `cert ${lvl}`, title }, s.cert_days <= 0 ? "cert expired" : `cert ${d} d`);
 }
 
 function block(title, ...body) {

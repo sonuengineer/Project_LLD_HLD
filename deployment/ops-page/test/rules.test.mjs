@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { evaluate, containerLevel, isFinishedJob, siteLevel, backupLevel, formatBytes, formatDuration, formatAge } from "../www/rules.js";
+import { evaluate, containerLevel, isFinishedJob, siteLevel, backupLevel, certLevel, formatBytes, formatDuration, formatAge } from "../www/rules.js";
 
 const NOW = Date.parse("2027-01-01T06:00:00Z");
 
@@ -149,6 +149,23 @@ test("backups: over 26 h old or missing warns, over 50 h is a problem, a failed 
       ["warn", "Last backup run failed: payments: pg_dump exit 1"],
     ],
   );
+});
+
+test("certificates: under 14 days left warns, under 5 is a problem, no number is no verdict", () => {
+  assert.equal(certLevel(62), "ok");
+  assert.equal(certLevel(14), "ok");
+  assert.equal(certLevel(13.9), "warn");
+  assert.equal(certLevel(5), "warn");
+  assert.equal(certLevel(4.99), "bad");
+  assert.equal(certLevel(-1), "bad");
+  assert.equal(certLevel(null), null);
+  assert.equal(certLevel(undefined), null);
+  const text = (days) =>
+    evaluate(healthy({ sites: [{ name: "Shop", status: 200, ms: 5, error: null, cert_host: "shop.test", cert_days: days }] }), NOW).problems.map((p) => p.text);
+  assert.deepEqual(text(9.7), ["Certificate for shop.test expires in 9 days"]);
+  assert.deepEqual(text(1.2), ["Certificate for shop.test expires in 1 day"]);
+  assert.deepEqual(text(0.4), ["Certificate for shop.test expires within a day"]);
+  assert.deepEqual(text(-2), ["Certificate for shop.test has expired"]);
 });
 
 test("the worst problem decides the level", () => {
