@@ -1,0 +1,123 @@
+// What counts as fine, worth a look, or a problem. Pure functions: no DOM, so node --test can check them.
+
+export const LIMITS = {
+  staleMs: 3 * 60 * 1000, // no report for 3 minutes = the collector or the server is down
+  diskWarnPct: 80,
+  diskBadPct: 90,
+  memWarnPct: 10, // available memory below 10 % of total
+  memBadPct: 5,
+  loadWarnPerCpu: 2,
+  containerMemWarnPct: 90, // of the container's limit (or of the host when it has none)
+  siteSlowMs: 3000,
+  buildCacheWarnBytes: 5 * 1000 ** 3,
+  recentRestartMs: 60 * 60 * 1000, // started less than an hour ago
+};
+
+export const LEVELS = ["ok", "warn", "bad"];
+
+function worst(a, b) {
+  return LEVELS.indexOf(b) > LEVELS.indexOf(a) ? b : a;
+}
+
+// A one-off job (migrate, init) that finished with exit code 0 is fine.
+export function isFinishedJob(c) {
+  return c.state === "exited" && c.exit_code === 0;
+}
+
+export function containerLevel(c, nowMs, limits = LIMITS) {
+  if (isFinishedJob(c)) return "ok";
+  if (c.state !== "running") return "bad";
+  if (c.health === "unhealthy") return "bad";
+  if (c.health === "starting") return "warn";
+  if (c.mem_pct != null && c.mem_pct >= limits.containerMemWarnPct) return "warn";
+  const started = Date.parse(c.started_at || "");
+  if (!Number.isNaN(started) && nowMs - started < limits.recentRestartMs && (c.restarts ?? 0) > 0) return "warn";
+  return "ok";
+}
+
+export function siteLevel(s, limits = LIMITS) {
+  if (s.error || s.status == null || s.status >= 400) return "bad";
+  if (s.ms > limits.siteSlowMs) return "warn";
+  return "ok";
+}
+
+// One server's JSON -> { level, problems: [{ level, text }] }.
+export function evaluate(st, nowMs, limits = LIMITS) {
+  const problems = [];
+  const add = (level, text) => problems.push({ level, text });
+
+  if (!st) return { level: "bad", problems: [{ level: "bad", text: "No status file yet" }] };
+
+  const age = nowMs - st.collected_at_ms;
+  if (age > limits.staleMs) add("bad", `No report for ${Math.round(age / 60000)} min`);
+
+  const d = st.disk;
+  if (d) {
+    if (d.used_pct >= limits.diskBadPct) add("bad", `Disk ${d.used_pct}% full`);
+    else if (d.used_pct >= limits.diskWarnPct) add("warn", `Disk ${d.used_pct}% full`);
+  }
+
+  const m = st.memory;
+  if (m && m.total_mb > 0) {
+    const availPct = (m.available_mb * 100) / m.total_mb;
+    if (availPct < limits.memBadPct) add("bad", `Only ${Math.round(availPct)}% memory free`);
+    else if (availPct < limits.memWarnPct) add("warn", `Only ${Math.round(availPct)}% memory free`);
+  }
+
+  if (st.load && st.cpus && st.load[1] / st.cpus > limits.loadWarnPerCpu) {
+    add("warn", `High load ${st.load[1]} on ${st.cpus} CPUs`);
+  }
+
+  for (const c of st.containers || []) {
+    const lvl = containerLevel(c, nowMs, limits);
+    if (lvl === "ok") continue;
+    const stopped = c.exit_code != null ? `${c.state} (code ${c.exit_code})` : c.state;
+    let why = c.state !== "running" ? stopped : c.health === "unhealthy" || c.health === "starting" ? c.health : "";
+    if (!why && c.mem_pct >= limits.containerMemWarnPct) why = `memory ${c.mem_pct}% of limit`;
+    if (!why) why = "restarted recently";
+    add(lvl, `${c.name}: ${why}`);
+  }
+
+  for (const s of st.sites || []) {
+    const lvl = siteLevel(s, limits);
+    if (lvl === "bad") add("bad", `${s.name} down (${s.status ?? s.error})`);
+    else if (lvl === "warn") add("warn", `${s.name} slow (${s.ms} ms)`);
+  }
+
+  const cache = (st.docker_df || []).find((r) => r.type === "Build Cache");
+  if (cache && cache.size_bytes >= limits.buildCacheWarnBytes) {
+    add("warn", `Build cache ${formatBytes(cache.size_bytes)}`);
+  }
+
+  for (const e of st.errors || []) add("warn", `Collector: ${e}`);
+
+  const level = problems.reduce((acc, p) => worst(acc, p.level), "ok");
+  return { level, problems };
+}
+
+export function formatBytes(n) {
+  if (n == null) return "-";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  let v = n;
+  while (v >= 1000 && i < units.length - 1) {
+    v /= 1000;
+    i += 1;
+  }
+  return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+
+export function formatDuration(seconds) {
+  if (seconds == null) return "-";
+  const d = Math.floor(seconds / 86400);
+  const h = Math.floor((seconds % 86400) / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+export function formatAge(ms) {
+  if (ms < 60000) return `${Math.max(0, Math.round(ms / 1000))} s ago`;
+  return `${formatDuration(Math.round(ms / 1000))} ago`;
+}
