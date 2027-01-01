@@ -5,8 +5,9 @@ Listens on 127.0.0.1 only; Caddy is the only way in. There is no free command: a
 ACTIONS, and the only argument any action takes is a container name that must be on the server's
 restart_allow list. Each action runs as a fixed argument list (no shell). One action at a time per server.
 
-On the A1 the agent also forwards actions meant for the A2 to the A2 agent (HTTPS, Bearer token) and keeps
-the action history that the page shows. After every action the collector runs, so the page sees the result
+On the A1 the agent also forwards actions meant for the A2 to the A2 agent (HTTPS, Bearer token), keeps
+the action history that the page shows, and handles the login (auth.py: /auth/login, /auth/logout, and
+/auth/check which Caddy asks before serving anything else). After every action the collector runs, so the page sees the result
 at once.
 
 Usage: python3 agent.py /srv/ops/config.json
@@ -20,11 +21,13 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import collect
+from auth import Auth, clear_cookie, safe_next, set_cookie
 
 ACTIONS = {
     "refresh": {"label": "Refresh now", "cmd": None, "timeout": 90},
@@ -200,49 +203,110 @@ class _AnyList:
         return True
 
 
-def make_handler(agent, token, path, origin):
+def make_handler(agent, token, path, origin, auth=None):
+    """HTTP front of the agent. auth (A1 only) adds /auth/login, /auth/logout and /auth/check."""
     expected = "Bearer " + token
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "ops-agent"
         sys_version = ""
 
-        def reply(self, status, data):
+        def reply(self, status, data, headers=()):
             body = json.dumps(data).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            for k, v in headers:
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
-        def do_GET(self):
-            self.reply(405, {"ok": False, "message": "POST only"})
+        def token_ok(self):
+            if hmac.compare_digest(self.headers.get("Authorization", ""), expected):
+                return True
+            self.reply(401, {"ok": False, "message": "not allowed"})
+            return False
 
-        def do_POST(self):
-            if self.path != path:
-                return self.reply(404, {"ok": False, "message": "not found"})
-            if not hmac.compare_digest(self.headers.get("Authorization", ""), expected):
-                return self.reply(401, {"ok": False, "message": "not allowed"})
-            if origin is not None:
-                # the browser sends the basic-auth login by itself, so a page on another site could post here;
-                # a custom header forces a CORS preflight (which nobody answers) and Origin names the caller
-                if self.headers.get("Origin") != origin or self.headers.get("X-Ops-Request") != "1":
-                    return self.reply(403, {"ok": False, "message": "request not from the ops page"})
+        def from_page(self):
+            """The browser adds cookies by itself, so a page on another site could post here; a custom header
+            forces a CORS preflight (which nobody answers) and Origin names the caller."""
+            if origin is None:
+                return True
+            if self.headers.get("Origin") == origin and self.headers.get("X-Ops-Request") == "1":
+                return True
+            self.reply(403, {"ok": False, "message": "request not from the ops page"})
+            return False
+
+        def json_body(self):
             if not (self.headers.get("Content-Type") or "").startswith("application/json"):
-                return self.reply(415, {"ok": False, "message": "JSON only"})
+                self.reply(415, {"ok": False, "message": "JSON only"})
+                return None
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
             if length <= 0 or length > MAX_BODY:
-                return self.reply(400, {"ok": False, "message": "bad body"})
+                self.reply(400, {"ok": False, "message": "bad body"})
+                return None
             try:
                 data = json.loads(self.rfile.read(length))
                 if not isinstance(data, dict):
                     raise ValueError
             except ValueError:
-                return self.reply(400, {"ok": False, "message": "bad JSON"})
+                self.reply(400, {"ok": False, "message": "bad JSON"})
+                return None
+            return data
+
+        def client_ip(self):
+            # Caddy sets X-Forwarded-For to the real client address (incoming values are not trusted)
+            return (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
+
+        def do_GET(self):
+            if auth is not None and self.path == "/auth/check":
+                if not self.token_ok():
+                    return
+                return self.auth_check()
+            self.reply(405, {"ok": False, "message": "POST only"})
+
+        def auth_check(self):
+            """Caddy forward_auth: 200 lets the request through; anything else goes back to the browser."""
+            user = auth.user_from_cookie_header(self.headers.get("Cookie"))
+            if user:
+                return self.reply(200, {"ok": True}, [("X-Ops-User", user)])
+            uri = self.headers.get("X-Forwarded-Uri") or "/"
+            if uri.startswith("/api/") or uri.startswith("/status/"):
+                return self.reply(401, {"ok": False, "message": "login needed"})
+            target = "/login"
+            nxt = safe_next(uri)
+            if nxt != "/":
+                target += "?next=" + urllib.parse.quote(nxt, safe="")
+            self.reply(302, {"ok": False, "message": "login needed"}, [("Location", target)])
+
+        def do_POST(self):
+            if auth is not None and self.path in ("/auth/login", "/auth/logout"):
+                if not (self.token_ok() and self.from_page()):
+                    return
+                if self.path == "/auth/logout":
+                    return self.reply(200, {"ok": True}, [("Set-Cookie", clear_cookie())])
+                data = self.json_body()
+                if data is None:
+                    return
+                status, body, session, max_age = auth.login(
+                    data.get("username"), data.get("password"), self.client_ip(), bool(data.get("remember")))
+                headers = [("Set-Cookie", set_cookie(session, max_age))] if session else []
+                if session:
+                    body["next"] = safe_next(data.get("next"))
+                sys.stderr.write("ops-agent: login %s for %r from %s\n" % (
+                    "ok" if session else "refused (%d)" % status, str(data.get("username"))[:40], self.client_ip()))
+                return self.reply(status, body, headers)
+            if self.path != path:
+                return self.reply(404, {"ok": False, "message": "not found"})
+            if not (self.token_ok() and self.from_page()):
+                return
+            data = self.json_body()
+            if data is None:
+                return
             server = data.get("server", agent.name)
             action = data.get("action")
             target = data.get("target") or None
@@ -271,7 +335,8 @@ def main(argv):
         cfg = json.load(f)
     acfg = cfg["agent"]
     agent = Agent(cfg)
-    handler = make_handler(agent, read_token(acfg["token_file"]), acfg["path"], acfg.get("origin"))
+    auth = Auth(acfg["auth"]) if acfg.get("auth") else None
+    handler = make_handler(agent, read_token(acfg["token_file"]), acfg["path"], acfg.get("origin"), auth)
     httpd = ThreadingHTTPServer(("127.0.0.1", acfg["port"]), handler)
     print("ops-agent: %s listening on 127.0.0.1:%d%s" % (cfg["server"], acfg["port"], acfg["path"]),
           file=sys.stderr)

@@ -5,8 +5,8 @@ One page, usable from a phone, that shows whether `portfolio-a1` and `portfolio-
 sites, and the Mirvo Postgres database sizes. It links to every hosted app, and since step 2 (10.7) it has
 buttons for a fixed list of maintenance jobs.
 
-- URL: https://servers.mirvo-demo.duckdns.org (login `ops`; the password is in the owner's local notes file,
-  not in this repo)
+- URL: https://servers.mirvo-demo.duckdns.org (sign-in page, user `sonuengineer`; the password is in the
+  owner's local notes file, not in this repo)
 - Code: `deployment/ops-page/`
 - Installed 2027-01-01 (step 1, read-only); step 2 (buttons, live app links, new design) the same day.
 
@@ -16,7 +16,7 @@ buttons for a fixed list of maintenance jobs.
 A2: ops-collect.timer (every 60 s) -> collect.py -> /srv/ops/status/a2.json
     Caddy (voiceagnet.duckdns.org) serves /_ops/status.json ONLY with the right Bearer token
 A1: ops-collect.timer (every 60 s) -> collect.py -> pulls a2.json (token) + writes /srv/ops/status/a1.json
-    Caddy site servers.mirvo-demo.duckdns.org, basic auth -> /srv/ops/www (page) + /status/*.json
+    Caddy site servers.mirvo-demo.duckdns.org, sign-in page + session cookie (10.8) -> /srv/ops/www + /status/*.json
 Phone -> page -> reads status/a1.json + status/a2.json every 30 s, decides ok / warn / bad in rules.js
 ```
 
@@ -59,7 +59,8 @@ One-off jobs that finished with exit code 0 (`mirvo-migrate-1`, `mirvo-payments-
 | both | `/etc/systemd/system/ops-collect.{service,timer}` | `ops-page/systemd/` | root, 644 |
 | A1 | `/srv/ops/www/` | the page (`ops-page/www/`) | ubuntu, 644 |
 | A1 | `/srv/ops/pull-token` | token for A2's JSON | ubuntu, 600 |
-| A1 | `/etc/caddy/servers.caddy` | site block with the bcrypt password hash; imported at the end of the Caddyfile | root:caddy, 640 |
+| A1 | `/etc/caddy/servers.caddy` | site block (sign-in routes, forward_auth, agent token); imported at the end of the Caddyfile | root:caddy, 640 |
+| A1 | `/srv/ops/login.json`, `/srv/ops/session-secret` | password hash (scrypt) and cookie signing key (10.8) | ubuntu, 600 |
 | A2 | `/etc/caddy/ops-pull.caddy` | token matcher; imported as the first line inside the `voiceagnet.duckdns.org` block | root:caddy, 640 |
 
 Caddyfile backups taken before the change: A1 `/etc/caddy/Caddyfile.bak-20270101*`, A2
@@ -99,8 +100,7 @@ Checked after install (2027-01-01):
 - Page or rules: edit `ops-page/www/`, run the tests, copy the files to `/srv/ops/www/` on the A1. No reload.
 - Collector: edit, test, copy `collect.py` to both servers. The next timer run uses it.
 - A site to check: edit the server's config JSON and copy it as `/srv/ops/config.json`.
-- New password: `caddy hash-password` on the A1, replace the hash in `/etc/caddy/servers.caddy`, validate,
-  reload.
+- New password: see 10.8 (`auth.py set-password`, then restart `ops-agent`).
 
 ## 10.5 Remove it again
 
@@ -180,3 +180,37 @@ Checked after install (2027-01-01, through the public URL with the login):
 Remove step 2 only: `sudo systemctl disable --now ops-agent` on both, delete the `handle /api/*` block from
 `servers.caddy` and the `@ops_run` part from `ops-pull.caddy`, validate, reload. Section 10.5 removes
 everything.
+
+## 10.8 Sign-in page instead of the browser login box
+
+Until 10.8 the site used Caddy `basic_auth`, which shows the browser's own grey login box and has no sign-out.
+Now:
+
+```
+/login, /login.js, /login.css    public (the form)
+/auth/login, /auth/logout        public, go to the A1 agent (auth.py)
+everything else                  Caddy forward_auth -> agent /auth/check
+                                   valid cookie -> served
+                                   no cookie    -> page: 302 /login?next=...   status / api: 401
+```
+
+- Password: scrypt (n=2^14, r=8, p=1, random salt) in `/srv/ops/login.json` (600). User `sonuengineer`.
+  Change it on the A1: `echo -n 'NEW PASSWORD' | python3 /srv/ops/auth.py set-password /srv/ops/login.json
+  sonuengineer` (at least 12 characters), then `sudo systemctl restart ops-agent` (the file is read at start).
+- Session: `ops_session` cookie = payload (user, expiry) + HMAC-SHA256 with `/srv/ops/session-secret` (600).
+  HttpOnly, Secure, SameSite=Strict; 12 hours, or 30 days with "Keep me signed in". Nothing is stored on the
+  server, so "sign everybody out" = `python3 /srv/ops/auth.py new-secret /srv/ops/session-secret` and restart.
+- Rate limit: 5 wrong tries per client IP in 15 minutes, 30 for all IPs together; then 429 with the wait.
+  An unknown user name costs the same scrypt time as a wrong password and gets the same answer.
+- The login and logout POSTs need the page's Origin and `X-Ops-Request: 1` like the buttons (no login CSRF).
+  After login the agent only redirects to a path on this site (`safe_next`).
+- Sign-out button on the page; a 401 while using the page (session ran out) sends you to the sign-in page and
+  back to where you were after.
+
+Tests: `test/test_auth.py` (23): hash, forged / tampered / expired cookies, rate limit (per IP, total, reset on
+success), redirect targets, the `/auth/*` routes as Caddy calls them, the command line. All Python tests: 59.
+
+Checked live (2027-01-01): no session -> `/` 302 to `/login`, status 401, api 401, the old basic-auth login
+401; wrong password, old user name `ops` 401; login from another Origin 403; right login 200 with the cookie
+flags above; with the cookie page / status / actions / a forwarded A2 refresh all 200; forged cookie 401;
+NeoCBS, Mirvo, voice hub 200 after the reload.

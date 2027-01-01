@@ -162,6 +162,11 @@ async function runAction(server, action, target = null) {
       headers: { "Content-Type": "application/json", "X-Ops-Request": "1" },
       body: JSON.stringify({ server, action, target }),
     });
+    if (res.status === 401) {
+      state.running = null;
+      toLogin();
+      return;
+    }
     const data = await res.json().catch(() => ({ ok: false, message: `HTTP ${res.status}` }));
     ok = Boolean(data.ok);
     message = data.message || `HTTP ${res.status}`;
@@ -444,9 +449,18 @@ function render() {
   document.title = `${worst} -- Servers`;
 }
 
+// The session cookie ran out (or was never there): go to the sign-in page and come back here after.
+function toLogin() {
+  location.replace(`/login?next=${encodeURIComponent(location.pathname + location.hash)}`);
+}
+
 async function load(file) {
   try {
     const res = await fetch(file, { cache: "no-store" });
+    if (res.status === 401) {
+      toLogin();
+      return null;
+    }
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -471,6 +485,10 @@ async function refresh() {
 }
 
 document.getElementById("refresh").addEventListener("click", refresh);
+document.getElementById("logout").addEventListener("click", async () => {
+  await fetch("/auth/logout", { method: "POST", headers: { "X-Ops-Request": "1" } }).catch(() => null);
+  location.replace("/login");
+});
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && !state.running) refresh();
 });
