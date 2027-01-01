@@ -485,6 +485,86 @@ async function refresh() {
 }
 
 document.getElementById("refresh").addEventListener("click", refresh);
+// ---------- change password ----------
+
+const pw = {
+  dialog: document.getElementById("pw"),
+  form: document.getElementById("pw-form"),
+  current: document.getElementById("pw-current"),
+  next: document.getElementById("pw-new"),
+  again: document.getElementById("pw-again"),
+  meter: document.getElementById("pw-meter"),
+  hint: document.getElementById("pw-hint"),
+  error: document.getElementById("pw-error"),
+  save: document.getElementById("pw-save"),
+};
+
+// A rough guide only: length and variety. The server enforces the real rule (12+ characters).
+function strength(p) {
+  if (!p) return 0;
+  let score = Math.min(p.length, 24) / 24;
+  const kinds = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((r) => r.test(p)).length;
+  score = score * 0.75 + (kinds / 4) * 0.25;
+  return p.length < 12 ? Math.min(score, 0.3) : score;
+}
+
+pw.next.addEventListener("input", () => {
+  const s = strength(pw.next.value);
+  pw.meter.style.width = `${Math.round(s * 100)}%`;
+  pw.meter.style.background = s < 0.35 ? "var(--bad)" : s < 0.65 ? "var(--warn)" : "var(--ok)";
+  pw.hint.textContent =
+    pw.next.value.length < 12
+      ? `${12 - pw.next.value.length} more characters needed`
+      : s < 0.65
+        ? "OK. Longer is stronger."
+        : "Strong password";
+});
+
+document.getElementById("pw-show").addEventListener("change", (e) => {
+  for (const f of [pw.current, pw.next, pw.again]) f.type = e.target.checked ? "text" : "password";
+});
+
+document.getElementById("pw-open").addEventListener("click", () => {
+  pw.form.reset();
+  for (const f of [pw.current, pw.next, pw.again]) f.type = "password";
+  pw.error.hidden = true;
+  pw.meter.style.width = "0";
+  pw.hint.textContent = "At least 12 characters. A few random words work well.";
+  pw.dialog.showModal();
+  pw.current.focus();
+});
+document.getElementById("pw-cancel").addEventListener("click", () => pw.dialog.close());
+
+pw.form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fail = (text) => {
+    pw.error.textContent = text;
+    pw.error.hidden = false;
+  };
+  pw.error.hidden = true;
+  if (!pw.current.value) return fail("Enter your current password.");
+  if (pw.next.value.length < 12) return fail("New password needs at least 12 characters.");
+  if (pw.next.value !== pw.again.value) return fail("The two new passwords are not the same.");
+  pw.save.disabled = true;
+  try {
+    const res = await fetch("/auth/password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Ops-Request": "1" },
+      body: JSON.stringify({ current: pw.current.value, new: pw.next.value }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
+      pw.dialog.close();
+      toast(true, "Password changed", data.message);
+    } else {
+      fail(data.message || `Could not change it (${res.status}).`);
+    }
+  } catch {
+    fail("Could not reach the server.");
+  }
+  pw.save.disabled = false;
+});
+
 document.getElementById("logout").addEventListener("click", async () => {
   await fetch("/auth/logout", { method: "POST", headers: { "X-Ops-Request": "1" } }).catch(() => null);
   location.replace("/login");

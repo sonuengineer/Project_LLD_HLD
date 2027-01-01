@@ -60,7 +60,7 @@ One-off jobs that finished with exit code 0 (`mirvo-migrate-1`, `mirvo-payments-
 | A1 | `/srv/ops/www/` | the page (`ops-page/www/`) | ubuntu, 644 |
 | A1 | `/srv/ops/pull-token` | token for A2's JSON | ubuntu, 600 |
 | A1 | `/etc/caddy/servers.caddy` | site block (sign-in routes, forward_auth, agent token); imported at the end of the Caddyfile | root:caddy, 640 |
-| A1 | `/srv/ops/login.json`, `/srv/ops/session-secret` | password hash (scrypt) and cookie signing key (10.8) | ubuntu, 600 |
+| A1 | `/srv/ops/auth/login.json`, `/srv/ops/auth/session-secret` | password hash (scrypt) and cookie signing key (10.8); the agent may write this folder (password change) | ubuntu, 600 (folder 700) |
 | A2 | `/etc/caddy/ops-pull.caddy` | token matcher; imported as the first line inside the `voiceagnet.duckdns.org` block | root:caddy, 640 |
 
 Caddyfile backups taken before the change: A1 `/etc/caddy/Caddyfile.bak-20270101*`, A2
@@ -194,12 +194,17 @@ everything else                  Caddy forward_auth -> agent /auth/check
                                    no cookie    -> page: 302 /login?next=...   status / api: 401
 ```
 
-- Password: scrypt (n=2^14, r=8, p=1, random salt) in `/srv/ops/login.json` (600). User `sonuengineer`.
-  Change it on the A1: `echo -n 'NEW PASSWORD' | python3 /srv/ops/auth.py set-password /srv/ops/login.json
-  sonuengineer` (at least 12 characters), then `sudo systemctl restart ops-agent` (the file is read at start).
-- Session: `ops_session` cookie = payload (user, expiry) + HMAC-SHA256 with `/srv/ops/session-secret` (600).
+- Password: scrypt (n=2^14, r=8, p=1, random salt) in `/srv/ops/auth/login.json` (600, folder 700). User
+  `sonuengineer`. Change it on the page: key button at the top -> current password, new password twice
+  (at least 12 characters, not the old one, not containing the user name). The agent writes the new hash and a
+  new session secret, so every other phone and browser is signed out; the device that changed it keeps its
+  session. Wrong current passwords count toward the same 5-per-15-minutes lock.
+  Forgotten password (needs SSH to the A1): `echo -n 'NEW PASSWORD' | python3 /srv/ops/auth.py set-password
+  /srv/ops/auth/login.json sonuengineer`, then `sudo systemctl restart ops-agent`.
+- Session: `ops_session` cookie = payload (user, expiry) + HMAC-SHA256 with `/srv/ops/auth/session-secret` (600).
   HttpOnly, Secure, SameSite=Strict; 12 hours, or 30 days with "Keep me signed in". Nothing is stored on the
-  server, so "sign everybody out" = `python3 /srv/ops/auth.py new-secret /srv/ops/session-secret` and restart.
+  server, so "sign everybody out" = `python3 /srv/ops/auth.py new-secret /srv/ops/auth/session-secret` and
+  restart (a password change does the same).
 - Rate limit: 5 wrong tries per client IP in 15 minutes, 30 for all IPs together; then 429 with the wait.
   An unknown user name costs the same scrypt time as a wrong password and gets the same answer.
 - The login and logout POSTs need the page's Origin and `X-Ops-Request: 1` like the buttons (no login CSRF).
@@ -214,3 +219,10 @@ Checked live (2027-01-01): no session -> `/` 302 to `/login`, status 401, api 40
 401; wrong password, old user name `ops` 401; login from another Origin 403; right login 200 with the cookie
 flags above; with the cookie page / status / actions / a forwarded A2 refresh all 200; forged cookie 401;
 NeoCBS, Mirvo, voice hub 200 after the reload.
+
+Password change on the page (added the same day): route `/auth/password` (session + page Origin + current
+password). `ops-agent.service` now has `ReadWritePaths=/srv/ops/status -/srv/ops/auth`. The agent also reads
+and drops a request body it refuses early, so a refusal does not reset the connection (found by a test on
+Windows). Tests: 63 Python. Checked live: wrong current password 401, too short 400; change to a random
+temporary password: this device stays in, a second signed-in device gets 401, old password 401, new one
+200; changed back the same way; A2 actions still work.

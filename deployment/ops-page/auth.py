@@ -8,6 +8,8 @@ the login page, so without a valid session cookie nothing else is reachable.
 - Session: "<payload>.<HMAC-SHA256>" in an HttpOnly, Secure, SameSite=Strict cookie. The payload holds the
   user and the expiry; nothing is stored on the server. Changing the secret file logs everybody out.
 - Rate limit: 5 wrong tries per IP in 15 minutes, and 30 for all IPs together, then login waits.
+- Change password (signed in, current password needed): new hash written, new signing secret, so every
+  other session ends; the device that changed it gets a fresh cookie.
 
 Command line (on the server):
   python3 auth.py set-password /srv/ops/login.json USERNAME   (password on stdin)
@@ -67,6 +69,11 @@ class Sessions:
 
     def check(self, token):
         """The user name if the token is genuine and not expired, else None."""
+        full = self.check_full(token)
+        return full[0] if full else None
+
+    def check_full(self, token):
+        """(user, expiry) if the token is genuine and not expired, else None."""
         if not token or token.count(".") != 1:
             return None
         payload, sig = token.split(".")
@@ -78,7 +85,7 @@ class Sessions:
             return None
         if not isinstance(data, dict) or not isinstance(data.get("exp"), int) or data["exp"] <= self.clock():
             return None
-        return data.get("u")
+        return data.get("u"), data["exp"]
 
 
 class Limiter:
@@ -125,16 +132,61 @@ def safe_next(value):
     return value[:500]
 
 
+MIN_PASSWORD = 12
+
+
 class Auth:
     def __init__(self, cfg, clock=time.time):
-        with open(cfg["users_file"]) as f:
+        self.users_file = cfg["users_file"]
+        self.secret_file = cfg["secret_file"]
+        self.clock = clock
+        with open(self.users_file) as f:
             users = json.load(f)
         self.users = {u["username"]: u["password"] for u in users["users"]}
-        with open(cfg["secret_file"], "rb") as f:
+        with open(self.secret_file, "rb") as f:
             secret = f.read().strip()
         self.sessions = Sessions(secret, clock)
         self.limiter = Limiter(clock=clock)
         self.dummy = hash_password(secrets.token_hex(8))
+        self.write_lock = threading.Lock()
+
+    def change_password(self, cookie_header, current, new, ip):
+        """Signed-in user changes their own password. -> (status, body, token or None, max_age).
+        On success every other session ends (new signing secret); the caller gets a fresh cookie."""
+        full = self.session_from_cookie_header(cookie_header)
+        if not full:
+            return 401, {"ok": False, "message": "Please sign in again."}, None, 0
+        user, exp = full
+        wait = self.limiter.wait_seconds(ip)
+        if wait:
+            return 429, {"ok": False, "message": "Too many tries. Try again in %d min." % max(1, round(wait / 60))}, \
+                None, 0
+        if not isinstance(current, str) or not isinstance(new, str):
+            return 400, {"ok": False, "message": "Bad request."}, None, 0
+        if not verify_password(current, self.users[user]):
+            self.limiter.fail(ip)
+            return 401, {"ok": False, "message": "Current password is wrong."}, None, 0
+        if len(new) < MIN_PASSWORD:
+            return 400, {"ok": False, "message": "New password needs at least %d characters." % MIN_PASSWORD}, \
+                None, 0
+        if new == current:
+            return 400, {"ok": False, "message": "New password is the same as the old one."}, None, 0
+        if user.lower() in new.lower():
+            return 400, {"ok": False, "message": "New password must not contain the user name."}, None, 0
+        with self.write_lock:
+            rec = hash_password(new)
+            users = dict(self.users)
+            users[user] = rec
+            _write_private(self.users_file, json.dumps(
+                {"users": [{"username": u, "password": p} for u, p in users.items()]}, indent=2))
+            secret = secrets.token_hex(32)
+            _write_private(self.secret_file, secret)
+            self.users = users
+            self.sessions = Sessions(secret.encode(), self.clock)
+        self.limiter.success(ip)
+        max_age = max(60, int(exp - self.clock()))  # keep the time this device had left
+        return 200, {"ok": True, "message": "Password changed. Other devices are signed out."}, \
+            self.sessions.issue(user, max_age), max_age
 
     def login(self, username, password, ip, remember):
         """-> (status, body, token or None, max_age)."""
@@ -153,6 +205,10 @@ class Auth:
         return 200, {"ok": True, "user": username}, self.sessions.issue(username, max_age), max_age
 
     def user_from_cookie_header(self, header):
+        full = self.session_from_cookie_header(header)
+        return full[0] if full else None
+
+    def session_from_cookie_header(self, header):
         if not header:
             return None
         try:
@@ -161,7 +217,10 @@ class Auth:
         except CookieError:
             return None
         morsel = jar.get(COOKIE)
-        return self.sessions.check(morsel.value) if morsel else None
+        full = self.sessions.check_full(morsel.value) if morsel else None
+        if full and full[0] not in self.users:
+            return None
+        return full
 
 
 def set_cookie(token, max_age):
@@ -182,7 +241,7 @@ def _write_private(path, text):
 def main(argv):
     if len(argv) == 4 and argv[1] == "set-password":
         password = sys.stdin.read().strip()
-        if len(password) < 12:
+        if len(password) < MIN_PASSWORD:
             print("password must be at least 12 characters", file=sys.stderr)
             return 1
         try:

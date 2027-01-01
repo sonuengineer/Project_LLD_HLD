@@ -211,7 +211,22 @@ def make_handler(agent, token, path, origin, auth=None):
         server_version = "ops-agent"
         sys_version = ""
 
+        body_read = False
+
+        def drain(self):
+            """Read the request body we are not going to use, so refusing early does not reset the connection."""
+            if self.body_read:
+                return
+            self.body_read = True
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return
+            if 0 < length <= MAX_BODY:
+                self.rfile.read(length)
+
         def reply(self, status, data, headers=()):
+            self.drain()
             body = json.dumps(data).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -249,6 +264,7 @@ def make_handler(agent, token, path, origin, auth=None):
             if length <= 0 or length > MAX_BODY:
                 self.reply(400, {"ok": False, "message": "bad body"})
                 return None
+            self.body_read = True
             try:
                 data = json.loads(self.rfile.read(length))
                 if not isinstance(data, dict):
@@ -284,11 +300,21 @@ def make_handler(agent, token, path, origin, auth=None):
             self.reply(302, {"ok": False, "message": "login needed"}, [("Location", target)])
 
         def do_POST(self):
-            if auth is not None and self.path in ("/auth/login", "/auth/logout"):
+            if auth is not None and self.path in ("/auth/login", "/auth/logout", "/auth/password"):
                 if not (self.token_ok() and self.from_page()):
                     return
                 if self.path == "/auth/logout":
                     return self.reply(200, {"ok": True}, [("Set-Cookie", clear_cookie())])
+                if self.path == "/auth/password":
+                    data = self.json_body()
+                    if data is None:
+                        return
+                    status, body, session, max_age = auth.change_password(
+                        self.headers.get("Cookie"), data.get("current"), data.get("new"), self.client_ip())
+                    sys.stderr.write("ops-agent: password change %s from %s\n" % (
+                        "ok" if session else "refused (%d)" % status, self.client_ip()))
+                    headers = [("Set-Cookie", set_cookie(session, max_age))] if session else []
+                    return self.reply(status, body, headers)
                 data = self.json_body()
                 if data is None:
                     return

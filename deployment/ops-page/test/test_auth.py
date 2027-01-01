@@ -157,6 +157,58 @@ class AuthLogin(unittest.TestCase):
         self.assertIn("Max-Age=0", auth.clear_cookie())
 
 
+class ChangePassword(unittest.TestCase):
+    NEW = "a-brand-new-secret-phrase"
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.clock = Clock()
+        self.a = make_auth(self.dir.name, self.clock)
+        _, _, token, _ = self.a.login("sonuengineer", PASSWORD, "1.1.1.1", True)
+        self.cookie = "ops_session=" + token
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_change_then_only_the_new_password_works_and_other_sessions_end(self):
+        _, _, other_device, _ = self.a.login("sonuengineer", PASSWORD, "2.2.2.2", False)
+        self.clock.t += 3600
+        status, body, token, max_age = self.a.change_password(self.cookie, PASSWORD, self.NEW, "1.1.1.1")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(max_age, 30 * 24 * 3600 - 3600)  # this device keeps the time it had left
+        self.assertEqual(self.a.user_from_cookie_header("ops_session=" + token), "sonuengineer")
+        self.assertIsNone(self.a.user_from_cookie_header(self.cookie))
+        self.assertIsNone(self.a.user_from_cookie_header("ops_session=" + other_device))
+        self.assertEqual(self.a.login("sonuengineer", PASSWORD, "3.3.3.3", False)[0], 401)
+        self.assertEqual(self.a.login("sonuengineer", self.NEW, "3.3.3.3", False)[0], 200)
+        # survives a restart: a new Auth reads the files
+        again = auth.Auth({"users_file": self.a.users_file, "secret_file": self.a.secret_file}, clock=self.clock)
+        self.assertEqual(again.login("sonuengineer", self.NEW, "4.4.4.4", False)[0], 200)
+        self.assertEqual(again.user_from_cookie_header("ops_session=" + token), "sonuengineer")
+        with open(self.a.users_file) as f:
+            self.assertNotIn(self.NEW, f.read())
+
+    def test_refusals_change_nothing(self):
+        cases = [
+            (None, PASSWORD, self.NEW, 401),  # not signed in
+            (self.cookie, "wrong", self.NEW, 401),
+            (self.cookie, PASSWORD, "short", 400),
+            (self.cookie, PASSWORD, PASSWORD, 400),
+            (self.cookie, PASSWORD, "my-SonuEngineer-phrase", 400),
+            (self.cookie, PASSWORD, 12345678901234, 400),
+        ]
+        for cookie, cur, new, status in cases:
+            with self.subTest(new=new, cur=cur):
+                self.assertEqual(self.a.change_password(cookie, cur, new, "1.1.1.9")[0], status)
+        self.assertEqual(self.a.user_from_cookie_header(self.cookie), "sonuengineer")
+        self.assertEqual(self.a.login("sonuengineer", PASSWORD, "5.5.5.5", False)[0], 200)
+
+    def test_wrong_current_password_counts_toward_the_lock(self):
+        for _ in range(5):
+            self.a.change_password(self.cookie, "wrong", self.NEW, "6.6.6.6")
+        self.assertEqual(self.a.change_password(self.cookie, PASSWORD, self.NEW, "6.6.6.6")[0], 429)
+
+
 class AuthRoutes(unittest.TestCase):
     """The agent's /auth/* routes, called the way Caddy calls them."""
 
@@ -231,6 +283,19 @@ class AuthRoutes(unittest.TestCase):
         self.assertEqual(self.call("POST", "/auth/login", {"username": "sonuengineer", "password": PASSWORD},
                                    {"Authorization": None})[0], 401)
         self.assertEqual(self.call("GET", "/auth/check", headers={"Authorization": None})[0], 401)
+
+    def test_change_password_route(self):
+        cookie = self.login()[1]["Set-Cookie"].split(";")[0]
+        status, headers, body = self.call("POST", "/auth/password",
+                                          {"current": PASSWORD, "new": "another-long-phrase"},
+                                          {"Cookie": cookie, "X-Forwarded-For": "203.0.113.7"})
+        self.assertEqual(status, 200, body)
+        new_cookie = headers["Set-Cookie"].split(";")[0]
+        self.assertNotEqual(new_cookie, cookie)
+        self.assertEqual(self.call("GET", "/auth/check", headers={"Cookie": cookie, "X-Forwarded-Uri": "/"})[0], 302)
+        self.assertEqual(self.call("GET", "/auth/check", headers={"Cookie": new_cookie})[0], 200)
+        self.assertEqual(self.call("POST", "/auth/password", {"current": "x", "new": "y" * 20},
+                                   {"Cookie": new_cookie, "Origin": "https://evil.test"})[0], 403)
 
     def test_logout_clears_the_cookie(self):
         status, headers, _ = self.call("POST", "/auth/logout", {})
