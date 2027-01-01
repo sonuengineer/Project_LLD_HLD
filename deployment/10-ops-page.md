@@ -252,3 +252,230 @@ message; then on the A1 `python3 /srv/ops/alert.py setup TOKEN_FILE /srv/ops/aut
 chat, writes the file and sends a hello message; the same file is copied to the A2.
 
 Tests: `test/test_alert.py` (15) and `test/test_rules.py` (4); all Python 82, Node 31.
+
+## 10.10 Database backups
+
+```
+A1: ops-backup.timer (daily 21:30 UTC = 03:00 IST) -> backup.py -> /srv/ops/backups/<db>-YYYYmmdd-HHMMSS.dump
+                                                               -> /srv/ops/status/backups.json (summary)
+    collector (every minute) -> copies a small part of backups.json into a1.json under "backups"
+    page: "Backups" block in the A1 card + "Back up now" button (agent action backup-now, same code in-process)
+```
+
+What one run does (`backup.py`, standard library only, fixed argument lists, no shell):
+
+1. Takes the lock `/srv/ops/backups/.backup.lock` (flock). A second run (timer + button at the same time)
+   is refused with "another backup is already running" and changes nothing. Temp files left by a killed run
+   are removed.
+2. Per database in `backups.postgres[].databases`: refuses (error, nothing dumped) when the free disk is
+   below `min_free_gb` or below twice the size of that database's last dump.
+3. `docker exec mirvo-postgres-1 pg_dump -U postgres -Fc <db>` with its output going straight into a temp
+   file `.<name>.<pid>.tmp` in the backup folder (mode 600; the dump never passes through memory).
+4. Verify: `docker exec -i mirvo-postgres-1 pg_restore --list` reads that file on stdin; it must exit 0 and
+   list at least one entry. Only then is the file renamed to `<db>-YYYYmmdd-HHMMSS.dump` (UTC, the time the
+   dump started). So every file with that name is a verified dump; anything else is deleted.
+5. After a good dump the oldest are removed until `keep` (3) are left. A failed dump or verify removes
+   nothing, so the newest good dump always stays.
+6. Writes `status/backups.json` (schema 1): per database `last_good` (file, bytes, at, verified), `kept`
+   (list), `last_attempt_at`, `last_error`; and `last_run` (started_at, finished_at, ms, ok, error). File
+   names and sizes only. The dumps are in `/srv/ops/backups`, which is not under `/srv/ops/status` and not
+   served by Caddy.
+
+Config (`config.a1.json` only; the A2 has no `backups` section, so no block, no button, and the agent answers
+"backups are not configured on A2"):
+
+```json
+"backups": {"dir": "/srv/ops/backups", "keep": 3, "min_free_gb": 5, "timeout_s": 600,
+            "postgres": [{"container": "mirvo-postgres-1", "user": "postgres", "databases": ["mirvo", "payments"]}]}
+```
+
+`timeout_s` is per command (pg_dump, then pg_restore --list); a command that runs longer is killed and that
+database counts as failed. Container, user and database names must match `^[A-Za-z0-9_][A-Za-z0-9_.-]*$`,
+so none can be read as an option.
+
+Rules (`rules.py` and `www/rules.js`, same cases in `test/fixtures/rules-cases.json`), only when a status has
+`backups`:
+
+| Key | Level | When |
+|---|---|---|
+| `backup:<db>` | warn | last good dump older than 26 h, or none yet ("No backup of mirvo yet") |
+| `backup:<db>` | bad | last good dump older than 50 h |
+| `backup-error` | warn | the last run had an error ("Last backup run failed: ...") |
+
+So the Telegram alerts (10.9) also report a missed or failed backup.
+
+Button: "Back up now" in the A1 card's Backups block (with a confirm). Agent action `backup-now`, no command
+of its own: it calls `backup.run_now(cfg)` inside the agent, honours the agent's one-action-at-a-time lock
+(409) and the backup lock, then runs the collector. Answer e.g. "mirvo 152 MB, payments 38 MB", or
+"payments failed: verify: pg_restore --list exit 1, mirvo 152 MB". Recorded in the history as "Back up
+databases now". If the phone gives up waiting, the run still finishes and lands in the history and the card.
+
+### Install on the A1
+
+```bash
+sudo install -d -o ubuntu -g ubuntu -m 700 /srv/ops/backups
+# copy backup.py, collect.py, agent.py, rules.py, config.a1.json (as /srv/ops/config.json) and www/ to /srv/ops
+python3 /srv/ops/backup.py /srv/ops/config.json; echo "exit $?"      # 0 = all dumped and verified
+ls -l /srv/ops/backups && python3 -m json.tool /srv/ops/status/backups.json
+sudo cp ops-backup.service ops-backup.timer ops-agent.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ops-backup.timer
+sudo systemctl restart ops-agent          # new action + ReadWritePaths now includes -/srv/ops/backups
+systemctl list-timers ops-backup.timer    # next run 21:30 UTC
+```
+
+`ops-backup.service`: oneshot, `User=ubuntu`, `SupplementaryGroups=docker`, `UMask=0077`, `Nice=10`, idle-ish
+IO priority, `ProtectSystem=strict`, `ReadWritePaths=/srv/ops/backups /srv/ops/status`, 30 min start timeout.
+`Persistent=true` on the timer: a run missed while the server was off happens at the next boot. Logs:
+`journalctl -u ops-backup`. No Caddy change (the button uses the existing `/api/run` route; Caddy's
+reverse_proxy has no response timeout).
+
+### How to restore
+
+Always restore into a scratch database first, check it, and only then replace the live one.
+
+```bash
+F=/srv/ops/backups/mirvo-20270101-213000.dump      # pick one: ls -l /srv/ops/backups
+docker exec -i mirvo-postgres-1 pg_restore --list < "$F" | head        # readable?
+docker exec mirvo-postgres-1 createdb -U postgres mirvo_restore
+docker exec -i mirvo-postgres-1 pg_restore -U postgres -d mirvo_restore --exit-on-error < "$F"
+docker exec mirvo-postgres-1 psql -U postgres -d mirvo_restore -c '\dt'  # tables there? compare row counts
+```
+
+If it is right and the live database really has to be replaced: stop the containers that write to it
+(Mirvo api / worker / simulator for `mirvo`; payments api / worker for `payments`), then swap the names
+(no connection may be open on either database):
+
+```bash
+docker exec mirvo-postgres-1 psql -U postgres -c 'ALTER DATABASE mirvo RENAME TO mirvo_old'
+docker exec mirvo-postgres-1 psql -U postgres -c 'ALTER DATABASE mirvo_restore RENAME TO mirvo'
+# start the containers again, check the apps; drop mirvo_old only when sure:
+docker exec mirvo-postgres-1 dropdb -U postgres mirvo_old
+```
+
+A scratch check you do not keep: `docker exec mirvo-postgres-1 dropdb -U postgres mirvo_restore`.
+
+### Not done
+
+- The dumps are on the same disk as the database. They protect against a bad migration, a wrong delete or a
+  broken volume, not against losing the A1 itself. An off-server copy (for example to the A2) is the next
+  step if that matters.
+
+Tests: `test/test_backup.py` (24): names, keep-3 pruning, failed dump / failed verify / empty listing / hung
+command keep the old dumps and leave no temp file, low disk and 2x-last-dump refusal, the lock, stale temp
+files, names that look like options, summary JSON, the agent action (also "not configured" on the A2), the
+collector copy, the rule texts. Six new shared rule cases (22 in all). All Python 106, Node 38.
+
+## 10.11 24-hour graphs and uptime
+
+```
+A1: collector (every minute) -> history.py: a1.json + a2.json -> status/history-a1.json, history-a2.json
+Page: reads history-*.json at most once a minute -> "Last 24 hours" in each server card + uptime on the app tiles
+```
+
+- Config (A1 only; the A2 needs nothing): `"history": {"servers": {"A1": "a1.json", "A2": "a2.json"},
+  "keep_hours": 24}` in `config.a1.json`. `collect.py` calls `history.record(cfg)` after the collection, before
+  the alerts; a history error is printed and never breaks the collection.
+- One sample per new report (only when `collected_at_ms` is newer than the last stored sample, so the ops agent's
+  extra collector runs do not double up): `t` (seconds), `mem` (% used), `disk` (% used), `load` (5 min), `cpu`
+  (sum of container cpu %), `sites` {name: ms, or `null` when down -- no answer, error or status 400+, the same
+  rule as `siteLevel`}. A reading the collector could not take is left out, so the graph shows a gap.
+  Samples older than `keep_hours` are dropped; the file is written atomically (schema 1).
+- Size: a synthetic full day (1441 samples, 5 sites) is about 225 KB, about 38 KB gzipped; Caddy already
+  sends `/status/*` with `encode zstd gzip`.
+- Page (`www/charts.js`, no libraries, SVG built with createElementNS): sparklines for memory, load and disk
+  (at most 150 points, averaged per time slice; a slice without reports is a break in the line, not a slope;
+  dashed line at the warn level: memory 90 %, disk 80 %, load 2 per CPU when it fits the scale), min / max /
+  now under each. Per site: uptime % over the minutes that have data and a thin bar of 144 ten-minute slices
+  (green up, red if any minute was down, grey no data). Minutes without a report count as "no data", never as
+  down; the row says "N min down" and "Xh of data" when the window is not full. The same uptime shows on each
+  Live apps tile ("99.9% 24h"). Uptime colour: 99.9 %+ green, 99 %+ amber, below red.
+- A missing or unreadable history file hides the block (no error); the rest of the card is unchanged.
+
+Tests: `test/test_history.py` (12: sample fields, down site -> null, append only when newer, pruning, a server
+that stopped reporting, missing / corrupt / unknown-schema files, collector hook, full-day size) and
+`test/charts.test.mjs` (13: downsampling, gaps, uptime with gaps, formatting, SVG paths, timeline runs).
+All Python 94, Node 44.
+
+Install: copy `history.py` next to `collect.py` on the A1 (`/srv/ops/history.py`), the new `config.a1.json` as
+`/srv/ops/config.json`, and `www/charts.js`, `www/app.js`, `www/style.css` to `/srv/ops/www/`. No reload.
+
+## 10.12 Home-screen app
+
+The page can be installed on a phone as an app ("Server Control", label "Servers"): own icon on the home
+screen, opens full screen without the browser bar, and shows a small "You are offline" page instead of the
+browser's error page when there is no network. It is the same page, not a second app: the numbers, buttons
+and sign-in work exactly as in the browser.
+
+Install:
+
+- Android (Chrome): open https://servers.mirvo-demo.duckdns.org, sign in, Chrome menu (three dots) ->
+  "Install app" (older versions: "Add to Home screen") -> Install.
+- iPhone (Safari; since iOS 16.4 also Chrome / Edge / Firefox): open the page, Share button -> "Add to Home
+  Screen" -> Add. The app keeps its own sign-in (Safari's cookies are not shared with home-screen apps), so
+  sign in once more inside it and tick "Keep me signed in".
+
+Files (`ops-page/www/`):
+
+| File | What |
+|---|---|
+| `manifest.webmanifest` | name, short name, start `/`, scope `/`, standalone, dark colours, icons |
+| `icons/icon-192.png`, `icon-512.png` | rounded brand tile (transparent corners) |
+| `icons/maskable-512.png` | full-bleed tile, bars inside the safe circle (Android cuts its own shape) |
+| `icons/apple-touch-icon.png` | 180 px, full-bleed (iOS rounds it, and fills transparency black) |
+| `icons/icon.svg` | the same mark as a vector |
+| `sw.js`, `offline.html`, `offline.css` | service worker and the offline page it shows |
+
+The PNGs are drawn by `ops-page/tools/make_icons.py` (standard library only: rounded rectangles by signed
+distance, PNG written with zlib + struct). Change the brand -> edit the colours at the top, run
+`python deployment/ops-page/tools/make_icons.py`, commit the PNGs.
+
+Both pages got the head tags: manifest link, `apple-touch-icon`, `mobile-web-app-capable`,
+`apple-mobile-web-app-capable`, `apple-mobile-web-app-status-bar-style` = `black-translucent` (the page draws
+under the iPhone status bar; the CSS already pads by `env(safe-area-inset-*)`, now on all four sides, so the
+top bar stays below the notch and clear of the side notch in landscape), `apple-mobile-web-app-title`.
+
+Service worker: not needed to install. Chrome dropped the service-worker / offline requirement for installing
+in Chrome 108 on Android (late 2022) and 112 on desktop; the current criteria are HTTPS + a manifest with
+name, 192 and 512 icons, `start_url` and `display` (web.dev "What does it take to be installable?"; MDN
+"Making PWAs installable": "While not a requirement for a PWA to be installable, many PWAs use service workers
+to provide an offline experience"). iOS never needed one. It is there only for the offline page, and kept
+harmless:
+
+- It answers page navigations only, and never `/status/*`, `/api/*` or `/auth/*`; every other request (status
+  JSON, buttons, sign-in) is not touched at all, so it goes to the network exactly as without a worker.
+- Network first: the live page (or the 302 to `/login`) always wins; the cached offline page is used only
+  when the network fails.
+- It never stores anything from the network. The cache (`ops-offline-v1`) holds only the offline page, its
+  CSS and two icons, fetched without cookies at install. A new `CACHE` name deletes the old cache.
+- Registered at the end of `app.js` (block `// ---------- pwa ----------`).
+
+What is public and why that is safe: browsers fetch the manifest and its icons without cookies, and the
+sign-in page needs them before there is a session, so these paths are served without `forward_auth`:
+`/manifest.webmanifest`, `/icons/*`, `/sw.js`, `/offline.html`, `/offline.css`. They are static brand files
+(app name, colours, icons, a fixed offline text, the worker script); none holds server data, and none is
+written by the collector or the agent. `/icons/` has no directory listing (404). Everything else still needs
+the session (page 302 to `/login`, status and api 401).
+
+Caddy changes (`ops-page/caddy/servers.caddy`):
+
+- New public block `@pwafiles` next to `@loginfiles` (file_server from `/srv/ops/www`, `Cache-Control:
+  no-cache`, `Content-Type: application/manifest+json` for the manifest).
+- CSP: `manifest-src 'self'; worker-src 'self'` added (with `default-src 'none'` the browser refused both);
+  every other directive unchanged. `sw.js` is served from `/`, so no `Service-Worker-Allowed` header.
+
+Install on the A1: copy the new and changed `www/` files (including `icons/`) to `/srv/ops/www/`; install the
+new `servers.caddy` the usual way (replace `__AGENT_TOKEN__` with the token from `/srv/ops/agent-token`,
+640 root:caddy, backup first), `caddy validate`, `systemctl reload caddy`.
+
+Checked before install (local, 2027-01-01): `test/test_pwa.py` (14): manifest fields, PNG sizes from the
+header, head tags on both pages, the worker's rules (navigations only, no cache writes, versioned cache),
+and that `servers.caddy` has exactly the listed public paths and `forward_auth` in front of everything else,
+CSP as before plus the two directives. Caddy 2.10.2 `adapt` of the file: ok; run locally against a copy of
+`www/` with no agent: public files 200 with the right types, `/`, `/app.js`, `/status/*`, `/api/*` and
+`/icons/../status/a1.json` refused (forward_auth fails closed). Headless Chrome: the sign-in page loads the
+manifest (no CSP error); with the worker active and the server stopped, a page load shows the offline page
+while `/status/a1.json` and `/api/run` fail normally (not answered from a cache). All Python 96, Node 31.
+
+Sections 10.10 to 10.12 were built side by side and merged together. Test totals after the merge:
+Python 132 (82 + 24 backup + 12 history + 14 PWA), Node 51 (31 + 7 backup rules + 13 charts).

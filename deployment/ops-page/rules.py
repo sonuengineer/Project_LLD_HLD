@@ -17,6 +17,8 @@ LIMITS = {
     "site_slow_ms": 3000,
     "build_cache_warn_bytes": 5 * 1000 ** 3,
     "recent_restart_ms": 60 * 60 * 1000,
+    "backup_warn_ms": 26 * 60 * 60 * 1000,  # daily backup: one missed run + slack
+    "backup_bad_ms": 50 * 60 * 60 * 1000,
 }
 LEVELS = ["ok", "warn", "bad"]
 
@@ -68,6 +70,18 @@ def site_level(s, limits=LIMITS):
     if s.get("error") or s.get("status") is None or s["status"] >= 400:
         return "bad"
     if s.get("ms", 0) > limits["site_slow_ms"]:
+        return "warn"
+    return "ok"
+
+
+def backup_level(b, now_ms, limits=LIMITS):
+    """One database's backup entry -> ok / warn (missing or over 26 h old) / bad (over 50 h)."""
+    at = _parse_ms(b.get("at"))
+    if at is None:
+        return "warn"
+    if now_ms - at > limits["backup_bad_ms"]:
+        return "bad"
+    if now_ms - at > limits["backup_warn_ms"]:
         return "warn"
     return "ok"
 
@@ -140,6 +154,19 @@ def evaluate(st, now_ms, limits=LIMITS):
     cache = next((r for r in st.get("docker_df") or [] if r.get("type") == "Build Cache"), None)
     if cache and (cache.get("size_bytes") or 0) >= limits["build_cache_warn_bytes"]:
         add("warn", "build-cache", "Build cache " + format_bytes(cache["size_bytes"]))
+
+    b = st.get("backups")
+    if b:
+        for db in b.get("databases") or []:
+            lvl = backup_level(db, now_ms, limits)
+            if lvl == "ok":
+                continue
+            at = _parse_ms(db.get("at"))
+            text = ("No backup of %s yet" % db["name"] if at is None
+                    else "Backup of %s is %d h old" % (db["name"], _round((now_ms - at) / 3600000)))
+            add(lvl, "backup:" + db["name"], text)
+        if b.get("error"):
+            add("warn", "backup-error", "Last backup run failed: " + b["error"])
 
     for e in st.get("errors") or []:
         add("warn", "collector:" + e.split(":")[0], "Collector: " + e)

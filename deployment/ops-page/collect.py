@@ -257,6 +257,9 @@ def collect(cfg, run=run_cmd, now=None):
                     "restart": sorted(cfg.get("agent", {}).get("restart_allow", []))},
         "errors": errors,
     }
+    if cfg.get("backups"):  # database backups (A1): small summary of status/backups.json for the rules
+        import backup
+        data["backups"] = section(errors, "backups", lambda: backup.status_summary(cfg), None)
     data["duration_ms"] = int((time.monotonic() - t0) * 1000)
     write_atomic(os.path.join(status_dir, cfg["output"]), data)
     return data
@@ -271,6 +274,13 @@ def main(argv):
     data = collect(cfg)
     for e in data["errors"]:
         print("collector: " + e, file=sys.stderr)
+    if cfg.get("history"):
+        # 24-hour graphs (A1); like the alerts, a history problem never breaks the collection
+        try:
+            import history
+            history.record(cfg)
+        except Exception as e:
+            print("history: %s: %s" % (type(e).__name__, e), file=sys.stderr)
     if cfg.get("alerts"):
         # after the status files are written; an alert problem never breaks the collection itself
         try:

@@ -40,6 +40,8 @@ ACTIONS = {
                 "timeout": 180},
     # sends one Telegram message; runs no command
     "test-alert": {"label": "Send test alert", "cmd": None, "timeout": 30, "alert_test": True},
+    # dumps + verifies the configured databases (backup.py, in-process); runs no command of its own
+    "backup-now": {"label": "Back up databases now", "cmd": None, "timeout": 900, "backup": True},
 }
 HISTORY_KEEP = 50
 MAX_BODY = 4096
@@ -122,7 +124,7 @@ def forward(url, token, action, target, timeout):
 
 
 class Agent:
-    def __init__(self, cfg, run=run_docker, collect_fn=None, forward_fn=forward, now=None):
+    def __init__(self, cfg, run=run_docker, collect_fn=None, forward_fn=forward, now=None, backup_fn=None):
         self.cfg = cfg
         self.acfg = cfg["agent"]
         self.name = cfg["server"]
@@ -131,6 +133,7 @@ class Agent:
         self.collect_fn = collect_fn or (lambda: collect.collect(cfg))
         self.alert_test = lambda: __import__("alert").send_test(cfg) if cfg.get("alerts") else (
             False, "alerts are not configured on " + cfg["server"])
+        self.backup_fn = backup_fn or (lambda: __import__("backup").run_now(cfg))
         self.forward_fn = forward_fn
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.busy = threading.Lock()
@@ -149,6 +152,22 @@ class Agent:
                 except Exception as e:
                     ok, msg = False, "failed: %s" % str(e)[:200]
                 return {"ok": ok, "message": msg, "output": "", "ms": int((time.monotonic() - t0) * 1000)}
+            if ACTIONS[action].get("backup"):
+                if not self.cfg.get("backups"):
+                    return {"ok": False, "message": "backups are not configured on " + self.name, "output": "",
+                            "ms": 0}
+                try:
+                    ok, msg = self.backup_fn()
+                    result = {"ok": ok, "message": msg, "output": ""}
+                except Exception as e:
+                    result = {"ok": False, "message": "failed: %s: %s" % (type(e).__name__, str(e)[:200]),
+                              "output": ""}
+                try:
+                    self.collect_fn()  # the page sees the new backup at once
+                except Exception as e:
+                    result["message"] += " (status not refreshed: %s)" % type(e).__name__
+                result["ms"] = int((time.monotonic() - t0) * 1000)
+                return result
             try:
                 output = self.run(cmd, ACTIONS[action]["timeout"]) if cmd else ""
                 result = {"ok": True, "message": summarize(action, target, output), "output": tail(output)}

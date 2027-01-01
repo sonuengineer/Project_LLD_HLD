@@ -11,6 +11,8 @@ export const LIMITS = {
   siteSlowMs: 3000,
   buildCacheWarnBytes: 5 * 1000 ** 3,
   recentRestartMs: 60 * 60 * 1000, // started less than an hour ago
+  backupWarnMs: 26 * 60 * 60 * 1000, // daily backup: one missed run + slack
+  backupBadMs: 50 * 60 * 60 * 1000,
 };
 
 export const LEVELS = ["ok", "warn", "bad"];
@@ -38,6 +40,15 @@ export function containerLevel(c, nowMs, limits = LIMITS) {
 export function siteLevel(s, limits = LIMITS) {
   if (s.error || s.status == null || s.status >= 400) return "bad";
   if (s.ms > limits.siteSlowMs) return "warn";
+  return "ok";
+}
+
+// One database's backup entry -> ok / warn (missing or over 26 h old) / bad (over 50 h).
+export function backupLevel(b, nowMs, limits = LIMITS) {
+  const at = Date.parse(b.at || "");
+  if (Number.isNaN(at)) return "warn";
+  if (nowMs - at > limits.backupBadMs) return "bad";
+  if (nowMs - at > limits.backupWarnMs) return "warn";
   return "ok";
 }
 
@@ -89,6 +100,18 @@ export function evaluate(st, nowMs, limits = LIMITS) {
   const cache = (st.docker_df || []).find((r) => r.type === "Build Cache");
   if (cache && cache.size_bytes >= limits.buildCacheWarnBytes) {
     add("warn", "build-cache", `Build cache ${formatBytes(cache.size_bytes)}`);
+  }
+
+  const b = st.backups;
+  if (b) {
+    for (const db of b.databases || []) {
+      const lvl = backupLevel(db, nowMs, limits);
+      if (lvl === "ok") continue;
+      const at = Date.parse(db.at || "");
+      const text = Number.isNaN(at) ? `No backup of ${db.name} yet` : `Backup of ${db.name} is ${Math.round((nowMs - at) / 3600000)} h old`;
+      add(lvl, `backup:${db.name}`, text);
+    }
+    if (b.error) add("warn", "backup-error", `Last backup run failed: ${b.error}`);
   }
 
   for (const e of st.errors || []) add("warn", `collector:${e.split(":")[0]}`, `Collector: ${e}`);

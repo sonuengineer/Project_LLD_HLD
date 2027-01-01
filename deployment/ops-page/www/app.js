@@ -8,7 +8,9 @@ import {
   formatBytes,
   formatDuration,
   formatAge,
+  backupLevel,
 } from "./rules.js";
+import { series, downsample, stats, uptime, formatUptime, siteNames, timeline, sparklineSvg, timelineSvg } from "./charts.js";
 
 const SERVERS = [
   { id: "A1", file: "status/a1.json" },
@@ -52,6 +54,13 @@ const ACTIONS = {
     icon: "bell",
     explain: () => "Sends one test message to your Telegram chat.",
   },
+  "backup-now": {
+    label: "Back up now",
+    icon: "database",
+    confirm: true,
+    explain: (s) =>
+      `Dumps every configured database on ${s} (pg_dump), checks each dump with pg_restore --list and keeps the newest 3. Takes a few minutes; apps keep running.`,
+  },
   restart: {
     label: "Restart",
     icon: "restart",
@@ -72,6 +81,7 @@ const ICONS = {
   check: "M5 12l5 5 9-10",
   alert: "M12 8v5M12 16h.01M10.3 3.9L2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z",
   clock: "M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z",
+  database: "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3",
   bell: "M6 8a6 6 0 0 1 12 0c0 7 3 8 3 8H3s3-1 3-8M10 20a2 2 0 0 0 4 0",
 };
 
@@ -206,6 +216,103 @@ function actionButton(server, action, { compact = false, target = null } = {}) {
   return btn;
 }
 
+// ---------- history ----------
+// "Last 24 hours" in each server card: sparklines (memory, load, disk) and site uptime with a timeline bar, from
+// status/history-<server>.json (history.py, A1). A missing file hides the block. The file changes once a minute,
+// so it is read at most once a minute (the page itself re-reads every 30 s).
+
+const TREND_FILES = { A1: "status/history-a1.json", A2: "status/history-a2.json" };
+const TREND_RELOAD_MS = 60000;
+const trends = { data: {}, loadedAt: 0 };
+
+async function loadTrends() {
+  if (Date.now() - trends.loadedAt < TREND_RELOAD_MS) return;
+  trends.loadedAt = Date.now();
+  const ids = Object.keys(TREND_FILES);
+  const files = await Promise.all(ids.map((id) => load(TREND_FILES[id])));
+  ids.forEach((id, i) => {
+    const h = files[i];
+    trends.data[id] = h && h.schema === 1 && Array.isArray(h.samples) && h.samples.length ? h : null;
+  });
+}
+
+function trendWindow(h) {
+  const to = state.nowMs / 1000;
+  return { from: to - (h.keep_hours || 24) * 3600, to };
+}
+
+function uptimeLevel(pct) {
+  return pct == null ? "none" : pct >= 99.9 ? "ok" : pct >= 99 ? "warn" : "bad";
+}
+
+function trendChart(label, points, opts, fmt) {
+  const inWindow = points.filter((p) => p.t >= opts.from && p.t <= opts.to);
+  const s = stats(inWindow);
+  const yMax = opts.yMax ?? Math.max(1, (s.max || 0) * 1.2);
+  return el(
+    "div",
+    { class: "trend" },
+    el("div", { class: "trend-head" }, el("span", { class: "trend-label" }, label), el("span", { class: "trend-now" }, s.last == null ? "--" : fmt(s.last))),
+    inWindow.length ? sparklineSvg(downsample(inWindow, opts.from, opts.to), { ...opts, yMax }) : el("div", { class: "trend-empty" }, "no data"),
+    el("div", { class: "trend-foot" }, el("span", {}, s.min == null ? "" : `min ${fmt(s.min)}`), el("span", {}, s.max == null ? "" : `max ${fmt(s.max)}`)),
+  );
+}
+
+function trendBlock(id) {
+  const h = trends.data[id];
+  if (!h) return null;
+  const { from, to } = trendWindow(h);
+  const st = state.statuses[SERVERS.findIndex((s) => s.id === id)];
+  const cpus = st?.cpus || 1;
+  const pct = (v) => `${Math.round(v)}%`;
+  const charts = el(
+    "div",
+    { class: "trends" },
+    trendChart("Memory used", series(h.samples, "mem"), { from, to, yMax: 100, warnAt: 90 }, pct),
+    trendChart("Load (5 min)", series(h.samples, "load"), { from, to, warnAt: cpus * 2 }, (v) => v.toFixed(2)),
+    trendChart("Disk used", series(h.samples, "disk"), { from, to, yMax: 100, warnAt: 80 }, pct),
+  );
+  // the sites this server checks now (a removed site drops out); without a current status, what the history has
+  const names = st?.sites?.length ? st.sites.map((s) => s.name) : siteNames(h.samples);
+  const rows = names.map((name) => {
+    const u = uptime(h.samples, name, from, to);
+    const lvl = uptimeLevel(u.pct);
+    const known = u.up + u.down;
+    const partial = u.pct != null && u.noData > 60 ? `${formatDuration(known * 60)} of data` : null;
+    const down = u.down ? `${u.down} min down` : null;
+    return el(
+      "li",
+      {},
+      el(
+        "div",
+        { class: "uptime-head" },
+        el("span", { class: "grow" }, name),
+        el("span", { class: "muted small" }, [down, partial].filter(Boolean).join(" -- ")),
+        el("span", { class: `uptime-pct ${lvl}` }, u.pct == null ? "no data" : `${formatUptime(u.pct)} up`),
+      ),
+      timelineSvg(timeline(h.samples, name, from, to)),
+    );
+  });
+  return el(
+    "section",
+    { class: "block trend-block" },
+    el("h3", {}, "Last 24 hours"),
+    charts,
+    rows.length ? el("ul", { class: "uptime-list" }, rows) : null,
+    rows.length ? el("div", { class: "uptime-axis" }, el("span", {}, "24 h ago"), el("span", {}, "12 h"), el("span", {}, "now")) : null,
+  );
+}
+
+// "99.9% 24h" under a live app tile; null (nothing shown) without history for that server.
+function trendUptimeTag(server, name) {
+  const h = trends.data[server];
+  if (!h) return null;
+  const { from, to } = trendWindow(h);
+  const u = uptime(h.samples, name, from, to);
+  if (u.pct == null) return null;
+  return el("span", { class: `uptime-pct ${uptimeLevel(u.pct)}`, title: "Uptime, last 24 hours" }, `${formatUptime(u.pct)} 24h`);
+}
+
 // ---------- rendering ----------
 
 function hero() {
@@ -302,7 +409,7 @@ function appsSection() {
             el("div", { class: "app-about" }, a.about || ""),
             el("div", { class: "app-host" }, hostOf(a.open)),
           ),
-          el("div", { class: "app-meta" }, dot(lvl), el("span", {}, lvl === "bad" ? "down" : `${a.ms} ms`), el("span", { class: "muted" }, a.server)),
+          el("div", { class: "app-meta" }, dot(lvl), el("span", {}, lvl === "bad" ? "down" : `${a.ms} ms`), el("span", { class: "muted" }, a.server), trendUptimeTag(a.server, a.name)),
         );
       }),
     ),
@@ -360,6 +467,8 @@ function serverCard(def, st) {
     metrics.append(metric("Build cache", formatBytes(cache.size_bytes), `${formatBytes(cache.reclaimable_bytes)} can be freed now`, pct, pct >= 100 ? "warn" : "ok"));
   }
   card.append(metrics);
+  const trend = trendBlock(def.id); // history block below
+  if (trend) card.append(trend);
 
   if (st.actions?.enabled) {
     card.append(
@@ -428,6 +537,8 @@ function serverCard(def, st) {
     card.append(block("Databases", el("ul", { class: "rows" }, st.databases.map((d) => el("li", {}, el("span", { class: "grow" }, d.name), el("span", { class: "muted small" }, d.container), el("span", { class: "num" }, formatBytes(d.bytes)))))));
   }
 
+  if (st.backups) card.append(backupsBlock(def, st));
+
   if (st.docker_df?.length) {
     card.append(block("Docker disk", el("ul", { class: "rows" }, st.docker_df.map((r) => el("li", {}, el("span", { class: "grow" }, r.type), el("span", { class: "muted small" }, `${r.active}/${r.total} in use`), el("span", { class: "num" }, formatBytes(r.size_bytes)))))));
   }
@@ -436,6 +547,34 @@ function serverCard(def, st) {
 
 function block(title, ...body) {
   return el("section", { class: "block" }, el("h3", {}, title), ...body);
+}
+
+// ---------- backups ----------
+// Last good dump per database (status.backups, copied by the collector from status/backups.json) and the
+// "Back up now" button. Only servers with a backups section in their config (the A1) have it.
+
+function backupsBlock(def, st) {
+  const b = st.backups;
+  const nowMs = state.nowMs;
+  const rows = (b.databases || []).map((d) => {
+    const lvl = backupLevel(d, nowMs);
+    const at = Date.parse(d.at || "");
+    const when = Number.isNaN(at) ? "no backup yet" : formatAge(nowMs - at);
+    return el(
+      "li",
+      {},
+      dot(lvl),
+      el("span", { class: "grow" }, d.name, d.verified ? el("span", { class: "tag ok" }, "verified") : null),
+      el("span", { class: "muted small" }, `${when} -- ${d.kept} kept`),
+      el("span", { class: "num" }, formatBytes(d.bytes)),
+    );
+  });
+  return block(
+    "Backups",
+    el("ul", { class: "rows" }, rows),
+    b.error ? el("div", { class: "backup-error small" }, `Last run failed: ${b.error}`) : null,
+    st.actions?.enabled ? el("div", { class: "backup-actions" }, actionButton(def.id, "backup-now")) : null,
+  );
 }
 
 function historySection() {
@@ -511,6 +650,7 @@ async function refresh() {
     load(SERVERS[1].file),
     load(HISTORY_FILE),
     load(ALERT_FILE),
+    loadTrends(), // history block below; keeps its own data
   ]);
   state.statuses = [a1, a2];
   state.history = hist?.items || [];
@@ -612,3 +752,9 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && !state.running) refresh();
 });
 refresh();
+
+// ---------- pwa ----------
+// Home-screen app: the service worker only shows an offline page when the network is gone (see sw.js).
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => null);
+}

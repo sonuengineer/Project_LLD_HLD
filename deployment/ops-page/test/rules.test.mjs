@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { evaluate, containerLevel, isFinishedJob, siteLevel, formatBytes, formatDuration, formatAge } from "../www/rules.js";
+import { evaluate, containerLevel, isFinishedJob, siteLevel, backupLevel, formatBytes, formatDuration, formatAge } from "../www/rules.js";
 
 const NOW = Date.parse("2027-01-01T06:00:00Z");
 
@@ -129,6 +129,26 @@ test("collector errors are shown as warnings", () => {
   assert.deepEqual(r.problems, [
     { level: "warn", key: "collector:pull a2.json", text: "Collector: pull a2.json: URLError: timed out" },
   ]);
+});
+
+test("backups: over 26 h old or missing warns, over 50 h is a problem, a failed run warns", () => {
+  const at = (h) => new Date(NOW - h * 3600_000).toISOString();
+  assert.equal(backupLevel({ at: at(26) }, NOW), "ok");
+  assert.equal(backupLevel({ at: at(26.01) }, NOW), "warn");
+  assert.equal(backupLevel({ at: at(50.01) }, NOW), "bad");
+  assert.equal(backupLevel({ at: null }, NOW), "warn");
+  const r = evaluate(
+    healthy({ backups: { error: "payments: pg_dump exit 1", databases: [{ name: "mirvo", at: at(30) }, { name: "payments", at: null }] } }),
+    NOW,
+  );
+  assert.deepEqual(
+    r.problems.map((p) => [p.level, p.text]),
+    [
+      ["warn", "Backup of mirvo is 30 h old"],
+      ["warn", "No backup of payments yet"],
+      ["warn", "Last backup run failed: payments: pg_dump exit 1"],
+    ],
+  );
 });
 
 test("the worst problem decides the level", () => {
