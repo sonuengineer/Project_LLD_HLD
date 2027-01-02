@@ -12,6 +12,26 @@ import {
   certLevel,
 } from "./rules.js";
 import { series, downsample, stats, uptime, formatUptime, siteNames, timeline, sparklineSvg, timelineSvg } from "./charts.js";
+import { simulatorSection, simState, SIM_ACTIONS } from "./simulator.js"; // simulator controls (10.15)
+import {
+  VIEWS,
+  parseView,
+  viewFor,
+  viewLabel,
+  problemSection,
+  problemsBySection,
+  problemSignature,
+  sectionOpen,
+  toggledState,
+  sitesSummary,
+  containersSummary,
+  databasesSummary,
+  backupsSummary,
+  dockerSummary,
+  actionsSummary,
+  serverSummary,
+  tabLevels,
+} from "./view.js";
 
 const SERVERS = [
   { id: "A1", file: "status/a1.json" },
@@ -70,6 +90,7 @@ const ACTIONS = {
     explain: (s, t) => `Restarts ${t} on ${s}. It is unavailable for a few seconds and requests in flight may fail.`,
   },
 };
+Object.assign(ACTIONS, SIM_ACTIONS); // simulator controls (10.15)
 
 const ICONS = {
   refresh: "M20 11a8 8 0 0 0-14.9-4M4 4v4h4M4 13a8 8 0 0 0 14.9 4M20 20v-4h-4",
@@ -85,6 +106,9 @@ const ICONS = {
   database: "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3",
   bell: "M6 8a6 6 0 0 1 12 0c0 7 3 8 3 8H3s3-1 3-8M10 20a2 2 0 0 0 4 0",
   logs: "M6 3h9l4 4v14H6zM15 3v4h4M9 11h7M9 15h7M9 19h4",
+  chevron: "M9 6l6 6-6 6",
+  expand: "M7 10l5 5 5-5M7 4l5 5 5-5",
+  collapse: "M7 14l5-5 5 5M7 20l5-5 5 5",
 };
 
 function icon(name, cls = "icon") {
@@ -167,11 +191,12 @@ function toast(ok, title, detail) {
   toastTimer = setTimeout(() => (t.className = "toast"), 6000);
 }
 
-async function runAction(server, action, target = null) {
+async function runAction(server, action, target = null, value = undefined) {
   if (state.running) return;
   const spec = ACTIONS[action];
   if (spec.confirm && !(await askConfirm(action, server, target))) return;
-  state.running = { server, action, target };
+  const fk = `act:${server}:${action}:${target || ""}`;
+  state.running = { server, action, target, value, label: target ? `${spec.label} ${target}` : spec.label, startedAt: Date.now() };
   render();
   let ok = false;
   let message = "";
@@ -179,7 +204,7 @@ async function runAction(server, action, target = null) {
     const res = await fetch("api/run", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Ops-Request": "1" },
-      body: JSON.stringify({ server, action, target }),
+      body: JSON.stringify(value === undefined ? { server, action, target } : { server, action, target, value }),
     });
     if (res.status === 401) {
       state.running = null;
@@ -196,6 +221,8 @@ async function runAction(server, action, target = null) {
   state.running = null;
   toast(ok, `${server}: ${target ? `${spec.label} ${target}` : spec.label}`, message);
   await refresh();
+  // the buttons were disabled while it ran, so focus fell to the page: give it back to the button that started it
+  if (document.activeElement === document.body && !document.querySelector("dialog[open]")) focusKey(fk);
 }
 
 function actionButton(server, action, { compact = false, target = null } = {}) {
@@ -210,6 +237,7 @@ function actionButton(server, action, { compact = false, target = null } = {}) {
       disabled: r ? true : null,
       title: target ? `${spec.label} ${target}` : spec.explain(server),
       "aria-label": target ? `${spec.label} ${target}` : spec.label,
+      "data-fk": `act:${server}:${action}:${target || ""}`,
       onclick: () => runAction(server, action, target),
     },
     icon(spec.icon),
@@ -236,7 +264,7 @@ const logs = {
 };
 
 function logsButton(server, name) {
-  return el("button", { type: "button", class: "icon-btn", title: `Logs of ${name}`, "aria-label": `Logs of ${name}`, onclick: () => openLogs(server, name) }, icon("logs"));
+  return el("button", { type: "button", class: "icon-btn", title: `Logs of ${name}`, "aria-label": `Logs of ${name}`, "data-fk": `logs:${server}:${name}`, onclick: () => openLogs(server, name) }, icon("logs"));
 }
 
 function openLogs(server, target) {
@@ -442,7 +470,7 @@ function hero() {
     el(
       "div",
       { class: "hero-chips" },
-      SERVERS.map((s, i) => el("a", { href: `#card-${s.id}`, class: `pill ${verdicts[i].level}` }, dot(verdicts[i].level), s.id, el("span", { class: "pill-sub" }, LEVEL_TEXT[verdicts[i].level]))),
+      SERVERS.map((s, i) => el("a", { href: `#${viewFor(s.id)}`, "data-fk": `chip:${s.id}`, class: `pill ${verdicts[i].level}` }, dot(verdicts[i].level), s.id, el("span", { class: "pill-sub" }, LEVEL_TEXT[verdicts[i].level]))),
     ),
   );
 }
@@ -493,7 +521,7 @@ function appsSection() {
         const lvl = siteLevel(a);
         return el(
           "a",
-          { class: `app ${lvl}`, href: a.open, target: "_blank", rel: "noopener noreferrer" },
+          { class: `app ${lvl}`, href: a.open, target: "_blank", rel: "noopener noreferrer", "data-fk": `app:${a.server}:${a.name}` },
           el("div", { class: "app-badge" }, a.name.slice(0, 1)),
           el(
             "div",
@@ -520,10 +548,109 @@ function metric(label, value, sub, pct, level) {
   );
 }
 
-function serverCard(def, st) {
+// ---------- sections ----------
+// The long parts of a server view are <details> sections. Open/closed is remembered per server + section in
+// localStorage; a section with a warn/bad problem opens by itself unless it was closed while showing exactly
+// those problems (view.js sectionOpen). Each render rebuilds them with the same state, so the 30 s refresh does
+// not change what is open.
+
+const SECTION_STORE = "ops.sections";
+const sectionStore = loadSectionStore();
+
+function loadSectionStore() {
+  try {
+    const v = JSON.parse(localStorage.getItem(SECTION_STORE) || "{}");
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSectionStore() {
+  try {
+    localStorage.setItem(SECTION_STORE, JSON.stringify(sectionStore));
+  } catch {
+    // private mode or full storage: the page still works, it just forgets
+  }
+}
+
+function collapsible(serverId, id, title, summary, problems, ...body) {
+  const key = `${serverId}:${id}`;
+  const sig = problemSignature(problems);
+  const open = sectionOpen(sectionStore[key], sig);
+  const d = el(
+    "details",
+    { class: `sect ${summary.level}`, id: `sect-${serverId}-${id}`, "data-sect": key, "data-sig": sig, "data-rendered": open ? "1" : "0", open: open || null },
+    el(
+      "summary",
+      { "data-fk": `sec:${key}` },
+      icon("chevron", "icon chev"),
+      el("span", { class: "sect-title" }, title),
+      el("span", { class: "sect-sum" }, summary.level !== "ok" ? dot(summary.level) : null, summary.text),
+    ),
+    el("div", { class: "sect-body" }, ...body),
+  );
+  d.addEventListener("toggle", () => {
+    const now = d.open ? "1" : "0";
+    if (now === d.dataset.rendered) return; // the render set it, not the owner
+    d.dataset.rendered = now;
+    sectionStore[key] = toggledState(d.open, d.dataset.sig);
+    saveSectionStore();
+  });
+  return d;
+}
+
+function setAllSections(serverId, open) {
+  for (const d of document.querySelectorAll(`#panel-${viewFor(serverId)} details[data-sect]`)) {
+    sectionStore[d.dataset.sect] = toggledState(open, d.dataset.sig);
+    d.dataset.rendered = open ? "1" : "0";
+    d.open = open;
+  }
+  saveSectionStore();
+}
+
+// Open one section, bring it into view and put the focus on its heading (problem links, #a1/containers).
+function revealSection(serverId, id) {
+  const key = `${serverId}:${id}`;
+  sectionStore[key] = { open: true, dismissed: null };
+  saveSectionStore();
+  const d = document.getElementById(`sect-${serverId}-${id}`);
+  if (!d) {
+    router.pending = { serverId, id }; // not rendered yet (first load): done after the render
+    return;
+  }
+  router.pending = null;
+  d.dataset.rendered = "1";
+  d.open = true;
+  d.scrollIntoView({ block: "start" });
+  d.querySelector("summary").focus({ preventScroll: true });
+}
+
+// ---------- server view ----------
+
+function problemList(serverId, problems, asLinks) {
+  if (!problems.length) return null;
+  return el(
+    "ul",
+    { class: "problems" },
+    problems.map((p) => {
+      const sec = problemSection(p.key);
+      const body = [dot(p.level), el("span", { class: "grow" }, p.text)];
+      if (!sec && !asLinks) return el("li", { class: p.level }, body);
+      const fk = `prob:${serverId}:${p.key}`;
+      const hint = sec ? `Show ${sec}` : `Open ${serverId}`;
+      const inner = asLinks
+        ? el("a", { class: "problem-link", href: `#${viewFor(serverId)}${sec ? `/${sec}` : ""}`, "data-fk": fk, title: hint }, body, icon("chevron", "icon tiny"))
+        : el("button", { type: "button", class: "problem-link", "data-fk": fk, title: hint, onclick: () => revealSection(serverId, sec) }, body, icon("chevron", "icon tiny"));
+      return el("li", { class: `${p.level} linked` }, inner);
+    }),
+  );
+}
+
+function serverView(def, st) {
   const nowMs = state.nowMs;
   const verdict = evaluate(st, nowMs);
-  const card = el("article", { class: `card ${verdict.level}`, id: `card-${def.id}` });
+  const card = el("article", { class: `card ${verdict.level}` });
 
   card.append(
     el(
@@ -536,9 +663,8 @@ function serverCard(def, st) {
   if (st) {
     card.append(el("div", { class: "card-meta" }, icon("clock", "icon tiny"), `Report ${formatAge(nowMs - st.collected_at_ms)}`, el("span", { class: "sep" }), `Up ${formatDuration(st.uptime_s)}`));
   }
-  if (verdict.problems.length) {
-    card.append(el("ul", { class: "problems" }, verdict.problems.map((p) => el("li", { class: p.level }, dot(p.level), p.text))));
-  }
+  const list = problemList(def.id, verdict.problems, false);
+  if (list) card.append(list);
   if (!st) return card;
 
   const metrics = el("div", { class: "metrics" });
@@ -560,32 +686,26 @@ function serverCard(def, st) {
     metrics.append(metric("Build cache", formatBytes(cache.size_bytes), `${formatBytes(cache.reclaimable_bytes)} can be freed now`, pct, pct >= 100 ? "warn" : "ok"));
   }
   card.append(metrics);
-  const trend = trendBlock(def.id); // history block below
+  const trend = trendBlock(def.id); // 24 h graphs: always visible
   if (trend) card.append(trend);
 
-  if (st.actions?.enabled) {
-    card.append(
-      el(
-        "div",
-        { class: "actions" },
-        actionButton(def.id, "refresh"),
-        actionButton(def.id, "prune-build-cache"),
-        actionButton(def.id, "prune-images"),
-        actionButton(def.id, "prune-build-cache-all"),
-      ),
-    );
-  }
+  const byKey = problemsBySection(verdict.problems);
+  const sections = [];
 
   if (st.sites?.length) {
-    card.append(
-      block(
+    sections.push(
+      collapsible(
+        def.id,
+        "sites",
         "Sites",
+        sitesSummary(st.sites),
+        byKey.sites,
         el(
           "ul",
           { class: "rows" },
           st.sites.map((s) => {
             const lvl = siteLevel(s);
-            const name = s.open ? el("a", { href: s.open, target: "_blank", rel: "noopener noreferrer" }, s.name, icon("external", "icon tiny")) : s.name;
+            const name = s.open ? el("a", { href: s.open, target: "_blank", rel: "noopener noreferrer", "data-fk": `site:${def.id}:${s.name}` }, s.name, icon("external", "icon tiny")) : s.name;
             return el("li", {}, dot(lvl), el("span", { class: "grow" }, name), certTag(s), el("span", { class: `code ${lvl}` }, s.status ?? "error"), el("span", { class: "num muted" }, `${s.ms} ms`));
           }),
         ),
@@ -595,11 +715,13 @@ function serverCard(def, st) {
 
   if (st.containers?.length) {
     const allow = new Set(st.actions?.restart || []);
-    const running = st.containers.filter((c) => c.state === "running").length;
-    const jobs = st.containers.filter(isFinishedJob).length;
-    card.append(
-      block(
-        `Containers -- ${running} running${jobs ? `, ${jobs} finished jobs` : ""}`,
+    sections.push(
+      collapsible(
+        def.id,
+        "containers",
+        "Containers",
+        containersSummary(st.containers, nowMs),
+        byKey.containers,
         el(
           "ul",
           { class: "containers" },
@@ -628,13 +750,74 @@ function serverCard(def, st) {
   }
 
   if (st.databases?.length) {
-    card.append(block("Databases", el("ul", { class: "rows" }, st.databases.map((d) => el("li", {}, el("span", { class: "grow" }, d.name), el("span", { class: "muted small" }, d.container), el("span", { class: "num" }, formatBytes(d.bytes)))))));
+    sections.push(
+      collapsible(
+        def.id,
+        "databases",
+        "Databases",
+        databasesSummary(st.databases),
+        [],
+        el("ul", { class: "rows" }, st.databases.map((d) => el("li", {}, el("span", { class: "grow" }, d.name), el("span", { class: "muted small" }, d.container), el("span", { class: "num" }, formatBytes(d.bytes))))),
+      ),
+    );
   }
 
-  if (st.backups) card.append(backupsBlock(def, st));
+  if (st.backups) sections.push(collapsible(def.id, "backups", "Backups", backupsSummary(st.backups, nowMs), byKey.backups, ...backupsBody(def, st)));
+
+  // simulator controls (10.15): Mirvo demo traffic on/off, speed, day schedule
+  if (st.simulator) {
+    const ss = simState(st.simulator);
+    const speed = typeof st.simulator.rate === "number" ? ` -- speed ${st.simulator.rate}` : "";
+    sections.push(
+      collapsible(
+        def.id,
+        "simulator",
+        "Simulator",
+        { text: ss.text + speed, level: ss.level === "bad" ? "warn" : "ok" },
+        [],
+        simulatorSection(st.simulator, { run: (action, value) => runAction(def.id, action, null, value), running: state.running, nowMs }),
+      ),
+    );
+  }
 
   if (st.docker_df?.length) {
-    card.append(block("Docker disk", el("ul", { class: "rows" }, st.docker_df.map((r) => el("li", {}, el("span", { class: "grow" }, r.type), el("span", { class: "muted small" }, `${r.active}/${r.total} in use`), el("span", { class: "num" }, formatBytes(r.size_bytes)))))));
+    sections.push(
+      collapsible(
+        def.id,
+        "docker",
+        "Docker disk",
+        dockerSummary(st.docker_df, byKey.docker),
+        byKey.docker,
+        el("ul", { class: "rows" }, st.docker_df.map((r) => el("li", {}, el("span", { class: "grow" }, r.type), el("span", { class: "muted small" }, `${r.active}/${r.total} in use`), el("span", { class: "num" }, formatBytes(r.size_bytes))))),
+      ),
+    );
+  }
+
+  if (st.actions?.enabled) {
+    const jobs = ["refresh", "prune-build-cache", "prune-images", "prune-build-cache-all"];
+    sections.push(
+      collapsible(
+        def.id,
+        "actions",
+        "Maintenance",
+        actionsSummary(state.running, def.id, jobs.length),
+        [],
+        el("div", { class: "actions" }, jobs.map((a) => actionButton(def.id, a))),
+      ),
+    );
+  }
+
+  if (sections.length) {
+    card.append(
+      el(
+        "div",
+        { class: "sect-tools" },
+        el("span", { class: "muted small grow" }, "Details"),
+        el("button", { type: "button", class: "chip-btn small-btn", "data-fk": `all:${def.id}:open`, onclick: () => setAllSections(def.id, true) }, icon("expand"), el("span", {}, "Expand all")),
+        el("button", { type: "button", class: "chip-btn small-btn", "data-fk": `all:${def.id}:close`, onclick: () => setAllSections(def.id, false) }, icon("collapse"), el("span", {}, "Collapse all")),
+      ),
+      el("div", { class: "sects" }, sections),
+    );
   }
   return card;
 }
@@ -649,15 +832,11 @@ function certTag(s) {
   return el("span", { class: `cert ${lvl}`, title }, s.cert_days <= 0 ? "cert expired" : `cert ${d} d`);
 }
 
-function block(title, ...body) {
-  return el("section", { class: "block" }, el("h3", {}, title), ...body);
-}
-
 // ---------- backups ----------
 // Last good dump per database (status.backups, copied by the collector from status/backups.json) and the
 // "Back up now" button. Only servers with a backups section in their config (the A1) have it.
 
-function backupsBlock(def, st) {
+function backupsBody(def, st) {
   const b = st.backups;
   const nowMs = state.nowMs;
   const rows = (b.databases || []).map((d) => {
@@ -673,11 +852,49 @@ function backupsBlock(def, st) {
       el("span", { class: "num" }, formatBytes(d.bytes)),
     );
   });
-  return block(
-    "Backups",
+  return [
     el("ul", { class: "rows" }, rows),
     b.error ? el("div", { class: "backup-error small" }, `Last run failed: ${b.error}`) : null,
     st.actions?.enabled ? el("div", { class: "backup-actions" }, actionButton(def.id, "backup-now")) : null,
+  ];
+}
+
+// ---------- overview ----------
+
+function serverSummaryCard(def, st) {
+  const s = serverSummary(st, state.nowMs);
+  const view = viewFor(def.id);
+  return el(
+    "article",
+    { class: `card mini ${s.level}` },
+    el(
+      "a",
+      { class: "mini-head", href: `#${view}`, "data-fk": `mini:${def.id}`, "aria-label": `Open ${def.id}: ${LEVEL_TEXT[s.level]}` },
+      el("div", { class: "server-icon" }, icon("server")),
+      el("div", { class: "grow" }, el("h2", {}, def.id), el("div", { class: "muted small" }, st ? st.label : "no data yet")),
+      el("span", { class: `pill ${s.level}` }, dot(s.level), LEVEL_TEXT[s.level]),
+      icon("chevron", "icon mini-chev"),
+    ),
+    s.facts.length ? el("div", { class: "facts" }, s.facts.map((f) => el("div", { class: "fact" }, el("div", { class: "fact-value" }, f.value), el("div", { class: "fact-label" }, f.label)))) : null,
+    problemList(def.id, s.problems, true),
+  );
+}
+
+// ---------- activity ----------
+
+function runningCard() {
+  const r = state.running;
+  if (!r) return null;
+  return el(
+    "section",
+    { class: "running-card spinning" },
+    el("div", { class: "tl-dot run" }, icon("refresh", "icon tiny")),
+    el(
+      "div",
+      { class: "grow" },
+      el("div", {}, el("strong", {}, `${r.server} -- ${r.label}`)),
+      el("div", { class: "muted small" }, `Running since ${new Date(r.startedAt).toLocaleTimeString()}. Other buttons wait until it is done.`),
+    ),
   );
 }
 
@@ -685,7 +902,7 @@ function historySection() {
   const items = state.history.slice(0, 12);
   return el(
     "section",
-    { class: "section" },
+    { class: "section first" },
     el("div", { class: "section-head" }, el("h2", {}, "Recent actions"), el("span", { class: "muted small" }, items.length ? `last ${items.length}` : "")),
     items.length
       ? el(
@@ -706,23 +923,136 @@ function historySection() {
             ),
           ),
         )
-      : el("div", { class: "empty" }, "No actions yet. Buttons on each server card run one of a fixed list of safe jobs."),
+      : el("div", { class: "empty" }, "No actions yet. Buttons on each server view run one of a fixed list of safe jobs."),
   );
 }
 
+// ---------- views (tabs) ----------
+// #overview (default), #a1, #a2, #activity; #a1/containers also opens that section. The four panels are always
+// rendered, the tabs only show one, so switching is instant and the refresh never changes the view.
+
+const router = { view: null, scroll: {}, pending: null };
+const panel = (id) => document.getElementById(`panel-${id}`);
+const tab = (id) => document.getElementById(`tab-${id}`);
+
+function showView(view, { focusPanel = false } = {}) {
+  const prev = router.view;
+  if (prev && prev !== view) router.scroll[prev] = window.scrollY;
+  router.view = view;
+  for (const v of VIEWS) {
+    const on = v.id === view;
+    const t = tab(v.id);
+    t.setAttribute("aria-selected", String(on));
+    t.tabIndex = on ? 0 : -1;
+    panel(v.id).hidden = !on;
+  }
+  updateTitle();
+  if (prev !== view) window.scrollTo(0, router.scroll[view] || 0);
+  if (focusPanel) panel(view).focus({ preventScroll: true });
+}
+
+function onHashChange() {
+  const { view, section } = parseView(location.hash);
+  // a tab keeps the focus; a link in the page (or Back) moves it to the new panel
+  const fromTab = document.activeElement?.getAttribute("role") === "tab";
+  showView(view, { focusPanel: !fromTab && router.view !== null });
+  if (location.hash && location.hash !== `#${view}`) history.replaceState(null, "", `#${view}`);
+  const server = VIEWS.find((v) => v.id === view)?.server;
+  if (section && server) revealSection(server, section);
+}
+
+// Arrow keys move between tabs (and show that view), Home / End jump, Space works like Enter.
+document.querySelector("[role=tablist]").addEventListener("keydown", (e) => {
+  const ids = VIEWS.map((v) => v.id);
+  const i = ids.indexOf(e.target.id.replace("tab-", ""));
+  if (i < 0) return;
+  let next = null;
+  if (e.key === "ArrowRight" || e.key === "ArrowDown") next = ids[(i + 1) % ids.length];
+  else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = ids[(i - 1 + ids.length) % ids.length];
+  else if (e.key === "Home") next = ids[0];
+  else if (e.key === "End") next = ids[ids.length - 1];
+  else if (e.key === " ") {
+    e.preventDefault();
+    e.target.click();
+    return;
+  }
+  if (!next) return;
+  e.preventDefault();
+  tab(next).focus();
+  // replace, not push: arrowing through the tabs should not fill the Back history
+  history.replaceState(null, "", `#${next}`);
+  showView(next);
+});
+
+function updateTabs(levels) {
+  for (const v of VIEWS) {
+    const badge = document.querySelector(`[data-badge="${v.id}"]`);
+    if (v.id === "activity") {
+      const n = state.running ? 1 : 0;
+      badge.className = n ? "tab-badge count" : "tab-badge";
+      badge.replaceChildren(n ? String(n) : "", n ? el("span", { class: "sr-only" }, " action running") : "");
+      continue;
+    }
+    const lvl = levels[v.id];
+    badge.className = lvl ? `tab-badge ${lvl}` : "tab-badge";
+    badge.replaceChildren(lvl ? el("span", { class: "sr-only" }, ` -- ${LEVEL_TEXT[lvl]}`) : "");
+  }
+}
+
+function updateTitle() {
+  const overall = state.statuses.map((st) => evaluate(st, state.nowMs).level);
+  const worst = !state.loaded ? "" : overall.includes("bad") ? "PROBLEM -- " : overall.includes("warn") ? "Look -- " : "OK -- ";
+  document.title = `${worst}${viewLabel(router.view)} -- Servers`;
+}
+
+// Focus survives a re-render: focusable elements carry a stable data-fk key.
+let lastFocusKey = null;
+document.addEventListener("focusin", (e) => {
+  const k = e.target?.dataset?.fk;
+  if (k) lastFocusKey = k;
+});
+
+function focusKey(key) {
+  if (!key) return false;
+  const node = document.getElementById("app").querySelector(`[data-fk="${CSS.escape(key)}"]`);
+  if (!node || node.disabled || node.closest("[hidden]")) return false;
+  node.focus({ preventScroll: true });
+  return true;
+}
+
+// A dialog gives the focus back to the element that opened it; if a refresh replaced that element meanwhile,
+// use the new one with the same key.
+for (const id of ["confirm", "logs", "pw"]) {
+  document.getElementById(id).addEventListener("close", () => {
+    setTimeout(() => {
+      const a = document.activeElement;
+      const lost = !a || a === document.body || a.closest("dialog:not([open])");
+      if (lost && !document.querySelector("dialog[open]")) focusKey(lastFocusKey);
+    }, 0);
+  });
+}
+
 function render() {
-  const root = document.getElementById("app");
-  root.replaceChildren(
+  const app = document.getElementById("app");
+  const active = document.activeElement;
+  const keepKey = active && app.contains(active) ? active.dataset.fk || null : null;
+  const y = window.scrollY;
+
+  panel("overview").replaceChildren(
     hero(),
     alertsPanel(),
-    appsSection(),
-    el("div", { class: "section-head spaced" }, el("h2", {}, "Servers")),
-    el("div", { class: "cards" }, SERVERS.map((s, i) => serverCard(s, state.statuses[i]))),
-    historySection(),
+    appsSection() || "",
+    el("div", { class: "section-head spaced" }, el("h2", {}, "Servers"), el("span", { class: "muted small" }, "Tap for details")),
+    el("div", { class: "minis" }, SERVERS.map((s, i) => serverSummaryCard(s, state.statuses[i]))),
   );
-  const overall = state.statuses.map((st) => evaluate(st, state.nowMs).level);
-  const worst = overall.includes("bad") ? "PROBLEM" : overall.includes("warn") ? "Look" : "OK";
-  document.title = `${worst} -- Servers`;
+  SERVERS.forEach((s, i) => panel(viewFor(s.id)).replaceChildren(serverView(s, state.statuses[i])));
+  panel("activity").replaceChildren(runningCard() || "", historySection());
+
+  if (keepKey) focusKey(keepKey);
+  if (window.scrollY !== y) window.scrollTo(0, y);
+  updateTabs(tabLevels(state.statuses, SERVERS.map((s) => s.id), state.nowMs));
+  updateTitle();
+  if (router.pending) revealSection(router.pending.serverId, router.pending.id);
 }
 
 // The session cookie ran out (or was never there): go to the sign-in page and come back here after.
@@ -760,6 +1090,7 @@ async function refresh() {
   state.history = hist?.items || [];
   state.alerts = alerts;
   state.nowMs = Date.now();
+  state.loaded = true;
   state.updatedText = `checked ${new Date(state.nowMs).toLocaleTimeString()}`;
   render();
   btn.classList.remove("spinning");
@@ -855,6 +1186,9 @@ document.getElementById("logout").addEventListener("click", async () => {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && !state.running) refresh();
 });
+if ("scrollRestoration" in history) history.scrollRestoration = "manual"; // each view keeps its own scroll
+window.addEventListener("hashchange", onHashChange);
+onHashChange();
 refresh();
 
 // ---------- pwa ----------

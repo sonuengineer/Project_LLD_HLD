@@ -615,3 +615,213 @@ action runs, at most 2 at once, history merge, forwarded logs redacted again, HT
 log through a real forward), `test/test_alert.py` (+1: cert warn -> bad -> fixed messages),
 `test/test_rules.py` (+1: texts), `test/rules.test.mjs` (+1) and 8 new shared cases (30 in all).
 All Python 161, Node 60.
+
+## 10.14 Views and sections
+
+The page had grown into one long scroll (hero, alerts, apps, two full server cards with graphs, sites, 14
+containers, databases, backups, Docker disk, then the action history). The owner's words: "everything is on one
+page, I have to keep scrolling". It is now split into four views with tabs, and the long lists in a server view
+fold away.
+
+```
+#overview (default)  hero + Telegram alerts + Live apps + one compact card per server (with its problems)
+#a1, #a2             the server card: head, problems, metrics, 24 h graphs (always visible), then sections:
+                     Sites, Containers, Databases, Backups, Docker disk, Maintenance (the action buttons)
+#activity            the running action (if any) + Recent actions
+#a1/containers       = #a1 with that section opened, scrolled to and focused (used by the problem links)
+```
+
+What and why:
+
+- **Hash routing, no framework.** `www/view.js` `parseView(hash)` turns the hash into `{ view, section }`;
+  unknown hashes (also the old `#card-A1`) mean overview and are rewritten to `#overview`. A tab or link changes
+  the hash, `hashchange` shows the panel. Back / forward and a reload keep the view because it lives in the URL;
+  a sign-in redirect keeps it too (`toLogin()` already sent `pathname + hash` as `next`, and `auth.py`
+  `safe_next` accepts `/#a1`). `history.scrollRestoration = "manual"` and each view remembers its own scroll
+  position while the page is open. A section hash (`#a1/containers`) is replaced with `#a1` after use, so a
+  later reload does not jump again.
+- **All four panels are rendered on every refresh; the tabs only show one** (`hidden`). Switching is instant,
+  and the 30 s refresh can not change the view. The refresh still rebuilds the panels with `replaceChildren`
+  (as before), so three things are carried over by hand: the window scroll (restored only if it moved), the
+  open/closed state of every section (rebuilt from the same stored state), and the focus (every focusable element
+  built by `app.js` carries a stable `data-fk` key, e.g. `logs:A1:mirvo-api`; if the focus was inside the page
+  before the render, the new element with that key gets it back, with `preventScroll`). When a dialog closes and
+  the element that opened it was replaced meanwhile, the focus goes to its replacement; after an action the focus
+  returns to the button that started it (all buttons are disabled while an action runs, so it had nowhere to be).
+- **Tabs are an ARIA tab list** (static markup in `index.html`: `role=tablist/tab/tabpanel`, `aria-controls`,
+  `aria-selected`, roving `tabindex`). Arrow keys (and Home / End) move between tabs and show the view at once;
+  they use `history.replaceState` so arrowing through the tabs does not fill the Back history, while a click or
+  Enter adds a normal history entry. A link in the page (hero chip, server card, problem link) or Back moves the
+  focus to the new panel; a tab keeps it. `document.title` is "Look -- A1 -- Servers" (level -- view -- Servers).
+- **Status on the tabs.** Overview shows the worst level of the two servers, A1 / A2 their own level, all from
+  the same `rules.js` `evaluate()` (`view.js` `tabLevels`); a screen reader hears "A1 -- Take a look". Activity has
+  no dot; it shows a count badge ("1", "action running") while an action runs.
+- **Layout.** Desktop: a sticky tab bar under the top bar. At 700 px and less: a fixed bottom bar with icons and
+  labels (the page is also a home-screen app), padded by `env(safe-area-inset-bottom)`; the body gets matching
+  bottom padding and the toast moves above the bar. Checked in headless Chrome with synthetic data at 360, 390,
+  430, 540, 700 and 1280 px with every section open: no horizontal overflow.
+- **Sections are native `<details>` / `<summary>`** (keyboard and screen reader support for free, no ARIA to get
+  wrong). Each summary shows a short status from `view.js`: "Sites -- 4 sites -- all up", "Containers -- 13
+  running, 1 warning, 1 finished job", "Databases -- 2 databases -- 69.2 MB", "Backups -- 2 databases -- oldest
+  5h 0m ago", "Docker disk -- 9.9 GB in all -- build cache 1.5 GB", "Maintenance -- 4 fixed jobs" (or "running:
+  Deep clean"). A section with a warn / bad problem gets the level colour and a dot. Which section a problem
+  belongs to: `view.js` `problemSection(key)` (`container:*` -> Containers, `site:*` and `cert:*` -> Sites,
+  `backup:*` and `backup-error` -> Backups, `build-cache` -> Docker disk; disk, memory, load, stale and collector
+  problems belong to the always-visible top).
+- **Open / closed state.** Stored in `localStorage` `ops.sections` as `{ "A1:containers": { open, dismissed } }`
+  (section names and a problem signature only, nothing from the servers' data). Closed by default. A section
+  with a problem opens by itself (`sectionOpen`), unless the owner closed it while it showed exactly the same
+  problems (the signature is the sorted list of `level:key`); a new or worse problem opens it again. Why not
+  "always open while there is a problem": the refresh would re-open it every 30 s after the owner closed it.
+  "Expand all" / "Collapse all" set every section of that server. Storage failures (private mode) are ignored;
+  the page then just forgets between visits.
+- **Overview card per server:** level, Memory %, Disk %, Load, Containers running / expected (finished jobs not
+  counted), Sites up, and on the A1 the backup age (the oldest of the latest good dumps). The card head links to
+  the server view; each problem links to `#a1/<section>` (or `#a1` for top problems). In the server view the
+  same problems are buttons that open and scroll to their section.
+- Unchanged: every action, its confirm text, the restart / logs icons, the logs dialog, "Back up now", Telegram
+  test button, uptime tags and graphs, cert tags, password dialog, toasts, 401 -> `/login`, the service worker
+  and the CSP. Text still only goes into the page with `textContent` / `append` (checked by `test_ui.py`: no
+  `innerHTML` and friends). No inline script or style was added (the new markup is static HTML and classes; the
+  only style writes are the existing `element.style` ones from JS), so the CSP needs no change.
+
+### Install
+
+No Caddy change (the catch-all `handle` already serves every file in `/srv/ops/www`, so the new `view.js` is
+served behind `forward_auth` like `app.js`), no agent, collector or config change, no new systemd unit. The
+service worker does not cache the page files, so there is no cache version to bump.
+
+```bash
+# A1 only: copy www/app.js, www/view.js (new), www/index.html, www/style.css to /srv/ops/www/
+# then reload the page (a home-screen app: close and reopen it)
+```
+
+### Limits
+
+- The view is in the URL, the scroll position per view only in memory: a reload starts the view at the top.
+- The Activity view has no filter or paging; it shows the last 12 actions as before.
+- Tested in headless Chrome (desktop and mobile emulation). Safari / iOS was not tried (UNCERTAIN: `<details>`,
+  `color-mix()` and `env(safe-area-inset-bottom)` are supported there since iOS 16.2; older versions fall back to
+  solid colours for the tab bar and section borders).
+
+Tests: `test/ui.test.mjs` (new, 15: `parseView` incl. unknown / old hashes and section rules, `problemSection`
+for every rules key, grouping, signatures, open / closed decisions, every summary text, overview facts, tab
+levels), `test/test_ui.py` (new, 8: tab list / tab / panel markup and ids, one badge per tab, no id equal to a
+view name (the browser would jump to it), no inline script / style / handler, `app.js` uses `view.js` and hash
+routing, no `innerHTML`, `view.js` has no DOM access, page files ASCII). A DevTools-protocol script in headless
+Chrome (not in the repo) also checked: refresh keeps view, scroll, open sections and focus; a closed problem
+section stays closed; Expand / Collapse all; arrow / Home / End keys; Back; per-view scroll; unknown hash;
+problem links; dialog focus return; confirm flow; the Activity badge while an action runs.
+All Python 169, Node 75.
+
+## 10.15 Simulator controls
+
+The A1 card has a "Simulator" block: the Mirvo simulator's state (Running / Paused / Not reporting), an On/Off
+switch, the speed, and a day schedule ("run only between 09:00 and 23:00 IST").
+
+Why: the Mirvo simulator (synthetic riders, couriers, kitchens) was the main CPU load on the A1, about 5 load on
+2 CPUs. On 2027-01-02 the speed was set to 0.12 by hand. These controls make that, pausing, and "only in the
+day" one tap each, without SSH.
+
+```
+page -> POST /api/run {server: "A1", action: "sim-rate", value: 0.12}
+A1 agent -> docker exec -e SIM_PATCH={"rate":0.12} mirvo-api-1 node -e <fixed script>
+            the script (inside the container) reads OPS_TOKEN + SIM_PATCH from its environment
+            -> PUT http://127.0.0.1:4290/api/v1/ops/simulator (X-Ops-Token) -> prints {http, body}
+collector (every minute) -> the same script without SIM_PATCH (a GET) -> a1.json "simulator"
+ops-sim-schedule.timer (every 5 min) -> sim_schedule.py -> paused true/false at the window edges
+```
+
+How it talks to Mirvo (no token leaves the container): `OPS_TOKEN` is already in the `mirvo-api-1` environment.
+The ops side never reads or copies it. It runs a fixed Node script (`simulator.py` `SCRIPT`) inside the container.
+That script reads `process.env.OPS_TOKEN` and `process.env.SIM_PATCH` and calls the api from inside the container.
+The patch is built by Python with `json.dumps` from validated values only, and it travels as an environment
+variable, never inside the script text. Argument list, no shell, 15 s timeout. The script prints
+`{http, body}` or `{http: 0, error}` and never the token. No Mirvo code was changed.
+
+### Actions (agent.py ACTIONS)
+
+| Action | Value | What | Confirm |
+|---|---|---|---|
+| `sim-on` | none | `{"paused": false}` | no |
+| `sim-off` | none | `{"paused": true}` | no |
+| `sim-rate` | number in [`rate_min`, `rate_max`] (0.05 .. 1.0), rounded to 2 decimals | `{"rate": x}` | no |
+| `sim-schedule` | `{enabled: bool, start: "HH:MM", end: "HH:MM"}` exactly; 24 h; start != end; may cross midnight | writes `schedule_file` atomically | no |
+
+- `value` is the one new request field. Every other action refuses it (400 "this action takes no value").
+  A value with the wrong shape is refused before anything runs (400). The speed range comes from the
+  server's own config.
+- No confirm dialog: each change can be undone at once from the same block, and it only touches synthetic
+  demo traffic.
+- The simulator actions do not wait for the one-action lock, so the simulator can be paused during a 15-minute
+  backup. Only one simulator change runs at a time (409). The collector runs again after each change.
+- History: label plus what was set, for example "Simulator speed -- 0.12 (was 0.25)" (the entry also has
+  `value`).
+- A2: no `simulator` section, so the A2 answers "simulator is not configured on A2", like backup-now.
+  Forwarding carries `value`.
+
+### Collector
+
+`status["simulator"]` = `paused`, `rate`, `reporting` (Mirvo `status` not null, meaning the simulator reported
+in the last 10 s), `limits` (min, max, presets), `tz`, `schedule` (file content; the default when the file
+does not exist), `schedule_state` (the runner's last window and last change), and `error`. One GET per minute
+(one `docker exec` + `node` start). A failure fills `error` in the block and is not added to the collector
+`errors`, so it raises no Telegram alert. A down Mirvo api is already reported by the site check.
+
+### Schedule runner (sim_schedule.py, ops-sim-schedule.timer every 5 min, Persistent)
+
+- Edge-triggered. It keeps the side it last applied ("inside" / "outside") and the schedule it used, in
+  `status/sim-schedule-state.json`. Entering the window sets paused=false. Leaving it sets paused=true.
+  Inside or outside the window it does nothing else. So On/Off pressed on the page holds until the next
+  boundary.
+- A saved schedule that differs from the stored one (new times, or just switched on) is applied once at the
+  next pass (within 5 min). The first pass after install also applies the current window once.
+- A disabled schedule changes nothing. A failed call keeps the old state, so the next pass tries again. A broken
+  schedule file changes nothing. Its own lock is `status/.sim-schedule.lock` (same Lock as backup.py).
+- Time zone: `zoneinfo` `Asia/Kolkata`. If its data is missing, it falls back to a fixed +05:30 and says so in
+  the log line. The page uses the same fixed +05:30 for IST.
+- Default (no file): enabled, 09:00-23:00.
+
+### Page (www/simulator.js)
+
+A new module exports `simulatorSection(sim, {run, running, nowMs})` plus pure helpers (tested in
+`test/simulator.test.mjs`). It uses the page's `runAction` (same running state, toasts and history) and
+textContent only. Typed values survive the 30 s re-render. Hooks in `app.js` (marked "simulator controls
+(10.15)"): the import, `Object.assign(ACTIONS, SIM_ACTIONS)`, `runAction(..., value)` sending `value`, and
+one line in `serverCard` after the backups block. The CSS block is appended to `style.css` and uses only the
+existing variables.
+
+### Install on the A1
+
+```bash
+# copy simulator.py, sim_schedule.py, agent.py, collect.py, config.a1.json (as /srv/ops/config.json) to /srv/ops/
+# copy www/simulator.js, www/app.js, www/style.css to /srv/ops/www/
+python3 /srv/ops/collect.py /srv/ops/config.json && python3 -c 'import json;print(json.load(open("/srv/ops/status/a1.json"))["simulator"])'
+python3 /srv/ops/sim_schedule.py /srv/ops/config.json; echo "exit $?"     # first pass applies the current window
+sudo cp ops-sim-schedule.service ops-sim-schedule.timer /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now ops-sim-schedule.timer
+sudo systemctl restart ops-agent            # new actions + the value field
+systemctl list-timers ops-sim-schedule.timer
+```
+
+No Caddy change. No A2 change (it refuses the new actions with "unknown action" until it gets the new
+agent.py, and with "not configured" after). The schedule file and the state file are in `/srv/ops/status`,
+which both units may already write.
+
+### Undo
+
+```bash
+sudo systemctl disable --now ops-sim-schedule.timer
+sudo rm /etc/systemd/system/ops-sim-schedule.{service,timer} && sudo systemctl daemon-reload
+# remove the "simulator" section from /srv/ops/config.json (block and actions go away), restart ops-agent
+rm -f /srv/ops/status/sim-schedule.json /srv/ops/status/sim-schedule-state.json /srv/ops/status/.sim-schedule.lock
+```
+
+The knobs stay wherever they were last set (they live in Mirvo's Redis key `mirvo:sim:knobs`).
+
+Tests: `test/test_simulator.py` (31): command shape, fixed script, refused container names, answer parsing and
+failures, the real script run by node against a local stand-in on 127.0.0.1:4290 (skipped without node or if
+the port is in use), rate / schedule validation, windows across midnight, time zone fallback, agent actions and
+history, refusals incl. an extra value, not configured on A2, lock behaviour, forwarding with a value, the
+HTTP front, the collector section and its failure, and the runner (manual override, midnight, off, new
+schedule, retry, broken file, lock). `test/simulator.test.mjs` (9). All Python 192, Node 69.

@@ -5,7 +5,8 @@ Listens on 127.0.0.1 only; Caddy is the only way in. There is no free command: a
 ACTIONS, and the only argument any action takes is a container name that must be on the server's
 restart_allow list. Each action runs as a fixed argument list (no shell). One action at a time per server;
 "logs" (read-only, at most LOGS_PARALLEL at once) does not wait for that lock, and its output is redacted
-(redact()) and never written to the history.
+(redact()) and never written to the history. The simulator actions (sim-*, A1 only, simulator.py) are the only
+ones that take a "value" (a validated speed or schedule); every other action refuses one.
 
 On the A1 the agent also forwards actions meant for the A2 to the A2 agent (HTTPS, Bearer token), keeps
 the action history that the page shows, and handles the login (auth.py: /auth/login, /auth/logout, and
@@ -17,6 +18,7 @@ Usage: python3 agent.py /srv/ops/config.json
 
 import hmac
 import json
+import os
 import re
 import subprocess
 import sys
@@ -29,6 +31,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import collect
+import simulator
 from auth import Auth, clear_cookie, safe_next, set_cookie
 
 ACTIONS = {
@@ -47,6 +50,12 @@ ACTIONS = {
     # read-only: the last 100 log lines of one container on the restart_allow list, redacted, not stored
     "logs": {"label": "View logs", "cmd": ["docker", "logs", "--tail", "100", "--timestamps"], "target": True,
              "timeout": 15, "logs": True},
+    # Mirvo simulator (simulator.py: a fixed script inside the api container; the ops token stays there).
+    # "value": the one extra request field these take -- a speed number or a schedule object.
+    "sim-on": {"label": "Simulator on", "cmd": None, "timeout": 30, "sim": True},
+    "sim-off": {"label": "Simulator off", "cmd": None, "timeout": 30, "sim": True},
+    "sim-rate": {"label": "Simulator speed", "cmd": None, "timeout": 30, "sim": True, "value": "rate"},
+    "sim-schedule": {"label": "Simulator schedule", "cmd": None, "timeout": 30, "sim": True, "value": "schedule"},
 }
 HISTORY_KEEP = 50
 MAX_BODY = 4096
@@ -160,6 +169,25 @@ def build_command(action, target, allow):
     return spec["cmd"]
 
 
+def check_value(action, value):
+    """The request's "value" field: refused for every action that takes none; shape-checked for the simulator
+    actions (the speed range comes from the server's own config, checked when it runs). Returns it cleaned."""
+    kind = ACTIONS[action].get("value")
+    if kind is None:
+        if value is not None:
+            raise ActionError("this action takes no value")
+        return None
+    if kind == "rate":
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or value in (
+                float("inf"), float("-inf")):
+            raise ActionError("a speed number is needed")
+        return value
+    try:
+        return simulator.check_schedule(value)
+    except ValueError as e:
+        raise ActionError(str(e))
+
+
 def summarize(action, target, output):
     if action == "refresh":
         return "Status updated"
@@ -194,9 +222,9 @@ def read_token(path):
     return token
 
 
-def forward(url, token, action, target, timeout):
+def forward(url, token, action, target, timeout, value=None):
     """Send an action to another server's agent; returns its JSON answer (also for its refusals)."""
-    body = json.dumps({"action": action, "target": target}).encode()
+    body = json.dumps({"action": action, "target": target, **({"value": value} if value is not None else {})}).encode()
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Authorization": "Bearer " + token, "Content-Type": "application/json", "User-Agent": "ops-agent/1"})
     try:
@@ -218,7 +246,7 @@ def forward(url, token, action, target, timeout):
 
 class Agent:
     def __init__(self, cfg, run=run_docker, collect_fn=None, forward_fn=forward, now=None, backup_fn=None,
-                 logs_run=run_logs):
+                 logs_run=run_logs, sim_run=simulator.run_exec):
         self.cfg = cfg
         self.acfg = cfg["agent"]
         self.name = cfg["server"]
@@ -231,6 +259,8 @@ class Agent:
         self.forward_fn = forward_fn
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.logs_run = logs_run
+        self.sim_run = sim_run
+        self.sim_lock = threading.Lock()
         self.busy = threading.Lock()
         self.logs_slots = threading.BoundedSemaphore(LOGS_PARALLEL)
         self.history_lock = threading.Lock()
@@ -253,11 +283,61 @@ class Agent:
         result["ms"] = int((time.monotonic() - t0) * 1000)
         return result
 
-    def execute(self, action, target):
+    def sim_action(self, action, value):
+        """sim-on / sim-off / sim-rate / sim-schedule. Quick (one docker exec) and instantly reversible, so it does
+        not wait for the one-action lock (pausing the simulator during a long backup is a real use); one
+        simulator change at a time. Re-runs the collector so the page shows the new state at once."""
+        sim = simulator.settings(self.cfg)
+        if not sim:
+            return {"ok": False, "message": "simulator is not configured on " + self.name, "output": "", "ms": 0}
+        if not self.sim_lock.acquire(blocking=False):
+            raise ActionError("another simulator change is still running on " + self.name, 409)
+        t0 = time.monotonic()
+        try:
+            if action == "sim-rate":
+                try:
+                    value = simulator.check_rate(value, sim)
+                except ValueError as e:
+                    raise ActionError(str(e))
+            try:
+                if action == "sim-schedule":
+                    path = sim.get("schedule_file") or os.path.join(self.cfg["status_dir"], "sim-schedule.json")
+                    simulator.write_schedule(path, value, self.now())
+                    tz = sim.get("tz", "Asia/Kolkata")
+                    msg = "%s-%s (%s), %s" % (value["start"], value["end"], tz,
+                                              "on: applied within 5 min" if value["enabled"] else "off")
+                else:
+                    before = None
+                    if action == "sim-rate":
+                        before = simulator.call(sim, None, self.sim_run)["knobs"]["rate"]
+                    patch = {"sim-on": {"paused": False}, "sim-off": {"paused": True}}.get(action) or {"rate": value}
+                    knobs = simulator.call(sim, patch, self.sim_run)["knobs"]
+                    if action == "sim-rate":
+                        msg = "%g (was %g)" % (knobs["rate"], before)
+                    else:
+                        msg = "%s, speed %g" % ("paused" if knobs["paused"] else "running", knobs["rate"])
+                result = {"ok": True, "message": msg, "output": ""}
+            except simulator.SimError as e:
+                result = {"ok": False, "message": "failed: %s" % e, "output": ""}
+            except OSError as e:
+                result = {"ok": False, "message": "failed: %s" % type(e).__name__, "output": ""}
+            try:
+                self.collect_fn()
+            except Exception as e:
+                result["message"] += " (status not refreshed: %s)" % type(e).__name__
+        finally:
+            self.sim_lock.release()
+        result["ms"] = int((time.monotonic() - t0) * 1000)
+        return result
+
+    def execute(self, action, target, value=None):
         """Run one action on this server. Busy -> 409."""
         cmd = build_command(action, target, self.allow)
+        value = check_value(action, value)
         if ACTIONS[action].get("logs"):
             return self.view_logs(cmd)
+        if ACTIONS[action].get("sim"):
+            return self.sim_action(action, value)
         if not self.busy.acquire(blocking=False):
             raise ActionError("another action is still running on " + self.name, 409)
         t0 = time.monotonic()
@@ -300,18 +380,19 @@ class Agent:
         result["ms"] = int((time.monotonic() - t0) * 1000)
         return result
 
-    def handle(self, server, action, target):
+    def handle(self, server, action, target, value=None):
         """Entry point for a page request: run here, or forward to the named server."""
         if action not in ACTIONS:
             raise ActionError("unknown action")
         if server == self.name:
-            result = self.execute(action, target)
+            result = self.execute(action, target, value)
         elif server in self.acfg.get("forward", {}):
             build_command(action, target, _AnyList())  # shape check here; the other server checks its own list
+            value = check_value(action, value)
             fwd = self.acfg["forward"][server]
             t0 = time.monotonic()
             result = self.forward_fn(fwd["url"], read_token(fwd["token_file"]), action, target,
-                                     ACTIONS[action]["timeout"] + 30)
+                                     ACTIONS[action]["timeout"] + 30, **({"value": value} if value is not None else {}))
             logs = ACTIONS[action].get("logs")
             out = str(result.get("output", ""))
             result = {"ok": bool(result.get("ok")), "message": str(result.get("message", ""))[:300],
@@ -325,10 +406,10 @@ class Agent:
                     pass
         else:
             raise ActionError("unknown server")
-        self.record(server, action, target, result)
+        self.record(server, action, target, result, value)
         return result
 
-    def record(self, server, action, target, result):
+    def record(self, server, action, target, result, value=None):
         path = self.acfg.get("history")
         if not path:
             return
@@ -337,6 +418,8 @@ class Agent:
         entry = {"at": now.isoformat(timespec="seconds"), "server": server, "action": action,
                  "label": ACTIONS[action]["label"], "target": target or None, "ok": result["ok"],
                  "message": result["message"], "ms": result.get("ms")}
+        if value is not None:  # simulator: what was asked for (a speed or a schedule; no secret)
+            entry["value"] = round(value, 2) if isinstance(value, float) else value
         with self.history_lock:
             try:
                 with open(path) as f:
@@ -500,10 +583,11 @@ def make_handler(agent, token, path, origin, auth=None):
             server = data.get("server", agent.name)
             action = data.get("action")
             target = data.get("target") or None
+            value = data.get("value")
             if not isinstance(server, str) or not isinstance(action, str):
                 return self.reply(400, {"ok": False, "message": "bad request"})
             try:
-                result = agent.handle(server, action, target)
+                result = agent.handle(server, action, target, value)
             except ActionError as e:
                 return self.reply(e.status, {"ok": False, "message": str(e)})
             except Exception as e:

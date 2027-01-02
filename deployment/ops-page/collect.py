@@ -4,7 +4,8 @@
 Runs every minute from a systemd timer on each Oracle server. It reads the
 machine (memory, disk, load), Docker (containers, health, restarts, disk use),
 the public sites (and the days left on their TLS certificates) and the Postgres
-database sizes, and writes one JSON file. It never changes anything: every command
+database sizes, and on the A1 the Mirvo simulator knobs (a GET through a fixed
+script inside the api container, simulator.py), and writes one JSON file. It never changes anything: every command
 here only reads. Besides its output it writes only status/certs.json (when each
 certificate was last checked, so the handshake is not repeated every minute).
 
@@ -299,7 +300,7 @@ def section(errors, label, fn, default):
         return default
 
 
-def collect(cfg, run=run_cmd, now=None, fetch_cert=fetch_cert_expiry):
+def collect(cfg, run=run_cmd, now=None, fetch_cert=fetch_cert_expiry, sim_run=None):
     t0 = time.monotonic()
     now = now or datetime.now(timezone.utc)
     errors = []
@@ -340,6 +341,9 @@ def collect(cfg, run=run_cmd, now=None, fetch_cert=fetch_cert_expiry):
     if cfg.get("backups"):  # database backups (A1): small summary of status/backups.json for the rules
         import backup
         data["backups"] = section(errors, "backups", lambda: backup.status_summary(cfg), None)
+    if cfg.get("simulator"):  # Mirvo simulator knobs + schedule (A1); its own error field, never breaks the rest
+        import simulator
+        data["simulator"] = section(errors, "simulator", lambda: simulator.status_section(cfg, sim_run), None)
     data["duration_ms"] = int((time.monotonic() - t0) * 1000)
     write_atomic(os.path.join(status_dir, cfg["output"]), data)
     return data
